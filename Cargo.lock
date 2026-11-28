@@ -247,12 +247,15 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64",
  "browserd-coordination",
  "browserd-core",
  "browserd-egress",
  "browserd-egress-control",
  "hex",
  "nix",
+ "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -260,6 +263,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower-http 0.7.0",
+ "uuid",
 ]
 
 [[package]]
