@@ -98,7 +98,7 @@ impl GatewayWorkerClient for RecordingWorker {
         let mut recorded = self.request.lock().map_err(|_| WorkerRpcError::Runtime)?;
         *recorded = Some(request.clone());
         Ok(WorkerCreateSessionReceipt {
-            backend: browserd_core::SessionBackend::Chromium,
+            backend: request.options.backend.unwrap_or_default(),
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),
@@ -931,6 +931,52 @@ fn create_dispatch_preserves_idempotency_and_exact_worker_fences() -> Result<(),
     assert_eq!(recorded.expected_worker_epoch, 41);
     assert_eq!(recorded.placement_version, 7);
     assert_eq!(recorded.session_incarnation, 1);
+    Ok(())
+}
+
+#[test]
+fn implicit_kitesurf_election_dispatches_a_valid_worker_commitment() -> Result<(), Box<dyn Error>> {
+    let principal = authenticated_principal(TenantId::new())?;
+    let worker = Arc::new(RecordingWorker {
+        request: Mutex::new(None),
+        session_id: SessionId::new(),
+        corrupt_epoch: false,
+        closed: AtomicBool::new(false),
+    });
+    let router = ApiRouter::new(Arc::new(GatewayWorkerRuntime::new(
+        Arc::clone(&worker),
+        gateway_placement()?,
+    )?));
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.locale = "en-US".into();
+    body.timezone = "UTC".into();
+    let response = router.execute(
+        &principal,
+        ApiRequest::CreateSession {
+            body,
+            idempotency_key: Uuid::new_v4().to_string(),
+            received_at: Instant::now(),
+        },
+    )?;
+    let ApiResponse::SessionCreate(envelope) = response else {
+        return Err("missing create result".into());
+    };
+    assert_eq!(
+        envelope.data().operation().session().map(|s| s.backend),
+        Some(browserd_core::SessionBackend::Kitesurf)
+    );
+    let request = worker
+        .request
+        .lock()
+        .map_err(|_| "poisoned request lock")?
+        .clone()
+        .ok_or("missing worker request")?;
+    assert!(request.is_valid());
+    assert_eq!(
+        request.options.backend,
+        Some(browserd_core::SessionBackend::Kitesurf)
+    );
+    assert_eq!(request.options_version, 2);
     Ok(())
 }
 

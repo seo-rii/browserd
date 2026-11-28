@@ -20,11 +20,39 @@ impl SessionBackend {
     pub const fn is_chromium(&self) -> bool {
         matches!(self, Self::Chromium)
     }
+}
 
-    /// Qualification for production session creation. Kitesurf is probe-only at this revision.
+/// Session settings the pinned Kitesurf engine can apply during creation.
+pub struct KitesurfSessionOptions<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub device_scale_factor: u32,
+    pub locale: &'a str,
+    pub timezone: &'a str,
+    pub user_agent: Option<&'a str>,
+    pub checkpoint_ref: Option<&'a str>,
+    pub feature_profile: &'a str,
+    pub dialog_policy: &'a str,
+    pub network_class: &'a str,
+    pub network_policy_id: &'a str,
+}
+
+impl KitesurfSessionOptions<'_> {
     #[must_use]
-    pub const fn admits_new_sessions(self) -> bool {
-        matches!(self, Self::Chromium)
+    pub fn supported(&self) -> bool {
+        // Kitesurf clamps oversized viewports and its DOM devicePixelRatio is fixed at one.
+        (16..=2560).contains(&self.width)
+            && (16..=2560).contains(&self.height)
+            && u64::from(self.width) * u64::from(self.height) <= 2560 * 1440
+            && self.device_scale_factor == 1
+            && self.locale == "en-US"
+            && self.timezone == "UTC"
+            && self.user_agent.is_none()
+            && self.checkpoint_ref.is_none()
+            && self.feature_profile == "standard"
+            && self.dialog_policy == "auto_dismiss"
+            && self.network_class == "public"
+            && self.network_policy_id == "public-web-default"
     }
 }
 

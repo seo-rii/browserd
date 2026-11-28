@@ -586,15 +586,6 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             let token = existing.token.clone();
             return self.reservation_receipt_locked(&mut worker, &token, ready);
         }
-        if !request
-            .request
-            .options
-            .backend
-            .unwrap_or_default()
-            .admits_new_sessions()
-        {
-            return Err(WorkerError::InvalidConfiguration);
-        }
         if !ready || worker.draining || worker.stopped {
             return Err(WorkerError::NotReady);
         }
