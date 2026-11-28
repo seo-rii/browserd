@@ -435,14 +435,56 @@ impl KitesurfPage {
         if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
             return Err(ObservationError::InvalidConfiguration);
         }
-        let result = self
-            .command(
-                "Page.captureScreenshot",
-                json!({
-                    "format":"png","clip":{"x":0,"y":0,"width":width,"height":height,"scale":1}
-                }),
-                Route::Page,
+        let params =
+            json!({"format":"png","clip":{"x":0,"y":0,"width":width,"height":height,"scale":1}});
+        self.capture_png(params, width, height, MAX_MESSAGE).await
+    }
+
+    /// Capture the attached viewport or document-coordinate clip while its owner and document remain current.
+    pub async fn session_screenshot(
+        &mut self,
+        guard: &FixtureReadGuard,
+        clip: Option<(u32, u32, u32, u32)>,
+    ) -> Result<Vec<u8>, ObservationError> {
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        let mut params = json!({"format":"png", "fromSurface":true, "captureBeyondViewport":false});
+        let (width, height) = if let Some((x, y, width, height)) = clip {
+            params["clip"] = json!({"x":x,"y":y,"width":width,"height":height,"scale":1});
+            (width, height)
+        } else {
+            (
+                guard
+                    .viewport_width
+                    .ok_or(ObservationError::InvalidResult)?,
+                guard
+                    .viewport_height
+                    .ok_or(ObservationError::InvalidResult)?,
             )
+        };
+        let pixels = u64::from(width) * u64::from(height);
+        if width == 0 || height == 0 || width > 2560 || height > 2560 || pixels > 2560 * 1440 {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        let png = self
+            .capture_png(params, width, height, 4 * 2560 * 1440)
+            .await?;
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        Ok(png)
+    }
+
+    async fn capture_png(
+        &mut self,
+        params: Value,
+        width: u32,
+        height: u32,
+        max_decoded: usize,
+    ) -> Result<Vec<u8>, ObservationError> {
+        let result = self
+            .command("Page.captureScreenshot", params, Route::Page)
             .await?;
         let encoded = result["data"]
             .as_str()
@@ -451,7 +493,7 @@ impl KitesurfPage {
             .decode(encoded)
             .map_err(|_| ObservationError::InvalidResult)?;
         let mut decoder = png::Decoder::new(Cursor::new(&png));
-        decoder.set_limits(png::Limits { bytes: MAX_MESSAGE });
+        decoder.set_limits(png::Limits { bytes: max_decoded });
         let mut reader = decoder
             .read_info()
             .map_err(|_| ObservationError::InvalidResult)?;
@@ -460,7 +502,7 @@ impl KitesurfPage {
         }
         let size = reader
             .output_buffer_size()
-            .filter(|s| *s <= MAX_MESSAGE)
+            .filter(|s| *s <= max_decoded)
             .ok_or(ObservationError::InvalidResult)?;
         reader
             .next_frame(&mut vec![0; size])
