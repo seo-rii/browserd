@@ -85,6 +85,60 @@ Use two independent fixture sessions when comparing engines. Choose synthetic va
 
 Record every result per engine revision, runtime, workflow and fixture hash. Keep unsupported and unverified cases visible. Live popup authentication, long-lived sessions, files, viewer/IME and full checkpoint restore remain Chromium workloads. The local probe exercises part of this corpus. Production promotion also requires the fault cases, at least 1,000 planned repetitions across the corpus and the [existing 72-hour soak](../README.md#validation-gates). Record p95 latency, timeouts, uncertain effects, time to reclaim, resident CPU/memory and residual leases.
 
+## Repeated local workloads and rollback evidence
+
+Run the stock CDP probe once per workload on each dedicated backend. Every repetition opens a fresh CDP connection, creates a target, checks the expected values or pixels, and verifies target removal. Chromium can launch a fresh headless process per trial. The target's HTTP fixture and destination receipts are scoped to that trial. Successful duration starts at CDP connection setup and ends after socket closure. Process and fixture startup are excluded. The p95 uses the nearest rank among successful sessions. Failures and timeouts keep their place in the workload denominator.
+
+From `scripts/kitesurf`, collect a trial report for each engine and compare the pair. Pass the tested Chromium executable and the source revision used to build the running candidate.
+
+```sh
+python probe.py --backend chromium --chromium-executable "$CHROMIUM" \
+  --runtime "$CHROMIUM_RUNTIME_DESCRIPTION" --trials 167 --sample-resources > chromium-trials.json
+python probe.py --backend kitesurf --endpoint "$DEDICATED_CDP_ENDPOINT" \
+  --source-revision "$KITESURF_COMMIT" --runtime "$KITESURF_RUNTIME_DESCRIPTION" \
+  --trials 167 --sample-resources --runtime-pid "$KITESURF_SERVER_PID" > kitesurf-trials.json
+python workloads.py --chromium chromium-trials.json --kitesurf kitesurf-trials.json --trials 167
+```
+
+The comparison checks the expected denominator, candidate source revision, measured CDP identity and fixture hash. A candidate failure recommends Chromium for new sessions of the affected local workflow when the fallback passes. A failing fallback puts that workflow on hold. The command exits 1 for either outcome and exits 2 for incomplete evidence. The regular and gzip-compressed JSON trial files can both be passed to the comparison command. An input issued without an observed final value is counted separately from a pre-dispatch failure. Browserd ledger outcomes need a browserd action run.
+
+On 2026-11-28, Chromium headless shell 158.0.8127.18 and source-pinned Kitesurf `615b974` each completed 167 fresh sessions for each workload. Their process trees ran concurrently on separate physical cores (two sibling logical CPUs per engine). The Kitesurf process used the upstream stock WPT Miniflare launcher, Node 24.22.1, workerd 1.20261123.1 and native V8 in a disconnected Linux network namespace with loopback enabled. The upstream WPT launcher uses the prepared distribution and the assets from the same checkout.
+
+```sh
+node scripts/wpt-engine.mjs prepare --dist "$DIST"
+node scripts/wpt-engine.mjs serve --dist "$DIST" --assets "$PWD/packages/engine/public" \
+  --port 8787 --var KITESURF_ENV:local --var KITESURF_NATIVE_EVAL:1 --var KITESURF_VERSION:"$KITESURF_COMMIT"
+```
+
+| Local workload | Chromium p95 | Kitesurf p95 | Successful sessions per engine |
+| --- | ---: | ---: | ---: |
+| Document lookup, named AX field, reload | 277 ms | 964 ms | 167/167 |
+| Clipped screenshot with decoded pixel checks | 237 ms | 580 ms | 167/167 |
+| Synthetic CDP input with DOM value and event check | 221 ms | 559 ms | 167/167 |
+
+The 1,002 completed sessions exercise five scenarios in the 18-scenario corpus. Every target disappeared from its connection's inventory. Both engines delivered all 167 synthetic textbox inputs and observed the expected value and handler result. There were zero failed or timed-out workloads. Production approvals, ledger uncertainty, tenant workflows and physical reclamation require integration evidence. [Full comparison](../scripts/kitesurf/evidence/workload-comparison.json) · [Chromium trials](../scripts/kitesurf/evidence/workload-chromium.json.gz) · [Kitesurf trials](../scripts/kitesurf/evidence/workload-kitesurf.json.gz)
+
+Linux process-tree RSS was sampled once per second. The Kitesurf fixture runner, stock Node service and workerd used 467 MiB on the first sample, peaked at 4,058 MiB and used 4,054 MiB immediately after the last session. All three processes were still running. The Chromium runner launched and exited a fresh browser per trial, peaked at 502 MiB, and finished at 29 MiB with only the runner present. The sampled CPU figures were 266.93 and 49.80 seconds respectively. Short-lived Chromium children can exit between samples, so these CPU counts are lower bounds. RSS can double-count shared pages. Both scopes exclude production browserd services and the native policy broker.
+
+A second dedicated run checked the same workerd and Node processes through 150 fresh sessions and two minutes of idle time. All 150 closed targets disappeared. Linux `smaps_rollup` identified the following resident and proportional-set sizes.
+
+| Checkpoint | workerd RSS | workerd anonymous PSS | workerd file PSS | Node RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Startup | 209.2 MiB | 153.8 MiB | 0.1 MiB | 229.8 MiB |
+| After 75 target removals | 1,279.9 MiB | 1,209.9 MiB | 0.1 MiB | 230.8 MiB |
+| After 150 target removals | 1,927.5 MiB | 1,857.1 MiB | 0.1 MiB | 215.6 MiB |
+| After 60 seconds idle | 1,927.5 MiB | 1,857.1 MiB | 0.1 MiB | 215.6 MiB |
+| After 120 seconds idle | 1,927.5 MiB | 1,857.1 MiB | 0.1 MiB | 214.6 MiB |
+
+Anonymous pages in workerd remained resident over this observation window. Attributing those pages to live sessions, an allocator or engine caches requires additional evidence. Capacity reuse requires independent reclamation evidence. To reproduce the two 75-session batches on a fresh dedicated service, run the diagnostic with the same endpoint, PID and revision. [Per-process memory and target receipts](../scripts/kitesurf/evidence/workload-idle-memory.json)
+
+```sh
+python idle_memory.py --runtime-pid "$KITESURF_SERVER_PID" --endpoint "$DEDICATED_CDP_ENDPOINT" \
+  --source-revision "$KITESURF_COMMIT" --runtime "$KITESURF_RUNTIME_DESCRIPTION" --trials 25
+```
+
+In a controlled outage, a reserved loopback endpoint refused all 60 candidate connections. The independently measured Chromium fallback completed all 60 trials and the comparison chose Chromium separately for document lookup, clipped capture and textbox input. To reproduce it, pass `--unavailable-candidate` instead of `--kitesurf` to the comparison command, with a Chromium report of the same trial count. This exercises runner failure handling. A production routing drill still needs to stop new candidate admissions, drain active sessions on their original engine, preserve uncertain effects and verify exact resource reclamation. [Local outage results](../scripts/kitesurf/evidence/workload-fallback-outage.json)
+
 ## Ownership and rollout
 
 Moving an eligible workflow would transfer target creation, page-runtime initialization, DOM/AX production and rendering to the engine. Browserd would still own identity/fencing, policy, approvals, idempotency, secret and artifact custody and cleanup proof. Compare the actual adapter, host and transport code with the Chromium bootstrap paths that can be retired before expanding the workload set.
