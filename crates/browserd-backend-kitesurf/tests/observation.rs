@@ -64,6 +64,63 @@ async fn open_mock(listener: TcpListener) -> WebSocketStream<TcpStream> {
     socket
 }
 
+#[tokio::test]
+async fn session_capture_discards_a_png_if_the_document_changes_during_render() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use browserd_backend_kitesurf::{ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE};
+    let mut png = Vec::new();
+    {
+        let mut writer = png::Encoder::new(&mut png, 1, 1)
+            .write_header()
+            .expect("header");
+        writer.write_image_data(&[42]).expect("image");
+    }
+    let pin = json!({"token":"00000000-0000-0000-0000-000000000111","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":"https://fixture.browserd.test/read",
+        "viewportWidth":1,"viewportHeight":1,"epoch":1,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let data = STANDARD.encode(&png);
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        for changed in [false, true] {
+            let mut after = pin.clone();
+            if changed {
+                after["epoch"] = json!(2);
+            }
+            for (method, result) in [
+                ("Kitesurf.inspectBrowserdPage", pin.clone()),
+                ("Page.captureScreenshot", json!({"data":data})),
+                ("Kitesurf.inspectBrowserdPage", after),
+            ] {
+                let req = request(&mut socket, method).await;
+                assert_eq!(req["sessionId"], "flat");
+                send(
+                    &mut socket,
+                    json!({"id":req["id"],"sessionId":"flat","result":result}),
+                )
+                .await;
+            }
+        }
+    });
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    assert_eq!(
+        page.session_screenshot(&guard, None)
+            .await
+            .expect("unchanged document"),
+        png
+    );
+    assert!(matches!(
+        page.session_screenshot(&guard, None).await,
+        Err(ObservationError::Rejected)
+    ));
+    server.await.expect("server");
+}
+
 async fn exercise_mock(last: LastReply) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("socket");
