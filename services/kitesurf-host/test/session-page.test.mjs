@@ -47,3 +47,28 @@ test("approved session navigates from blank, repins real documents, and fences r
   await assert.rejects(call("inspect"));
   assert.equal(calls.length, 2);
 });
+
+test("only connected nodes from this document can yield stamped element handles", async () => {
+  const { documentCommand } = await import("../session-dom.mjs");
+  const target = { frameId: "main" };
+  let connected = true;
+  const node = { nodeType: 1, backendNodeId: 2, localName: "input", attributes: ["aria-label", "Email"] };
+  const pin = { target, page: { call: {
+    nodeAncestors: async () => ({ ancestorIds: connected ? [1] : [] }),
+    describeNode: async () => ({ node }),
+    resolveNode: async () => ({ object: { subtype: "node", objectId: "ps:current:23" } }),
+  }, tryCall: { getRect: async () => ({ rect: { x: 1, y: 2, width: 40, height: 12 } }) } } };
+  const tree = { root: { nodeId: 1, nodeType: 9, children: [node], contentDocument: { nodeId: 9, nodeType: 1 } },
+    nodes: [2, 9].map(id => ({ backendDOMNodeId: id, role: { value: "textbox" }, name: { value: "Email" } })) };
+  const run = (method, params = {}) => documentCommand({}, { method: "Kitesurf." + method, params }, pin,
+    () => true, async () => tree);
+  const { nodes, total } = await run("snapshotBrowserdPage");
+  assert.equal(total, 1);
+  assert.deepEqual(nodes[0], { nodeId: 2, role: "textbox", name: "Email", states: [],
+    bounds: { x: 1, y: 2, width: 40, height: 12 } });
+  await assert.rejects(run("inspectBrowserdNode", { nodeId: 9 }));
+  assert.deepEqual(await run("inspectBrowserdNode", { nodeId: 2 }), { role: "input", name: "Email" });
+  assert.deepEqual(await run("resolveBrowserdNode", { nodeId: 2 }), { objectId: "ps:current:23" });
+  connected = false;
+  await assert.rejects(run("resolveBrowserdNode", { nodeId: 2 }));
+});
