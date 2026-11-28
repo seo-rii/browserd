@@ -1,0 +1,44 @@
+# Private read transport
+
+The engine host uses the private `Policy` entrypoint in `policy-service.mjs` as its
+`BROWSERD_POLICY` service binding. The policy service needs a fixed
+`BROWSERD_EGRESS` binding to the browserd egress daemon's private loopback
+control listener. The daemon registers the routes below only when
+`BROWSER_EGRESS_KITESURF_MAX_GRANTS` is set to a value between 1 and 1024.
+The externally reachable engine must expose neither private service.
+The transport requires the generation-aware engine host and the pinned
+`browserd-fixture-read-v1` profile.
+
+| Caller | Operation | Authentication and result |
+| --- | --- | --- |
+| Worker | `POST /v1/kitesurf/issue` | Existing worker bearer, exact active install receipt and tenant, session connection generation, approved origin and TTL. Returns a single-use ticket. |
+| Host admission | `POST /v1/kitesurf/claim` | Ticket bearer, engine revision and profile. Returns a private network capability, separate provider lease and instance IDs, decimal generation, and expiry. |
+| Fixture read guard | `POST /v1/kitesurf/read-active` | Private network capability, exact instance and generation. Checks the current route and safety observation before a local typed read. |
+| Session egress | `POST /v1/kitesurf/forward` | Network capability bearer, generation, absolute dispatch deadline, and one GET or HEAD. Each request reaches the native browserd egress data plane. |
+| Host session end | `POST /v1/kitesurf/end` | Network capability bearer, generation and engine connection ID. Revokes the capability and its in-flight reads. |
+
+A trusted worker supplies `tenant_id`, `active`, stable `lease_id`, `instance_id`, `connection_generation`
+(nonzero u64), `approved_origin` and `ttl_millis` (1–300000). It must use its
+admitted session assignment and policy decision. Only the resource lease ID is appropriate for a CDP observation. Its separate network bearer must stay inside the host. The original attachment
+limits the grant lifetime. Losing an issue or claim reply consumes the attempt.
+The worker can separately revoke the underlying route using its existing
+control API. Its durable session lease and physical reclamation accounting
+are independent of this network capability.
+
+Redirect responses go back to the engine, so each hop needs its own check.
+Only the approved origin is eligible. The native route handles DNS and actual
+peer authorization, byte and connection quotas, TLS verification and route
+revocation. The service forwards origin headers inside the envelope and
+keeps broker credentials on the private call. The reply contains the bounded
+origin bytes and headers, including separate Set-Cookie values.
+
+Run the service-binding contract and the Linux native broker qualification with the source lockfile's workerd binary. The latter installs a real egress descriptor, serves an HTTP origin inside a disconnected network namespace, checks its receipt count and revokes the grant.
+
+```sh
+workerd test services/kitesurf-host/policy-test.capnp
+scripts/kitesurf/qualify-policy-service.sh /path/to/pinned/workerd
+```
+
+Configuring a real private network path, qualifying the deployed engine and
+providing durable session ownership are separate promotion gates. This
+package does not provision or enable a production backend.
