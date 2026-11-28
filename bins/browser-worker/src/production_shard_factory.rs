@@ -1009,20 +1009,18 @@ where
             {
                 return Err(DependencyError::Rejected);
             }
-            if let Some(policy) = &self.config.shared_context_policy {
-                if !policy
+            if let Some(policy) = &self.config.shared_context_policy
+                && !policy
                     .effective_isolation(tenant_id, requested)?
                     .satisfied_by(WorkerIsolationProfile::DedicatedProcess)
-                {
-                    return Err(DependencyError::Rejected);
-                }
+            {
+                return Err(DependencyError::Rejected);
             }
-            if let Some(safety) = self.runtime_snapshot(&options.network_class)? {
-                if safety.effective_isolation(IsolationProfile::DedicatedProcess)
+            if let Some(safety) = self.runtime_snapshot(&options.network_class)?
+                && safety.effective_isolation(IsolationProfile::DedicatedProcess)
                     == IsolationProfile::DedicatedWorker
-                {
-                    return Err(DependencyError::Rejected);
-                }
+            {
+                return Err(DependencyError::Rejected);
             }
             return self
                 .kitesurf
