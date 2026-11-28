@@ -52,3 +52,16 @@ factory. A production host must identify the exact lease and generation and prov
 reclamation, or keep the tenant's capacity charged while cleanup is unresolved.
 Exercise close-response loss and delayed retirement with the same lease before
 allowing a read-only tenant session. [Kitesurf session disposal](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/connection.ts#L408-L470), [isolate retirement](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/page-script-generation.ts#L53-L66), [browserd route closure](https://github.com/seo-rii/browserd/blob/91543171528958136617a7f0814342b9963bd9fe/bins/browser-worker/src/session_shard_router.rs).
+
+### Dedicated local process qualification
+
+The Linux x86-64 worker includes an opt-in qualification lifecycle for a disposable per-lease workerd. The fixture verifies the executable SHA-256 from the [runtime manifest](../../scripts/kitesurf/runtime.json) and executes a sealed copy with a fixed configuration on a private Unix socket. Its embedded worker creates a dynamic isolate and returns a known readiness value. Each process has its own lease, engine instance and generation. Termination requests a stop. A subsequent successful reap of the original owned child provides the reclamation receipt. A second live process on its own lease continues serving.
+
+Run the live proof from the repository root with the upstream Linux executable from the pinned npm tarball.
+
+```sh
+BROWSERD_KITESURF_WORKERD=/path/to/workerd cargo test --locked -p browser-worker --lib \
+  kitesurf_local_reclamation::tests::reaping_a_dedicated_workerd_confirms_only_its_own_lease -- --ignored --exact
+```
+
+The `local-kitesurf-qualification` Cargo feature exposes this lifecycle to local qualification callers. It is outside the production factory. The receipt covers the single process and in-process isolates of this fixed fixture. The supervisor holds its original child handle in memory. If that handle is lost, cleanup becomes unresolved and capacity must stay charged. Cloudflare-hosted sessions still require a platform-specific authority.

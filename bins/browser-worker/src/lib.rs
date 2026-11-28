@@ -1,6 +1,12 @@
 mod artifact_scanner;
 mod fleet_worker_policy;
 pub mod kernel_probe;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(test, feature = "local-kitesurf-qualification")
+))]
+pub mod kitesurf_local_reclamation;
 mod lifecycle;
 mod production_runtime;
 mod production_shard_factory;
