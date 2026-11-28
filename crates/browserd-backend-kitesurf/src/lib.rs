@@ -1,0 +1,373 @@
+//! Read-only qualification client for a dedicated local Kitesurf and trusted fixture content.
+//! Each call observes one page on one connection. Document fields come from one evaluation.
+//! A screenshot is an independent observation. Neither result carries a live DOM reference.
+//! Tenant admission, mandatory egress and proof of resource reclamation belong to the host.
+
+#![forbid(unsafe_code)]
+
+use std::{io::Cursor, net::SocketAddr, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use browserd_cdp::{CdpCommand, CdpIncoming};
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::{net::TcpStream, time::timeout};
+use tokio_tungstenite::{
+    WebSocketStream, client_async_with_config,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
+    },
+};
+use url::{Host, Url};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+const MAX_SIDE: u32 = 1024;
+const DOCUMENT: &str = r#"(() => {
+  const text = document.body?.innerText;
+  if (typeof text !== 'string' || text.length > 65536 || document.title.length > 4096) return null;
+  return {url: location.href, title: document.title, text};
+})()"#;
+
+#[derive(Debug, Error)]
+pub enum ObservationError {
+    #[error("a dedicated loopback endpoint and trusted fixture URL are required")]
+    InvalidConfiguration,
+    #[error("the endpoint did not identify itself as Kitesurf")]
+    WrongEngine,
+    #[error("the Kitesurf connection is closed or unavailable")]
+    Disconnected,
+    #[error("the Kitesurf command exceeded its deadline")]
+    Timeout,
+    #[error("the Kitesurf reply did not match the outstanding command")]
+    Protocol,
+    #[error("Kitesurf rejected the command")]
+    Rejected,
+    #[error("Kitesurf did not return the requested observation")]
+    InvalidResult,
+    #[error("could not confirm that Kitesurf removed the target")]
+    CloseUnconfirmed,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+pub struct Document {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Browser,
+    Page,
+    Closing,
+}
+
+pub struct KitesurfPage {
+    socket: Option<WebSocketStream<TcpStream>>,
+    next_id: u64,
+    target_id: String,
+    session_id: String,
+}
+
+impl KitesurfPage {
+    /// Opens a fresh target and navigates it once. The caller supplies a fixture it controls.
+    /// The optional ticket is sent on the loopback WebSocket upgrade only.
+    pub async fn open_fixture(
+        endpoint: SocketAddr,
+        ticket: Option<&str>,
+        fixture: &Url,
+    ) -> Result<Self, ObservationError> {
+        let fixture_host = match fixture.host() {
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(Host::Domain("fixture.browserd.test")) => true,
+            _ => false,
+        };
+        if !endpoint.ip().is_loopback()
+            || !fixture_host
+            || !matches!(fixture.scheme(), "http" | "https")
+            || !fixture.username().is_empty()
+            || fixture.password().is_some()
+        {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        let mut request = format!("ws://{endpoint}/devtools/browser")
+            .into_client_request()
+            .map_err(|_| ObservationError::InvalidConfiguration)?;
+        if let Some(ticket) = ticket {
+            if ticket.is_empty()
+                || ticket.len() > 512
+                || !ticket
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+            {
+                return Err(ObservationError::InvalidConfiguration);
+            }
+            let mut header = HeaderValue::from_str(&format!("Bearer {ticket}"))
+                .map_err(|_| ObservationError::InvalidConfiguration)?;
+            header.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, header);
+        }
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (socket, _) = timeout(DEADLINE, async {
+            let stream = TcpStream::connect(endpoint)
+                .await
+                .map_err(|_| ObservationError::Disconnected)?;
+            client_async_with_config(request, stream, Some(config))
+                .await
+                .map_err(|_| ObservationError::Disconnected)
+        })
+        .await
+        .map_err(|_| ObservationError::Timeout)??;
+        let mut page = Self {
+            socket: Some(socket),
+            next_id: 1,
+            target_id: String::new(),
+            session_id: String::new(),
+        };
+        let version = page
+            .command("Browser.getVersion", json!({}), Route::Browser)
+            .await?;
+        if version["revision"] != "@kitesurf" {
+            return Err(ObservationError::WrongEngine);
+        }
+        let target = page
+            .command(
+                "Target.createTarget",
+                json!({"url":"about:blank"}),
+                Route::Browser,
+            )
+            .await?;
+        page.target_id = read_id(&target, "targetId")?;
+        let attach = page
+            .command(
+                "Target.attachToTarget",
+                json!({"targetId":page.target_id,"flatten":true}),
+                Route::Browser,
+            )
+            .await?;
+        page.session_id = read_id(&attach, "sessionId")?;
+        let navigation = page
+            .command(
+                "Page.navigate",
+                json!({"url":fixture.as_str()}),
+                Route::Page,
+            )
+            .await?;
+        if navigation.get("errorText").is_some() || read_id(&navigation, "frameId").is_err() {
+            return Err(ObservationError::Rejected);
+        }
+        Ok(page)
+    }
+
+    /// Reads URL, title and body text together in one synchronous main-document evaluation.
+    pub async fn document(&mut self) -> Result<Document, ObservationError> {
+        let result = self
+            .command(
+                "Runtime.evaluate",
+                json!({"expression":DOCUMENT,"returnByValue":true}),
+                Route::Page,
+            )
+            .await?;
+        if result.get("exceptionDetails").is_some() || result["result"]["type"] != "object" {
+            return Err(ObservationError::InvalidResult);
+        }
+        let document: Document = serde_json::from_value(result["result"]["value"].clone())
+            .map_err(|_| ObservationError::InvalidResult)?;
+        if document.url.len() > 8192
+            || Url::parse(&document.url).is_err()
+            || document.title.len() > 4 * 4096
+            || document.text.len() > 4 * 65_536
+        {
+            return Err(ObservationError::InvalidResult);
+        }
+        Ok(document)
+    }
+
+    /// Captures a PNG clip at the top-left of the page, with width and height in CSS pixels.
+    pub async fn screenshot(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Result<Vec<u8>, ObservationError> {
+        let (width, height) = (u32::from(width), u32::from(height));
+        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        let result = self
+            .command(
+                "Page.captureScreenshot",
+                json!({
+                    "format":"png","clip":{"x":0,"y":0,"width":width,"height":height,"scale":1}
+                }),
+                Route::Page,
+            )
+            .await?;
+        let encoded = result["data"]
+            .as_str()
+            .ok_or(ObservationError::InvalidResult)?;
+        let png = STANDARD
+            .decode(encoded)
+            .map_err(|_| ObservationError::InvalidResult)?;
+        let mut decoder = png::Decoder::new(Cursor::new(&png));
+        decoder.set_limits(png::Limits { bytes: MAX_MESSAGE });
+        let mut reader = decoder
+            .read_info()
+            .map_err(|_| ObservationError::InvalidResult)?;
+        if reader.info().size() != (width, height) || reader.info().animation_control.is_some() {
+            return Err(ObservationError::InvalidResult);
+        }
+        let size = reader
+            .output_buffer_size()
+            .filter(|s| *s <= MAX_MESSAGE)
+            .ok_or(ObservationError::InvalidResult)?;
+        reader
+            .next_frame(&mut vec![0; size])
+            .map_err(|_| ObservationError::InvalidResult)?;
+        reader
+            .finish()
+            .map_err(|_| ObservationError::InvalidResult)?;
+        Ok(png)
+    }
+
+    /// Closes the target once and verifies its removal from the CDP inventory.
+    /// Runtime resource reclamation requires separate evidence from the host.
+    pub async fn close(mut self) -> Result<(), ObservationError> {
+        let reply = self
+            .command(
+                "Target.closeTarget",
+                json!({"targetId":self.target_id}),
+                Route::Closing,
+            )
+            .await
+            .map_err(|_| ObservationError::CloseUnconfirmed)?;
+        if reply["success"].as_bool() != Some(true) {
+            return Err(ObservationError::CloseUnconfirmed);
+        }
+        let inventory = self
+            .command("Target.getTargets", json!({}), Route::Closing)
+            .await
+            .map_err(|_| ObservationError::CloseUnconfirmed)?;
+        let targets = inventory["targetInfos"]
+            .as_array()
+            .ok_or(ObservationError::CloseUnconfirmed)?;
+        for target in targets {
+            if read_id(target, "targetId").map_err(|_| ObservationError::CloseUnconfirmed)?
+                == self.target_id
+            {
+                return Err(ObservationError::CloseUnconfirmed);
+            }
+        }
+        let mut socket = self
+            .socket
+            .take()
+            .ok_or(ObservationError::CloseUnconfirmed)?;
+        timeout(DEADLINE, socket.close(None))
+            .await
+            .map_err(|_| ObservationError::CloseUnconfirmed)?
+            .map_err(|_| ObservationError::CloseUnconfirmed)?;
+        Ok(())
+    }
+
+    async fn command(
+        &mut self,
+        method: &str,
+        params: Value,
+        route: Route,
+    ) -> Result<Value, ObservationError> {
+        // Moving the socket into the future also fences cancellation between send and reply.
+        let mut socket = self.socket.take().ok_or(ObservationError::Disconnected)?;
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(ObservationError::Protocol)?;
+        let session = match route {
+            Route::Browser | Route::Closing => None,
+            Route::Page => Some(self.session_id.as_str()),
+        };
+        let mut command = CdpCommand::new(id, method, params);
+        if let Some(session) = session {
+            command = command.with_session_id(session);
+        }
+        let message = serde_json::to_string(&command).map_err(|_| ObservationError::Protocol)?;
+        let result = timeout(DEADLINE, async {
+            socket
+                .send(Message::text(message))
+                .await
+                .map_err(|_| ObservationError::Disconnected)?;
+            for _ in 0..1024 {
+                let frame = socket.next().await.ok_or(ObservationError::Disconnected)?;
+                let message = match frame.map_err(|_| ObservationError::Disconnected)? {
+                    Message::Text(text) => text,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(_) => return Err(ObservationError::Disconnected),
+                    _ => return Err(ObservationError::Protocol),
+                };
+                match CdpIncoming::from_json(message.as_bytes())
+                    .map_err(|_| ObservationError::Protocol)?
+                {
+                    CdpIncoming::Response {
+                        id: reply_id,
+                        result,
+                        session_id,
+                    } if reply_id == id && session_id.as_deref() == session => return Ok(result),
+                    CdpIncoming::ProtocolError {
+                        id: reply_id,
+                        session_id,
+                        ..
+                    } if reply_id == id && session_id.as_deref() == session => {
+                        return Err(ObservationError::Rejected);
+                    }
+                    CdpIncoming::Event {
+                        method,
+                        params,
+                        session_id,
+                    } => {
+                        let detached = match method.as_str() {
+                            "Target.detachedFromTarget" => {
+                                params["sessionId"].as_str() == Some(self.session_id.as_str())
+                            }
+                            "Target.targetDestroyed" | "Target.targetCrashed" => {
+                                params["targetId"].as_str() == Some(self.target_id.as_str())
+                            }
+                            "Inspector.detached" | "Inspector.targetCrashed" => {
+                                session_id.as_deref() == Some(self.session_id.as_str())
+                            }
+                            _ => false,
+                        };
+                        let closing_event = matches!(route, Route::Closing)
+                            && matches!(
+                                method.as_str(),
+                                "Target.detachedFromTarget"
+                                    | "Target.targetDestroyed"
+                                    | "Inspector.detached"
+                            );
+                        if detached && !closing_event {
+                            return Err(ObservationError::Disconnected);
+                        }
+                    }
+                    _ => return Err(ObservationError::Protocol),
+                }
+            }
+            Err(ObservationError::Protocol)
+        })
+        .await
+        .map_err(|_| ObservationError::Timeout)??;
+        self.socket = Some(socket);
+        Ok(result)
+    }
+}
+
+fn read_id(reply: &Value, key: &str) -> Result<String, ObservationError> {
+    reply[key]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or(ObservationError::InvalidResult)
+}
