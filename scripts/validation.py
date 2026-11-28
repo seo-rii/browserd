@@ -402,10 +402,10 @@ def private_json(path: Path, value: dict) -> None:
     path.chmod(0o600)
 
 
-def failed_rust_tests(log_path: Path, root: Path) -> list[str]:
-    """Publish only checked-in test function names, never log text or runtime module prefixes."""
+def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
+    """Report only source-verified Rust identifiers and locations."""
     name = rb"[a-z_][a-z0-9_]{0,127}"
-    case = rb"(?:" + name + rb"::){0,12}(" + name + rb")"
+    case = rb"((?:" + name + rb"::){0,12}" + name + rb")"
     status = re.compile(rb"^test " + case + rb" \.\.\. FAILED\r?$", re.MULTILINE)
     summary = re.compile(rb"^    " + case + rb"\r?$")
     try:
@@ -413,21 +413,22 @@ def failed_rust_tests(log_path: Path, root: Path) -> list[str]:
                 path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as log:
             info = os.fstat(log.fileno())
             if not stat.S_ISREG(info.st_mode):
-                return []
+                return {}
             limit = 512 * 1024
             log.seek(max(0, info.st_size - limit))
             tail = log.read(limit)
             if info.st_size > limit:
                 tail = tail.partition(b"\n")[2]
 
-        candidates = set(match[1] for match in status.finditer(tail))
+        failed = {match[1] for match in status.finditer(tail)}
         # A verbose panic can push the individual status lines outside the retained tail.
         for block in re.finditer(rb"(?m)^failures:\r?\n((?:    [^\n]{1,512}\n)+)\r?\ntest result: FAILED\.", tail):
             for line in block[1].splitlines():
                 if match := summary.fullmatch(line):
-                    candidates.add(match[1])
+                    failed.add(match[1])
+        candidates = {case_name.rsplit(b"::", 1)[-1] for case_name in failed}
         if not candidates or len(candidates) > 256:
-            return []
+            return {}
 
         alternatives = b"|".join(sorted(candidates)).decode("ascii")
         declaration = rf"^[[:blank:]]*(async[[:blank:]]+)?fn[[:blank:]]+({alternatives})[[:blank:]]*\("
@@ -438,17 +439,62 @@ def failed_rust_tests(log_path: Path, root: Path) -> list[str]:
             source = grep.stdout.read(256 * 1024 + 1)
             if len(source) > 256 * 1024:
                 grep.kill()
-                return []
+                return {}
             if grep.wait() != 0:
-                return []
+                return {}
     except (OSError, subprocess.SubprocessError):
-        return []
+        return {}
 
-    tests = re.findall(
+    test_declaration = re.compile(
         rb"(?m)^[ \t]*#\[(?:test|tokio::test(?:\([^\n\]]{0,256}\))?)\][ \t]*\n"
         rb"(?:[ \t]*#\[[^\n]{1,256}\][ \t]*\n){0,4}"
-        rb"[ \t]*(?:async[ \t]+)?fn[ \t]+(" + name + rb")[ \t]*\(", source)
-    return [item.decode("ascii") for item in sorted(candidates.intersection(tests))[:32]]
+        rb"[ \t]*(?:async[ \t]+)?fn[ \t]+(" + name + rb")[ \t]*\(")
+    names = sorted(candidates.intersection(test_declaration.findall(source)))[:32]
+    if not names:
+        return {}
+    report = {"failed_rust_tests": [item.decode("ascii") for item in names]}
+    # Use a line from the libtest thread header, never an assertion, backtrace or error.
+    # Absolute paths and characters outside ordinary repository identifiers are excluded.
+    panic = re.compile(rb"(?m)^thread '" + case + rb"'(?: \([0-9]{1,20}\))? panicked at "
+                       rb"((?:[a-z0-9_][a-z0-9_-]*/){0,12}[a-z0-9_][a-z0-9_-]*\.rs):"
+                       rb"([1-9][0-9]{0,6}):[1-9][0-9]{0,6}:\r?$")
+    sites = {}
+    for match in panic.finditer(tail):
+        thread, path, line = match.groups()
+        leaf = thread.rsplit(b"::", 1)[-1]
+        if thread in failed and leaf in names and len(path) <= 256:
+            sites.setdefault(leaf, (path, int(line)))
+    if not sites:
+        return report
+
+    # Get sizes, paths and object IDs from the commit itself, ignoring working tree files.
+    paths = {path for path, _ in sites.values()}
+    try:
+        files = subprocess.check_output(["git", "ls-tree", "-lz", "HEAD", "--", *sorted(paths)],
+                                        cwd=root, stderr=subprocess.DEVNULL)
+        locations = []
+        budget = 4 * 1024 * 1024
+        for record in files.split(b"\0"):
+            if not record:
+                continue
+            entry, path = record.split(b"\t", 1)
+            mode, kind, oid, size = entry.split()
+            if (path not in paths or mode not in {b"100644", b"100755"} or kind != b"blob"
+                    or int(size) > min(1024 * 1024, budget)):
+                continue
+            budget -= int(size)
+            contents = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root,
+                                               stderr=subprocess.DEVNULL)
+            line_count = contents.count(b"\n") + int(bool(contents) and not contents.endswith(b"\n"))
+            for leaf in sorted(set(test_declaration.findall(contents)).intersection(sites)):
+                header_path, line = sites[leaf]
+                if header_path == path and line <= line_count:
+                    locations.append({"name": leaf.decode("ascii"), "path": path.decode("ascii"), "line": line})
+        if locations:
+            report["failed_rust_test_locations"] = locations
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return report
 
 
 def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, str],
@@ -517,9 +563,7 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
         private_json(report_path, report)
         if code:
             if command.argv[:2] == ("cargo", "test"):
-                names = failed_rust_tests(log_path, command.cwd)
-                if names:
-                    entry["failed_rust_tests"] = names
+                entry.update(rust_failure_diagnostics(log_path, command.cwd))
             if (code == 2 and expected is not None and tier in {"kernel", "soak"}
                     and command.name == f"{tier}-real-browser"):
                 report["status"] = "blocked"
