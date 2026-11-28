@@ -32,3 +32,15 @@ The host sends the admission ticket and the fixed engine revision and profile to
 The host gives the engine a loopback `SessionEgress` service binding through `EngineHost.egress`. For a GET or HEAD, that binding calls `BROWSERD_POLICY.forward(id, request, deadline)`. The lease ID travels as a private RPC argument. The service must recheck ownership, revocation and the absolute deadline immediately before transport, apply DNS/IP policy at connect time and return one HTTP hop with manual redirects. Admission has a five-second deadline. Each hop has at most ten seconds and must complete within its lease. The host rejects WebSocket upgrades and other methods before reaching the bridge.
 
 The included policy service is an in-memory, loopback fixture. Production requires the browserd lease and egress bridge, verified isolation and cleanup evidence. The fixture exercises host boundaries and cannot establish Chromium parity, client-disconnect cleanup or safe production DNS handling. Browserd routing and capabilities require separate qualification.
+
+## Production lifecycle gate
+
+The Kitesurf session ID can correlate engine telemetry with a granted connection.
+The pinned session implementation emits its end event before scheduling isolate
+retirement. The retirement path increments the kill counter on both resolution and
+rejection. Browserd releases a slot when the session lifecycle reports successful
+termination. The fixture therefore cannot be registered as a production shard
+factory. A production host must identify the exact lease and generation and prove
+reclamation, or keep the tenant's capacity charged while cleanup is unresolved.
+Exercise close-response loss and delayed retirement with the same lease before
+allowing a read-only tenant session. [Kitesurf session disposal](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/connection.ts#L408-L470), [isolate retirement](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/page-script-generation.ts#L53-L66), [browserd route closure](https://github.com/seo-rii/browserd/blob/91543171528958136617a7f0814342b9963bd9fe/bins/browser-worker/src/session_shard_router.rs).
