@@ -229,6 +229,37 @@ impl AttachmentManager {
         )
     }
 
+    /// Create a native session route whose only ingress is a private in-process grant.
+    pub fn kitesurf_session_grant(
+        &self,
+        fence: EgressFence,
+        binding: RouteBinding,
+    ) -> Result<crate::KitesurfReadGrant, crate::KitesurfReadError> {
+        let claim = {
+            let mut state = self.inner.lock_state();
+            if state.shutting_down {
+                return Err(crate::KitesurfReadError::Grant);
+            }
+            RouteClaim::new(
+                state
+                    .allocate_endpoint()
+                    .map_err(|_| crate::KitesurfReadError::Grant)?,
+                fence,
+            )
+        };
+        let routes = &self.inner.routes;
+        let grant = crate::KitesurfReadGrant::with_scope(
+            routes.clone(),
+            claim.clone(),
+            self.inner.handler.clone(),
+            None,
+        )?;
+        routes
+            .bind_session_route(&claim, binding, self.now())
+            .map_err(|_| crate::KitesurfReadError::Grant)?;
+        Ok(grant)
+    }
+
     pub async fn install(
         &self,
         prepared: &PreparedAttachmentReceipt,

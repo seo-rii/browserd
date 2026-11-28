@@ -574,3 +574,95 @@ async fn pinned_engine_and_typed_worker_read_through_the_installed_route() -> an
     fixture.app.daemon.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn session_route_binds_worker_renewal_and_checks_native_destinations() -> anyhow::Result<()> {
+    let fixture = BrokerFixture::start().await?;
+    let fence = runtime_fence();
+    let worker = "w".repeat(32);
+    let request = json!({"tenant_id":fixture.tenant, "egress_fence":fence, "instance_id":INSTANCE, "lease_id":OWNER_LEASE,
+        "connection_generation":17,"binding_digest_hex":"ab".repeat(32),"profile":"public-web-default","ttl_millis":4000});
+    assert_eq!(
+        fixture
+            .post("sessions", &"s".repeat(32), &request)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let issued = fixture.post("sessions", &worker, &request).await?;
+    assert_eq!(issued.status(), StatusCode::OK);
+    let issued: Value = issued.json().await?;
+    let ticket = issued["ticket"].as_str().expect("issued ticket");
+    assert_eq!(
+        fixture.post("sessions", &worker, &request).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture.post("claim", ticket, &profile()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let claim = fixture
+        .post(
+            "claim",
+            ticket,
+            &json!({"engine":ENGINE,"profile":super::SESSION_PROFILE}),
+        )
+        .await?;
+    assert_eq!(claim.status(), StatusCode::OK);
+    let claim: Value = claim.json().await?;
+    let id = claim["id"].as_str().expect("lease capability");
+    let status = json!({"instanceId":INSTANCE,"generation":"17"});
+    assert_eq!(
+        fixture.post("read-active", id, &status).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    let scope = json!({"egress_fence":fence,"instance_id":INSTANCE,"connection_generation":17});
+    let mut renew = scope.clone();
+    renew["ttl_millis"] = json!(10000);
+    assert_eq!(
+        fixture
+            .post("sessions/renew", &worker, &renew)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    renew["connection_generation"] = json!(18);
+    assert_eq!(
+        fixture
+            .post("sessions/renew", &worker, &renew)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}/", blocked.local_addr()?);
+    let response = fixture.post("forward", id, &hop("17", &url)).await?;
+    // The native proxy may expose the refusal as a synthetic HTTP response.
+    if response.status().is_success() {
+        assert!(
+            response.json::<Value>().await?["status"]
+                .as_u64()
+                .is_some_and(|s| s >= 400)
+        );
+    }
+    no_connections(&blocked).await;
+    assert_eq!(
+        fixture
+            .post("sessions/end", &worker, &scope)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        fixture.post("read-active", id, &status).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .post("sessions/end", &worker, &scope)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    Ok(())
+}

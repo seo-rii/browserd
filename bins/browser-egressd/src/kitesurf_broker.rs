@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header:
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use browserd_core::TenantId;
+use browserd_core::{EgressFence, TenantId};
 use browserd_egress::{CanonicalUrl, KitesurfReadGrant};
 use browserd_egress_control::ActiveInstallResponse;
 use serde::{Deserialize, Serialize};
@@ -23,22 +23,51 @@ use super::AppState;
 
 const ENGINE: &str = "615b974a367b8a1751893c2e569330a447c84f97";
 const PROFILE: &str = "browserd-fixture-read-v1";
+const SESSION_PROFILE: &str = "browserd-session-read-v1";
 const MAX_HOP: Duration = Duration::from_secs(10);
 
 pub(super) fn configured_routes(app: &AppState) -> anyhow::Result<Router> {
     let capacity = match std::env::var("BROWSER_EGRESS_KITESURF_MAX_GRANTS") {
-        Err(std::env::VarError::NotPresent) => return Ok(Router::new()),
+        Err(std::env::VarError::NotPresent) => 128,
         value => value?.parse::<usize>()?,
     };
     anyhow::ensure!(
         (1..=1024).contains(&capacity),
         "Kitesurf grant capacity must be 1..=1024"
     );
-    Ok(routes(app.clone(), capacity))
+    let expected_digest = std::env::var("BROWSERD_EGRESS_POLICY_DIGEST")
+        .ok()
+        .map(|hex| {
+            super::parse_digest(&hex)
+                .map_err(|_| anyhow::anyhow!("invalid Kitesurf public-web policy digest"))
+        })
+        .transpose()?;
+    Ok(broker_routes(app.clone(), capacity, expected_digest))
 }
 
+#[cfg(test)]
 fn routes(app: AppState, capacity: usize) -> Router {
+    broker_routes(app, capacity, None)
+}
+
+fn broker_routes(app: AppState, capacity: usize, expected_digest: Option<[u8; 32]>) -> Router {
+    let entries: Arc<Mutex<HashMap<[u8; 32], Entry>>> = Arc::default();
+    let weak = Arc::downgrade(&entries);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(entries) = weak.upgrade() else {
+                break;
+            };
+            if let Ok(mut entries) = entries.lock() {
+                reap(&mut entries);
+            }
+        }
+    });
     Router::new()
+        .route("/v1/kitesurf/sessions", post(open_session))
+        .route("/v1/kitesurf/sessions/end", post(end_session))
+        .route("/v1/kitesurf/sessions/renew", post(renew_session))
         .route("/v1/kitesurf/issue", post(issue))
         .route("/v1/kitesurf/claim", post(claim))
         .route("/v1/kitesurf/read-active", post(read_active))
@@ -48,7 +77,8 @@ fn routes(app: AppState, capacity: usize) -> Router {
         .with_state(Broker {
             app,
             slots: Arc::new(Semaphore::new(capacity)),
-            entries: Arc::default(),
+            entries,
+            expected_digest,
         })
 }
 
@@ -56,11 +86,13 @@ fn routes(app: AppState, capacity: usize) -> Router {
 struct Broker {
     app: AppState,
     slots: Arc<Semaphore>,
+    expected_digest: Option<[u8; 32]>,
     entries: Arc<Mutex<HashMap<[u8; 32], Entry>>>,
 }
 
 struct Entry {
     _slot: OwnedSemaphorePermit,
+    session: Option<EgressFence>,
     grant: KitesurfReadGrant,
     scope: LeaseScope,
     deadline: Instant,
@@ -75,6 +107,20 @@ impl Entry {
             .saturating_duration_since(now)
             .min(self.grant.remaining_lifetime())
     }
+
+    fn finish(&self) -> bool {
+        if self.session.is_some() {
+            self.grant.finish_session()
+        } else {
+            self.grant.revoke();
+            true
+        }
+    }
+}
+
+fn reap(entries: &mut HashMap<[u8; 32], Entry>) {
+    let now = Instant::now();
+    entries.retain(|_, e| !e.remaining(now).is_zero() || !e.finish());
 }
 
 impl Broker {
@@ -161,13 +207,7 @@ async fn issue(
         return Err(StatusCode::BAD_REQUEST);
     }
     let now = Instant::now();
-    broker.entries()?.retain(|_, entry| {
-        if entry.remaining(now).is_zero() {
-            entry.grant.revoke();
-            return false;
-        }
-        true
-    });
+    reap(&mut *broker.entries()?);
     let slot = broker
         .slots
         .clone()
@@ -185,39 +225,231 @@ async fn issue(
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let grant = grant.map_err(|_| StatusCode::CONFLICT)?;
+    publish(
+        &broker,
+        grant,
+        slot,
+        None,
+        LeaseScope {
+            lease_id: input.lease_id,
+            instance_id: input.instance_id,
+            generation: input.connection_generation.to_string(),
+        },
+        now + Duration::from_millis(input.ttl_millis),
+    )
+}
+
+fn publish(
+    broker: &Broker,
+    grant: KitesurfReadGrant,
+    slot: OwnedSemaphorePermit,
+    session: Option<EgressFence>,
+    scope: LeaseScope,
+    deadline: Instant,
+) -> Result<Json<Issued>, StatusCode> {
     let ticket = secret();
     let id = secret();
     let ticket_key = digest(&ticket);
     let mut entries = broker.entries()?;
-    if entries.contains_key(&ticket_key) || entries.contains_key(&digest(&id)) || id == ticket {
-        grant.revoke();
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let publish_time = Instant::now();
-    let deadline = (now + Duration::from_millis(input.ttl_millis))
-        .min(publish_time + grant.remaining_lifetime());
-    if deadline.saturating_duration_since(publish_time).as_millis() == 0 {
-        grant.revoke();
+    let now = Instant::now();
+    let deadline = deadline.min(now + grant.remaining_lifetime());
+    let generation = scope.generation.clone();
+    let entry = Entry {
+        _slot: slot,
+        grant,
+        scope,
+        session,
+        deadline,
+        unclaimed_lease: Some(id.clone()),
+    };
+    if deadline <= now
+        || entries.contains_key(&ticket_key)
+        || entries.contains_key(&digest(&id))
+        || ticket == id
+    {
+        entry.finish();
         return Err(StatusCode::CONFLICT);
     }
-    let generation = input.connection_generation.to_string();
-    entries.insert(
-        ticket_key,
-        Entry {
-            _slot: slot,
-            grant,
-            scope: LeaseScope {
-                lease_id: input.lease_id,
-                instance_id: input.instance_id,
-                generation: generation.clone(),
-            },
-            deadline,
-            unclaimed_lease: Some(id),
-        },
-    );
+    entries.insert(ticket_key, entry);
     Ok(Json(Issued { ticket, generation }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRequest {
+    tenant_id: TenantId,
+    egress_fence: EgressFence,
+    instance_id: Uuid,
+    lease_id: String,
+    connection_generation: NonZeroU64,
+    profile: String,
+    binding_digest_hex: String,
+    ttl_millis: u64,
+}
+
+async fn open_session(
+    State(broker): State<Broker>,
+    headers: HeaderMap,
+    Json(input): Json<SessionRequest>,
+) -> Result<Json<Issued>, StatusCode> {
+    authorize_session(&broker, &headers, &input.egress_fence)?;
+    broker
+        .app
+        .safety_cache
+        .with_fresh_snapshot(|_| ())
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let digest =
+        super::parse_digest(&input.binding_digest_hex).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if input.profile != "public-web-default"
+        || digest == [0; 32]
+        || broker
+            .expected_digest
+            .is_some_and(|expected| expected != digest)
+        || input.instance_id.is_nil()
+        || input.lease_id.is_empty()
+        || input.lease_id.len() > 128
+        || !input
+            .lease_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !(1..=300_000).contains(&input.ttl_millis)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    reap(&mut *broker.entries()?);
+    let slot = broker
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let ttl = Duration::from_millis(input.ttl_millis);
+    tokio::task::spawn_blocking(move || {
+        let grant = broker
+            .app
+            .daemon
+            .kitesurf_session_grant(input.tenant_id, input.egress_fence.clone(), ttl)
+            .map_err(|_| StatusCode::CONFLICT)?;
+        let scope = LeaseScope {
+            lease_id: input.lease_id,
+            instance_id: input.instance_id,
+            generation: input.connection_generation.to_string(),
+        };
+        publish(
+            &broker,
+            grant,
+            slot,
+            Some(input.egress_fence),
+            scope,
+            Instant::now() + ttl,
+        )
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+fn authorize_session(
+    broker: &Broker,
+    headers: &HeaderMap,
+    fence: &EgressFence,
+) -> Result<(), StatusCode> {
+    if headers.get_all(AUTHORIZATION).iter().count() != 1 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    broker
+        .app
+        .credentials
+        .authorize_worker(headers, fence)
+        .map_err(|_| StatusCode::FORBIDDEN)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionIdRequest {
+    egress_fence: EgressFence,
+    instance_id: Uuid,
+    connection_generation: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Renew {
+    egress_fence: EgressFence,
+    instance_id: Uuid,
+    connection_generation: NonZeroU64,
+    ttl_millis: u64,
+}
+
+fn session_key(
+    entries: &HashMap<[u8; 32], Entry>,
+    fence: &EgressFence,
+    instance: Uuid,
+    generation: NonZeroU64,
+) -> Result<Option<[u8; 32]>, StatusCode> {
+    let Some((key, entry)) = entries
+        .iter()
+        .find(|(_, entry)| entry.session.as_ref() == Some(fence))
+    else {
+        return Ok(None);
+    };
+    if entry.scope.instance_id != instance || entry.scope.generation != generation.to_string() {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Some(*key))
+}
+
+async fn end_session(
+    State(broker): State<Broker>,
+    headers: HeaderMap,
+    Json(input): Json<SessionIdRequest>,
+) -> Result<StatusCode, StatusCode> {
+    authorize_session(&broker, &headers, &input.egress_fence)?;
+    let mut entries = broker.entries()?;
+    if let Some(key) = session_key(
+        &entries,
+        &input.egress_fence,
+        input.instance_id,
+        input.connection_generation,
+    )? && entries[&key].finish()
+    {
+        entries.remove(&key);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn renew_session(
+    State(broker): State<Broker>,
+    headers: HeaderMap,
+    Json(input): Json<Renew>,
+) -> Result<StatusCode, StatusCode> {
+    authorize_session(&broker, &headers, &input.egress_fence)?;
+    broker
+        .app
+        .safety_cache
+        .with_fresh_snapshot(|_| ())
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !(1..=300_000).contains(&input.ttl_millis) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut entries = broker.entries()?;
+    let key = session_key(
+        &entries,
+        &input.egress_fence,
+        input.instance_id,
+        input.connection_generation,
+    )?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let entry = entries.get_mut(&key).ok_or(StatusCode::NOT_FOUND)?;
+    if entry.remaining(Instant::now()).is_zero() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let ttl = Duration::from_millis(input.ttl_millis);
+    entry
+        .grant
+        .renew_session(ttl)
+        .map_err(|_| StatusCode::CONFLICT)?;
+    entry.deadline = Instant::now() + entry.grant.remaining_lifetime();
+    Ok(StatusCode::NO_CONTENT)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimRequest {
@@ -248,7 +480,7 @@ async fn claim(
     headers: HeaderMap,
     Json(input): Json<ClaimRequest>,
 ) -> Result<Json<Claimed>, StatusCode> {
-    if input.engine != ENGINE || input.profile != PROFILE {
+    if input.engine != ENGINE {
         return Err(StatusCode::FORBIDDEN);
     }
     broker
@@ -258,10 +490,15 @@ async fn claim(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let ticket_key = credential(&headers)?;
     let mut entries = broker.entries()?;
-    if entries
-        .get(&ticket_key)
-        .is_none_or(|entry| entry.unclaimed_lease.is_none())
-    {
+    if entries.get(&ticket_key).is_none_or(|entry| {
+        entry.unclaimed_lease.is_none()
+            || input.profile
+                != if entry.session.is_some() {
+                    SESSION_PROFILE
+                } else {
+                    PROFILE
+                }
+    }) {
         return Err(StatusCode::FORBIDDEN);
     }
     let now = now_millis()?;
@@ -269,7 +506,7 @@ async fn claim(
     let remaining = u64::try_from(entry.remaining(Instant::now()).as_millis())
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if remaining == 0 {
-        entry.grant.revoke();
+        entry.finish();
         return Err(StatusCode::FORBIDDEN);
     }
     let expires_at = now
@@ -278,7 +515,7 @@ async fn claim(
     let id = entry.unclaimed_lease.take().ok_or(StatusCode::FORBIDDEN)?;
     let key = digest(&id);
     if entries.contains_key(&key) {
-        entry.grant.revoke();
+        entry.finish();
         return Err(StatusCode::CONFLICT);
     }
     let scope = entry.scope.clone();
@@ -414,8 +651,9 @@ async fn end(
             return Err(StatusCode::FORBIDDEN);
         }
         // Revocation cancels in-flight transport. It never credits a browser slot.
-        entry.grant.revoke();
-        entries.remove(&key);
+        if entry.finish() {
+            entries.remove(&key);
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
