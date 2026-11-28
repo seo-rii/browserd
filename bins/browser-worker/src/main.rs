@@ -47,6 +47,64 @@ fn main() -> ExitCode {
     }
 }
 
+fn open_kitesurf_runtime() -> Result<browser_worker::KitesurfRuntime, String> {
+    let workerd = env::var_os("BROWSERD_KITESURF_WORKERD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/browserd/kitesurf/workerd"));
+    let config = env::var_os("BROWSERD_KITESURF_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/browserd/kitesurf/host/runtime.capnp"));
+    let broker = if let Some(value) = env::var_os("BROWSERD_KITESURF_BROKER")
+        .or_else(|| env::var_os("BROWSER_EGRESS_CONTROL_BIND"))
+    {
+        value
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or("invalid Kitesurf broker socket address")?
+    } else {
+        let address = env::var("BROWSERD_EGRESS_CONTROL_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9081".into());
+        let url = url::Url::parse(&address).map_err(|_| "invalid native egress control URL")?;
+        if url.scheme() != "http"
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("invalid native egress control URL".into());
+        }
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+            _ => return Err("native egress control URL requires a loopback IP".into()),
+        };
+        SocketAddr::new(
+            ip,
+            url.port_or_known_default()
+                .ok_or("missing egress control port")?,
+        )
+    };
+    let token_path = env::var_os("BROWSERD_KITESURF_TOKEN_FILE").map(PathBuf::from);
+    let secret;
+    let credential = match token_path.as_deref() {
+        Some(file) => browser_worker::KitesurfCredential::File(file),
+        None => {
+            secret = env::var("BROWSERD_EGRESS_WORKER_TOKEN").map_err(
+                |_| "configure BROWSERD_EGRESS_WORKER_TOKEN or BROWSERD_KITESURF_TOKEN_FILE",
+            )?;
+            browser_worker::KitesurfCredential::Bearer(&secret)
+        }
+    };
+    browser_worker::KitesurfRuntime::new(&workerd, &config, broker, credential).map_err(|err| {
+        format!(
+            "Kitesurf runtime unavailable (workerd {}, bundle {}): {err}",
+            workerd.display(),
+            config.display()
+        )
+    })
+}
+
 fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     let worker_id = env::var("BROWSERD_WORKER_ID")
         .map_err(|_| "BROWSERD_WORKER_ID is required".to_owned())
@@ -379,11 +437,11 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
             .with_shared_context_policy(policy)
             .map_err(|_| "shared context policy does not match the Chromium artifact".to_owned())?;
     }
-    let factory = Arc::new(
+    let factory =
         ProductionSessionShardFactory::new(shard_config, sandbox, runtime.handle().clone())
             .map_err(|_| "production shard runtime is unsupported".to_owned())?
-            .with_runtime_safety(Arc::clone(&safety_cache)),
-    );
+            .with_runtime_safety(Arc::clone(&safety_cache));
+    let factory = Arc::new(factory.with_kitesurf(open_kitesurf_runtime()?));
     let router = Arc::new(
         SessionShardRouter::new(
             worker_id,

@@ -35,6 +35,7 @@ pub use session_shard_router::{
 };
 mod artifact_store;
 mod kitesurf_read_fixture;
+mod kitesurf_runtime;
 pub use artifact_scanner::{
     ArtifactScanResult, ArtifactScanner, ClamAvFreshnessPolicy, UnixClamAvScanner,
 };
@@ -43,3 +44,4 @@ pub use artifact_store::{
     ArtifactStoreConfig, ProductionArtifactStore,
 };
 pub use kitesurf_read_fixture::KitesurfReadFixtureFactory;
+pub use kitesurf_runtime::{KitesurfCredential, KitesurfRuntime};

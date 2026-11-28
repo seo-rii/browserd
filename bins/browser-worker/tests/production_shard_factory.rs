@@ -2915,3 +2915,134 @@ fn native_profile_admission_case(privileged_enabled: bool) {
 
 #[path = "support/shared_context_pool.rs"]
 mod shared_context_pool;
+
+#[test]
+#[ignore = "requires a packaged Kitesurf runtime, native broker and controlled HTTP origin"]
+fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
+    use browserd_core::SessionBackend;
+    use browserd_worker::{
+        ActionExecutionResult, WorkerActionCommand, WorkerIsolationProfile, WorkerNavigateWaitUntil,
+    };
+    use std::{env, path::Path};
+
+    let setting =
+        |name: &str| env::var(name).unwrap_or_else(|_| panic!("missing test setting {name}"));
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let worker = WorkerId::new(setting("BROWSERD_WORKER_ID")).expect("worker");
+    let epoch = setting("BROWSERD_KITESURF_TEST_WORKER_EPOCH")
+        .parse()
+        .expect("epoch");
+    let digest: [u8; 32] = hex::decode(setting("BROWSERD_EGRESS_POLICY_DIGEST"))
+        .expect("hex")
+        .try_into()
+        .expect("digest");
+    let config = ProductionSessionShardConfig::new(
+        worker.clone(),
+        epoch,
+        17,
+        identity(),
+        ChromiumConnectionConfig::default(),
+        EgressPolicyBinding::new("public-web-default", digest).expect("policy"),
+        Duration::from_secs(30),
+    )
+    .expect("shard config");
+    let chromium = Arc::new(FailingSandbox {
+        daemon_epoch: 17,
+        launches: Mutex::new(Vec::new()),
+        cancelled_specs: Mutex::new(Vec::new()),
+        claims: AtomicUsize::new(0),
+        kills: AtomicUsize::new(0),
+    });
+    let factory =
+        ProductionSessionShardFactory::new(config, chromium.clone(), runtime.handle().clone())
+            .expect("factory")
+            .with_kitesurf(
+                browser_worker::KitesurfRuntime::new(
+                    Path::new(&setting("BROWSERD_KITESURF_WORKERD")),
+                    Path::new(&setting("BROWSERD_KITESURF_CONFIG")),
+                    setting("BROWSERD_KITESURF_BROKER").parse().expect("broker"),
+                    browser_worker::KitesurfCredential::File(Path::new(&setting(
+                        "BROWSERD_KITESURF_TOKEN_FILE",
+                    ))),
+                )
+                .expect("runtime config"),
+            );
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let fence = OwnershipFence::new(worker.clone(), epoch, 1, 1);
+    let router = SessionShardRouter::new(
+        worker,
+        epoch,
+        Arc::new(factory),
+        Arc::new(RejectArtifacts),
+        1,
+    )
+    .expect("router");
+    let mut options = native_session_options();
+    options.backend = Some(SessionBackend::Kitesurf);
+    options.locale = "en-US".into();
+    options.timezone = "UTC".into();
+    options.network_policy_id = "public-web-default".into();
+    let context = router
+        .create_context_owned_with_placement(
+            &tenant,
+            &session,
+            &fence,
+            Some(&options),
+            WorkerIsolationProfile::SharedContext,
+        )
+        .expect("create Kitesurf session");
+    assert_eq!(context.backend, SessionBackend::Kitesurf);
+    assert_eq!(
+        context.effective_isolation,
+        WorkerIsolationProfile::DedicatedProcess
+    );
+    let url = setting("BROWSERD_KITESURF_TEST_URL");
+    let title = setting("BROWSERD_KITESURF_TEST_EXPECTED_TITLE");
+    for (command, expected) in [
+        (WorkerActionCommand::GetUrl, json!({"url":"about:blank"})),
+        (
+            WorkerActionCommand::Navigate {
+                url: url.clone(),
+                wait_until: WorkerNavigateWaitUntil::Load,
+            },
+            json!({"ok":true}),
+        ),
+        (WorkerActionCommand::Reload, json!({"ok":true})),
+        (WorkerActionCommand::GetUrl, json!({"url":url})),
+        (WorkerActionCommand::GetTitle, json!({"title":title})),
+    ] {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let binding = router
+            .inspect_typed_approval_until(
+                &tenant,
+                &session,
+                Some(&context.primary_page_id),
+                &fence,
+                &command,
+                deadline,
+            )
+            .expect("inspect");
+        let payload = serde_json::to_vec(&command).expect("action");
+        let mut approved = false;
+        let result = router
+            .execute_typed_browser_until(&binding, &payload, deadline, &mut |current| {
+                assert_eq!(&binding, current);
+                approved = true;
+                Ok(())
+            })
+            .expect("dispatch");
+        assert!(approved);
+        let ActionExecutionResult::Succeeded(bytes) = result else {
+            panic!("action failed: {command:?}")
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("result"),
+            expected
+        );
+    }
+    router
+        .close_context_fenced(&session, &fence)
+        .expect("dedicated process reaped and native route revoked");
+    assert!(chromium.launches.lock().expect("launches").is_empty());
+}
