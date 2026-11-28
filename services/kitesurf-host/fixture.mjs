@@ -9,8 +9,9 @@ import { join } from "node:path";
 import { ENGINE_REVISION } from "./hooks.mjs";
 
 const [source, mode, output] = process.argv.slice(2);
-if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output || mode === "bundle" && output)) {
-  throw new Error("usage: node fixture.mjs <prepared-kitesurf-checkout> serve | qualify | qualify-input | bundle <existing-output-directory>");
+const bundle = mode === "bundle" || mode === "bundle-session";
+if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output || bundle && output)) {
+  throw new Error("usage: node fixture.mjs <prepared-kitesurf-checkout> serve | qualify | qualify-input | {bundle,bundle-session} <existing-output-directory>");
 }
 
 const checkout = await realpath(source);
@@ -27,16 +28,18 @@ const destination = output ? await realpath(output) : undefined;
 // Inside the engine package, @kitesurf/engine/embed resolves via its own package.json exports.
 const staging = await mkdtemp(join(engine, ".browserd-host-"));
 try {
-  for (const file of ["index.mjs", "hooks.mjs", "egress.mjs", "read-fixture.mjs"]) {
+  const session = mode === "bundle-session";
+  const files = ["hooks.mjs", "egress.mjs", "read-fixture.mjs", ...(session ? ["session.mjs", "session-page.mjs"] : ["index.mjs"])];
+  for (const file of files) {
     await copyFile(join(import.meta.dirname, file), join(staging, file));
   }
-  await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
+  if (!bundle) await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
   const inputCheck = mode === "qualify-input";
   if (inputCheck) await copyFile(join(import.meta.dirname, "test/input-host.mjs"), join(staging, "input-host.mjs"));
   const compatibility_date = "2026-09-11";
   const host = {
-    name: "browserd-kitesurf-fixture",
-    main: inputCheck ? "./input-host.mjs" : "./index.mjs",
+    name: session ? "browserd-kitesurf" : "browserd-kitesurf-fixture",
+    main: session ? "./session.mjs" : inputCheck ? "./input-host.mjs" : "./index.mjs",
     base_dir: engine,
     compatibility_date,
     compatibility_flags: ["global_fetch_strictly_public"],
@@ -46,29 +49,32 @@ try {
     worker_loaders: [{ binding: "LOADER" }],
     rules: [{ type: "Text", globs: ["**/*.glue.js", "**/*.css", "**/*.dat"], fallthrough: true }],
     assets: { directory: join(engine, "public"), binding: "FONT_ASSETS", run_worker_first: true },
-    services: [{ binding: "BROWSERD_POLICY", service: "browserd-fixture-policy", entrypoint: "Policy" }],
-  };
-  const runId = randomUUID();
-  const policy = {
-    name: "browserd-fixture-policy", main: "./policy.mjs", compatibility_date,
-    workers_dev: false, preview_urls: false,
-    vars: { FIXTURE_RUN_ID: runId },
-    services: [{ binding: "CDP", service: host.name }],
+    services: [{ binding: "BROWSERD_POLICY", service: session ? "browserd-policy" : "browserd-fixture-policy", entrypoint: "Policy" }],
   };
   await writeFile(join(staging, "host.json"), JSON.stringify(host));
-  await writeFile(join(staging, "policy.json"), JSON.stringify(policy));
-  let port = Number(process.env.BROWSERD_KITESURF_FIXTURE_PORT ?? 8787);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid fixture port");
-  if (mode === "qualify" || inputCheck) {
-    const listener = createServer();
-    listener.listen(0, "127.0.0.1");
-    await once(listener, "listening");
-    port = listener.address().port;
-    await new Promise((resolve) => listener.close(resolve));
+  let args, port, runId;
+  if (bundle) {
+    args = ["deploy", "--dry-run", ...(session ? ["--minify"] : []), "--outdir", destination, "-c", "host.json"];
+  } else {
+    runId = randomUUID();
+    const policy = {
+      name: "browserd-fixture-policy", main: "./policy.mjs", compatibility_date,
+      workers_dev: false, preview_urls: false,
+      vars: { FIXTURE_RUN_ID: runId },
+      services: [{ binding: "CDP", service: host.name }],
+    };
+    await writeFile(join(staging, "policy.json"), JSON.stringify(policy));
+    port = Number(process.env.BROWSERD_KITESURF_FIXTURE_PORT ?? 8787);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid fixture port");
+    if (mode === "qualify" || inputCheck) {
+      const listener = createServer();
+      listener.listen(0, "127.0.0.1");
+      await once(listener, "listening");
+      port = listener.address().port;
+      await new Promise((resolve) => listener.close(resolve));
+    }
+    args = ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "-c", "policy.json", "-c", "host.json"];
   }
-  const args = mode === "bundle"
-    ? ["deploy", "--dry-run", "--outdir", destination, "-c", "host.json"]
-    : ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "-c", "policy.json", "-c", "host.json"];
   const child = spawn(wrangler, args, { cwd: staging, stdio: "inherit", env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
   const exited = new Promise((resolve, reject) => {
