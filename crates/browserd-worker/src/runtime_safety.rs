@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    ChromiumDriver, SandboxClient, TenantId, WorkerControlPlane, WorkerError,
+    BrowserDriver, SandboxClient, TenantId, WorkerControlPlane, WorkerError,
     WorkerIsolationProfile, WorkerSessionOptionsV1,
 };
 use browserd_core::{RuntimeSafetyCache, SafetySwitchSnapshot};
@@ -10,7 +10,7 @@ pub(crate) struct WorkerRuntimeSafety {
     pub(crate) cache: Arc<RuntimeSafetyCache>,
     chromium_digest: String,
 }
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub fn with_runtime_safety_cache(
         mut self,
         cache: Arc<RuntimeSafetyCache>,

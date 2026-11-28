@@ -10,9 +10,10 @@ use browserd_sandbox::CleanupReason;
 use browserd_session::OwnershipFence;
 use browserd_worker::{
     ActionExecutionResult, ApprovedActionError, ArtifactPublication, ArtifactReadRequest,
-    ArtifactReadStream, ArtifactStoreReceipt, ArtifactStoreRequest, ChromiumDriver,
-    CreatedSessionContext, DependencyError, GeneratedArtifactRequest, GeneratedArtifactSink,
-    LiveApprovalContext, SandboxClient, WorkerIsolationProfile, WorkerSessionOptionsV1,
+    ArtifactReadStream, ArtifactStoreReceipt, ArtifactStoreRequest, BrowserDriver,
+    CreatedSessionContext, DependencyError, EngineInstance, GeneratedArtifactRequest,
+    GeneratedArtifactSink, LiveApprovalContext, SandboxClient, WorkerIsolationProfile,
+    WorkerSessionOptionsV1,
 };
 
 const MAX_PARALLEL_SHARD_RENEWALS: usize = 8;
@@ -20,6 +21,12 @@ const MAX_PARALLEL_SHARD_RENEWALS: usize = 8;
 pub trait SessionShardLifecycle: Send + Sync + 'static {
     fn cleanup_failure_summary(&self) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Supply a stable key only when one qualification or heartbeat covers every member.
+    /// Legacy Chromium factories share the qualified process identified by its full fence.
+    fn engine_instance(&self) -> Option<EngineInstance> {
+        self.shard_fence().map(EngineInstance::Chromium)
     }
 
     fn shard_fence(&self) -> Option<ShardFence> {
@@ -198,8 +205,9 @@ impl GeneratedArtifactSink for RoutedGeneratedSink {
 #[derive(Clone)]
 pub struct ProvisionedSessionShard {
     primary_page_id: PageId,
-    driver: Arc<dyn ChromiumDriver>,
+    driver: Arc<dyn BrowserDriver>,
     lifecycle: Arc<dyn SessionShardLifecycle>,
+    engine_instance: Option<EngineInstance>,
     effective_isolation: WorkerIsolationProfile,
 }
 
@@ -207,7 +215,7 @@ impl ProvisionedSessionShard {
     #[must_use]
     pub fn new(
         primary_page_id: PageId,
-        driver: Arc<dyn ChromiumDriver>,
+        driver: Arc<dyn BrowserDriver>,
         lifecycle: Arc<dyn SessionShardLifecycle>,
     ) -> Self {
         Self::with_isolation(
@@ -221,13 +229,14 @@ impl ProvisionedSessionShard {
     #[must_use]
     pub fn with_isolation(
         primary_page_id: PageId,
-        driver: Arc<dyn ChromiumDriver>,
+        driver: Arc<dyn BrowserDriver>,
         lifecycle: Arc<dyn SessionShardLifecycle>,
         effective_isolation: WorkerIsolationProfile,
     ) -> Self {
         Self {
             primary_page_id,
             driver,
+            engine_instance: lifecycle.engine_instance(),
             lifecycle,
             effective_isolation,
         }
@@ -401,7 +410,7 @@ where
     fn routed_driver(
         &self,
         session_id: &SessionId,
-    ) -> Result<(Arc<dyn ChromiumDriver>, ActiveCall), DependencyError> {
+    ) -> Result<(Arc<dyn BrowserDriver>, ActiveCall), DependencyError> {
         let entry = self.entry(session_id)?;
         let Some((shard, active)) = Self::pin_active(entry)? else {
             return Err(DependencyError::Rejected);
@@ -417,9 +426,8 @@ where
                 continue;
             };
             if shard
-                .lifecycle
-                .shard_fence()
-                .is_none_or(|fence| shards.insert(fence))
+                .engine_instance
+                .is_none_or(|instance| shards.insert(instance))
             {
                 shard.lifecycle.qualify()?;
             }
@@ -431,7 +439,7 @@ where
         &self,
         session_id: &SessionId,
         fence: &OwnershipFence,
-    ) -> Result<(Arc<dyn ChromiumDriver>, ActiveCall), DependencyError> {
+    ) -> Result<(Arc<dyn BrowserDriver>, ActiveCall), DependencyError> {
         self.validate_fence(fence)?;
         let entry = self.entry(session_id)?;
         if entry.fence != *fence {
@@ -448,7 +456,7 @@ where
         tenant: &TenantId,
         session: &SessionId,
         fence: &OwnershipFence,
-    ) -> Result<(Arc<dyn ChromiumDriver>, ActiveCall), ApprovedActionError> {
+    ) -> Result<(Arc<dyn BrowserDriver>, ActiveCall), ApprovedActionError> {
         self.validate_fence(fence)
             .map_err(Self::map_approved_route_error)?;
         let entry = self
@@ -540,11 +548,11 @@ where
                             let Some((shard, _active)) = Self::pin_active(entry)? else {
                                 return Ok(());
                             };
-                            let first_for_shard = match shard.lifecycle.shard_fence() {
-                                Some(fence) => shards
+                            let first_for_shard = match shard.engine_instance {
+                                Some(instance) => shards
                                     .lock()
                                     .map_err(|_| DependencyError::Unavailable)?
-                                    .insert(fence),
+                                    .insert(instance),
                                 None => true,
                             };
                             if first_for_shard {
@@ -846,7 +854,7 @@ where
     }
 }
 
-impl<F, A> ChromiumDriver for SessionShardRouter<F, A>
+impl<F, A> BrowserDriver for SessionShardRouter<F, A>
 where
     F: SessionShardFactory,
     A: RoutedArtifactStore,

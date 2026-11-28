@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ActionApprovalRequirement, ActionStatus, ArtifactPublication, ArtifactScanVerdict,
-    ArtifactUpload, AuthenticatedPeer, ChromiumDriver, CreateSessionCommand, SandboxClient,
+    ArtifactUpload, AuthenticatedPeer, BrowserDriver, CreateSessionCommand, SandboxClient,
     WorkerActionSnapshot, WorkerApprovalSnapshot, WorkerArtifactSnapshot, WorkerControlPlane,
     WorkerError, WorkerPageSnapshot,
 };
@@ -1771,7 +1771,7 @@ pub struct WorkerControlPlaneRpcHandler<D, S> {
     artifact_streams: Arc<artifact_streams::ArtifactStreams>,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
     #[must_use]
     pub fn new(worker: Arc<WorkerControlPlane<D, S>>, peer: AuthenticatedPeer) -> Self {
         let capacity = worker
@@ -1936,7 +1936,7 @@ impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
 }
 
 #[async_trait]
-impl<D: ChromiumDriver, S: SandboxClient> WorkerRpcHandler for WorkerControlPlaneRpcHandler<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerRpcHandler for WorkerControlPlaneRpcHandler<D, S> {
     async fn handle(&self, request: WorkerRpcRequest) -> WorkerRpcResponse {
         let handler = Self {
             worker: self.worker.clone(),
@@ -1957,7 +1957,7 @@ impl<D: ChromiumDriver, S: SandboxClient> WorkerRpcHandler for WorkerControlPlan
     }
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
     fn action_receipt(
         &self,
         fence: &WorkerSessionFence,

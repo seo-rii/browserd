@@ -2,7 +2,7 @@
 use browserd_core::{NotificationAck, NotificationCommit, NotificationSourceFamily, WorkerId};
 use serde::{Deserialize, Serialize};
 
-use crate::{ChromiumDriver, SandboxClient, WorkerControlPlane, WorkerError};
+use crate::{BrowserDriver, SandboxClient, WorkerControlPlane, WorkerError};
 
 pub const MAX_NOTIFICATION_SCOPES_PER_PAGE: usize = 32;
 pub const MAX_NOTIFICATION_PAGE_DESCRIPTORS: usize = 8;
@@ -72,7 +72,7 @@ impl WorkerNotificationPage {
     }
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub fn pending_notifications(
         &self,
         peer: &crate::AuthenticatedPeer,

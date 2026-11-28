@@ -1207,16 +1207,20 @@ fn one_slow_renewal_does_not_hold_healthy_shards_behind_a_batch() {
 #[allow(clippy::expect_used)]
 fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
     use browserd_core::{LaunchGeneration, OwnerFence, ShardFence, ShardId, WorkerEpoch};
+    use browserd_worker::EngineInstance;
+
     struct FencedLifecycle {
-        fence: ShardFence,
+        instance: EngineInstance,
+        qualifications: AtomicUsize,
         calls: AtomicUsize,
         fail: bool,
     }
     impl SessionShardLifecycle for FencedLifecycle {
-        fn shard_fence(&self) -> Option<ShardFence> {
-            Some(self.fence.clone())
+        fn engine_instance(&self) -> Option<EngineInstance> {
+            Some(self.instance.clone())
         }
         fn qualify(&self) -> Result<(), DependencyError> {
+            self.qualifications.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn heartbeat(&self) -> Result<(), DependencyError> {
@@ -1263,33 +1267,59 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
     };
     let owner = OwnerFence::new(worker.clone(), WorkerEpoch::new(7).expect("nonzero epoch"));
     let shard = ShardId::new();
-    let first = Arc::new(FencedLifecycle {
-        fence: ShardFence::new(
+    let lifecycle = |instance, fail| {
+        Arc::new(FencedLifecycle {
+            instance,
+            qualifications: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            fail,
+        })
+    };
+    let first = lifecycle(
+        EngineInstance::Chromium(ShardFence::new(
             owner.clone(),
             shard.clone(),
             LaunchGeneration::new(1).expect("first generation"),
-        ),
-        calls: AtomicUsize::new(0),
-        fail: true,
-    });
-    let next = Arc::new(FencedLifecycle {
-        fence: ShardFence::new(
+        )),
+        true,
+    );
+    let next = lifecycle(
+        EngineInstance::Chromium(ShardFence::new(
             owner,
             shard,
             LaunchGeneration::new(2).expect("next generation"),
-        ),
-        calls: AtomicUsize::new(0),
-        fail: false,
-    });
+        )),
+        false,
+    );
+    let instance_id = uuid::Uuid::new_v4();
+    let remote = |generation| {
+        lifecycle(
+            EngineInstance::Kitesurf {
+                instance_id,
+                connection_generation: std::num::NonZeroU64::new(generation)
+                    .expect("nonzero generation"),
+            },
+            false,
+        )
+    };
+    let remote_first = remote(1);
+    let remote_next = remote(2);
     let factory = Arc::new(FenceFactory(Mutex::new(std::collections::VecDeque::from(
-        [first.clone(), first.clone(), next.clone()],
+        [
+            first.clone(),
+            first.clone(),
+            next.clone(),
+            remote_first.clone(),
+            remote_first.clone(),
+            remote_next.clone(),
+        ],
     ))));
-    let router = router(factory, Arc::new(RejectArtifacts), 3);
+    let router = router(factory, Arc::new(RejectArtifacts), 6);
     assert!(router.is_some());
     let Some(router) = router else {
         return;
     };
-    for placement in 1..=3 {
+    for placement in 1..=6 {
         assert!(
             router
                 .create_context_owned(
@@ -1300,6 +1330,7 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
                 .is_ok()
         );
     }
+    assert_eq!(ChromiumDriver::qualify(&router), Ok(()));
     assert_eq!(
         SandboxClient::heartbeat(&router, &worker, 7),
         Err(DependencyError::OutcomeUncertain)
@@ -1314,6 +1345,11 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
         1,
         "a different launch generation is not hidden by deduplication or another failure"
     );
+    assert_eq!(remote_first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(remote_next.calls.load(Ordering::SeqCst), 1);
+    for lifecycle in [first, next, remote_first, remote_next] {
+        assert_eq!(lifecycle.qualifications.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]
