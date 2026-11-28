@@ -46,6 +46,7 @@ if (typeof Worker === "function") {
 }`;
 
 const routes = new Map([
+  ["/worker-read", ["text/html", "<!doctype html><html><head><title>Owned worker fixture</title></head><body><main>Fenced fixture text</main></body></html>"]],
   ["/read", ["text/html", page]],
   ["/storage", ["text/html", "<!doctype html><main>storage fixture</main>"]],
   ["/frame", ["text/html", "<!doctype html><p>frame document</p>"]],
@@ -69,12 +70,20 @@ export class Policy extends WorkerEntrypoint {
     }
     if (ticket === "offline") throw new Error("fixture admission offline");
     if (ticket === "expired") return { id: ticket, expiresAt: 0 };
-    if (!["a", "b", "slow"].includes(ticket)) return null;
+    if (!["a", "b", "slow", "reader"].includes(ticket)) return null;
     if (spent.has(ticket)) return null;
     spent.add(ticket);
-    const grant = { id: ticket, generation: String(nextGeneration++), expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
-    leases.set(ticket, { grant, active: true });
+    const id = ticket === "reader" ? "worker-reader-lease" : ticket;
+    const grant = { id, generation: String(nextGeneration++), expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
+    if (ticket === "reader") grant.instanceId = "70b082bb-5f1a-4f38-a6e9-93829343a730";
+    leases.set(id, { grant, active: true });
     return grant;
+  }
+
+  fixtureReadActive(id, instance, generation) {
+    const entry = leases.get(id);
+    return id === "worker-reader-lease" && entry?.active === true && entry.grant.instanceId === instance &&
+      entry.grant.generation === generation && Date.now() < entry.grant.expiresAt;
   }
 
   async forward(id, generation, request, deadline) {

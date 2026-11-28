@@ -27,7 +27,7 @@ const destination = output ? await realpath(output) : undefined;
 // Inside the engine package, @kitesurf/engine/embed resolves via its own package.json exports.
 const staging = await mkdtemp(join(engine, ".browserd-host-"));
 try {
-  for (const file of ["index.mjs", "hooks.mjs", "egress.mjs"]) {
+  for (const file of ["index.mjs", "hooks.mjs", "egress.mjs", "read-fixture.mjs"]) {
     await copyFile(join(import.meta.dirname, file), join(staging, file));
   }
   await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
@@ -55,7 +55,8 @@ try {
   };
   await writeFile(join(staging, "host.json"), JSON.stringify(host));
   await writeFile(join(staging, "policy.json"), JSON.stringify(policy));
-  let port = 8787;
+  let port = Number(process.env.BROWSERD_KITESURF_FIXTURE_PORT ?? 8787);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid fixture port");
   if (mode === "qualify") {
     const listener = createServer();
     listener.listen(0, "127.0.0.1");
