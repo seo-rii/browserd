@@ -56,6 +56,15 @@ impl KitesurfRuntime {
         {
             return Err(io::Error::other("invalid Kitesurf runtime address or path"));
         }
+        let config = config.canonicalize()?;
+        let bundle = config
+            .parent()
+            .ok_or_else(|| io::Error::other("missing Kitesurf bundle"))?;
+        if token.canonicalize()?.starts_with(bundle) {
+            return Err(io::Error::other(
+                "keep the worker credential outside the engine bundle",
+            ));
+        }
         let token = OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -77,7 +86,6 @@ impl KitesurfRuntime {
             return Err(io::Error::other("invalid Kitesurf broker credential"));
         }
         let executable = executable.canonicalize()?;
-        let config = config.canonicalize()?;
         if !executable.is_file()
             || !config.is_file()
             || !Path::new("/usr/bin/bwrap").is_file()
@@ -327,6 +335,7 @@ impl EngineProcess {
         let mut command = Command::new("/usr/bin/bwrap");
         command.env_clear().args([
             "--unshare-all",
+            "--unshare-user",
             "--die-with-parent",
             "--new-session",
             "--as-pid-1",
