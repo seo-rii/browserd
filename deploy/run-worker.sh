@@ -15,7 +15,7 @@ if [ -z "${BROWSERD_KITESURF_CGROUP_ROOT:-}" ]; then
     printf '%s\n' '+cpu +memory +pids' > "$BROWSERD_KITESURF_CGROUP_ROOT/cgroup.subtree_control"
     export BROWSERD_KITESURF_CGROUP_ROOT
 fi
-# Type=notify keeps dependents waiting for the existing authenticated RPC probe.
+# Type=notify keeps dependents waiting for the worker RPC socket to accept connections.
 # The probe and notifier are spawned only after the worker enters its leaf, so
 # the unit's delegation root stays free of processes while enabling controllers.
 if [ -n "${NOTIFY_SOCKET:-}" ]; then
