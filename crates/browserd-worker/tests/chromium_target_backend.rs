@@ -804,6 +804,11 @@ async fn lost_command_response_taints_and_drains_instead_of_resuming() {
     assert!(stage.await.unwrap().is_err());
     assert!(drain.0.load(Ordering::SeqCst));
     assert!(manager.is_tainted());
+    assert!(!manager.is_ready());
+    assert_eq!(
+        backend.target_route("lost"),
+        Err(browserd_worker::ShardRuntimeError::OutcomeUncertain)
+    );
 }
 
 #[tokio::test]

@@ -3024,11 +3024,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         | OwnerActorError::Unavailable
                         | OwnerActorError::OutcomeUncertain)
                 );
-                if response.send(result).is_err() || failed {
-                    Err(OwnerActorError::OutcomeUncertain)
-                } else {
-                    Ok(())
-                }
+                self.reply_to_bootstrap(response, result, failed)
             }
             OwnerRequest::CloseTarget {
                 target_id,
@@ -3036,11 +3032,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             } => {
                 let result = Box::pin(self.close_target(&target_id, deadline)).await;
                 let failed = result.is_err();
-                if response.send(result).is_err() || failed {
-                    Err(OwnerActorError::OutcomeUncertain)
-                } else {
-                    Ok(())
-                }
+                self.reply_to_bootstrap(response, result, failed)
             }
             _ => Err(OwnerActorError::OutcomeUncertain),
         };
@@ -3049,6 +3041,26 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             return Err(OwnerActorError::UnknownOwnership);
         }
         result
+    }
+
+    fn reply_to_bootstrap<T>(
+        &self,
+        response: std_mpsc::SyncSender<Result<T, OwnerActorError>>,
+        result: Result<T, OwnerActorError>,
+        fatal: bool,
+    ) -> Result<(), OwnerActorError> {
+        if fatal {
+            // A caller can immediately try to reuse the shard after receiving the error.
+            // Close the mailbox before signaling drain so reentrant requests fail immediately.
+            if let Some(mailbox) = self.mailbox.upgrade() {
+                mailbox.mark_terminal();
+            }
+            self.ingress.taint_and_drain();
+        }
+        if response.send(result).is_err() || fatal {
+            return Err(OwnerActorError::OutcomeUncertain);
+        }
+        Ok(())
     }
 
     fn bootstrap_disposition(
