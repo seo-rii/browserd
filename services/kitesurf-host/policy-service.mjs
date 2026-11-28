@@ -44,26 +44,25 @@ async function requestBody(request, deadline) {
   if (Number(request.headers.get("content-length")) > limit) throw new Error("request body exceeds limit");
   const reader = request.body.getReader();
   const timer = setTimeout(() => { reader.cancel().catch(() => {}); }, Math.max(0, deadline - Date.now()));
-  const chunks = [];
+  const bytes = new Uint8Array(limit);
   let size = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (Date.now() >= deadline) throw new Error("request body expired");
       if (done) break;
+      if (value.byteLength > limit - size) {
+        await reader.cancel();
+        throw new Error("request body exceeds limit");
+      }
+      bytes.set(value, size);
       size += value.byteLength;
-      if (size > limit) throw new Error("request body exceeds limit");
-      chunks.push(value);
     }
   } finally {
     clearTimeout(timer);
-    if (size > limit) await reader.cancel();
     reader.releaseLock();
   }
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
-  return body.toBase64();
+  return bytes.subarray(0, size).toBase64();
 }
 
 // This entrypoint is private to the engine host. BROWSERD_EGRESS is a fixed
