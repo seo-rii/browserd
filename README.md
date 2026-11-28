@@ -1,24 +1,33 @@
 # browserd
 
 `browserd` is a Rust browser runtime for multitenant AI agents. It exposes a
-typed Skill API while keeping Chromium, CDP target identifiers, filesystem
+typed Skill API while keeping browser engines, CDP target identifiers, filesystem
 paths, and raw browser handles behind server-side capability boundaries.
 
 The authoritative product and architecture contract is [SPEC.md](SPEC.md).
 
 ## Session backend selection
 
-New sessions accept an optional `backend` field. Only Chromium is qualified.
-An explicit Chromium request commits to v2 session options. Keep the field
-omitted when retrying an existing legacy create with its idempotency key.
-Kitesurf requests return a failed creation operation before a browser session
-or fleet reservation is allocated.
+New sessions use Kitesurf by default for the `standard` feature profile with
+`public-web-default` network policy, `public` network class, `en-US` locale,
+`UTC` timezone, `auto_dismiss` dialogs and a device scale factor of 1.
+The viewport can be 16 to 2560 CSS pixels per side, up to 3,686,400 pixels in
+total. A custom user agent, a checkpoint restore, `dedicated_worker` isolation
+or other settings outside this profile select Chromium when `backend` is omitted.
 
-Roll out readers and workers before gateways start accepting explicit backend
-requests. Drain older workers before sending v2 options to that pool.
-During rollback, stop issuing explicit requests and retain v2-capable gateways
-and workers for the lifetime of their stored operations and retry window.
-The selected backend is fixed by the original admission.
+The Kitesurf worker runs one page per session. It supports navigation, reload,
+snapshots, page and node reads, approved clicks and fills, scrolling and PNG
+screenshots of the viewport or a clip within its dimensions. Set
+`"backend": "chromium"` for workflows that need file transfer, checkpointing,
+full-page screenshots or viewer control. Set `"backend": "kitesurf"` to require that engine. An
+explicit Kitesurf request with unsupported settings fails during admission.
+Install the [self-hosted Kitesurf runtime](services/kitesurf-host/README.md#build-and-configure-the-self-hosted-runtime)
+on the workers that serve these sessions.
+
+Retry session creation with the same idempotency key and original request
+body, including whether `backend` was supplied. The first admission fixes
+the engine for that session. Retried requests recorded before migration keep
+their original Chromium assignment.
 
 ## Safety status
 
