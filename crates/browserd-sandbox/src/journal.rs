@@ -800,9 +800,10 @@ impl FilePreparedShardJournal {
         {
             return Err(PreparedShardJournalError::UnsafeJournalFile);
         }
-        writer_lock
-            .try_lock()
-            .map_err(|_| PreparedShardJournalError::WriterAlreadyActive)?;
+        writer_lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => PreparedShardJournalError::WriterAlreadyActive,
+            std::fs::TryLockError::Error(error) => PreparedShardJournalError::io(error),
+        })?;
         let duplicate = directory
             .try_clone()
             .map_err(PreparedShardJournalError::io)?;
@@ -2249,6 +2250,8 @@ mod tests {
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use browserd_core::{LaunchGeneration, OwnerFence, ShardId, WorkerEpoch, WorkerId};
 
@@ -2351,6 +2354,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::panic)] // Distinct, redacted failure locations for the recovery checks.
     fn rename_without_parent_fsync_poisons_the_open_writer_until_reopen() {
         let directory = journal_directory();
         let fence = ShardFence::new(
@@ -2381,16 +2385,47 @@ mod tests {
             journal.records(),
             Err(PreparedShardJournalError::StorageUncertain)
         ));
+        // A concurrent fork can retain the locked open file description until exec.
+        // Keep a duplicate in a child blocked on an empty pipe to exercise that interval.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(
+                journal
+                    ._writer_lock
+                    .try_clone()
+                    .expect("duplicate writer lock"),
+            )
+            .spawn()
+            .expect("start child holding the writer lock");
         drop(journal);
+        let while_child_holds_lock = FilePreparedShardJournal::open(directory.path());
+        // wait closes the child's stdin, so cat writes no bytes and exits.
+        assert!(child.wait().expect("reap lock holder").success());
+        assert!(matches!(
+            while_child_holds_lock,
+            Err(PreparedShardJournalError::WriterAlreadyActive)
+        ));
 
-        let reopened = FilePreparedShardJournal::open(directory.path())
-            .expect("reopen must rebuild truth from the renamed record");
-        assert_eq!(
-            reopened
-                .records()
-                .expect("reopened journal must be usable")
-                .len(),
-            1
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reopened = loop {
+            match FilePreparedShardJournal::open(directory.path()) {
+                Ok(reopened) => break reopened,
+                Err(PreparedShardJournalError::WriterAlreadyActive) => {
+                    // Other parallel libtests can also fork while this writer is alive.
+                    assert!(Instant::now() < deadline, "writer lock was not released");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(PreparedShardJournalError::UnsafeDirectory) => {
+                    panic!("unsafe recovery directory")
+                }
+                Err(PreparedShardJournalError::UnsafeJournalFile) => panic!("unsafe recovery file"),
+                Err(PreparedShardJournalError::Corrupt(_)) => panic!("invalid recovery frame"),
+                Err(PreparedShardJournalError::Io(_)) => panic!("journal recovery I/O error"),
+                Err(_) => panic!("renamed record failed journal recovery"),
+            }
+        };
+        let records = reopened.records().expect("reopened journal must be usable");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].fence(), &fence);
     }
 }
