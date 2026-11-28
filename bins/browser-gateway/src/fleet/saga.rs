@@ -186,7 +186,6 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             reservation.key().operation_id().clone(),
             reservation.key().tenant_id().clone(),
             hex::encode(operation.intent().downstream_dedupe_key().as_bytes()),
-            reservation.canonical_request_hash(),
             reservation.worker().worker_epoch(),
             reservation.directory_fence().placement_version(),
             u64::try_from(operation.intent().accepted_at().timestamp_millis())
@@ -1112,53 +1111,54 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     }
 }
 
-// Keep the immutable operation identity and placement protocol fields explicit at both callers.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn worker_create_request(
+pub(crate) fn worker_create_request(
     operation_id: browserd_core::OperationId,
     tenant_id: TenantId,
     idempotency_key: String,
-    canonical_request_hash: [u8; 32],
     expected_worker_epoch: u64,
     placement_version: u64,
     now_unix_millis: u64,
     request: &SessionCreateRequest,
 ) -> WorkerCreateSessionRequest {
+    let requested_isolation = match request.isolation {
+        IsolationRequest::SharedContext => WorkerIsolationProfile::SharedContext,
+        IsolationRequest::TenantDedicatedShard => WorkerIsolationProfile::TenantDedicatedShard,
+        IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
+        IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
+    };
+    let options = WorkerSessionOptionsV1 {
+        backend: request.backend,
+        workload_class_hint: request.workload_class_hint.clone(),
+        viewport: WorkerViewport {
+            width: request.viewport.width,
+            height: request.viewport.height,
+            device_scale_factor: request.viewport.device_scale_factor,
+        },
+        locale: request.locale.clone(),
+        timezone: request.timezone.clone(),
+        user_agent: request.user_agent.clone(),
+        network_policy_id: request.network_policy_id.clone(),
+        network_class: request.network_class.clone(),
+        checkpoint_ref: request.checkpoint_ref.clone(),
+        dialog_policy: request.dialog_policy.clone(),
+        feature_profile: request.feature_profile.clone(),
+        ttl_seconds: request.ttl_seconds,
+        idle_timeout_seconds: request.idle_timeout_seconds,
+        metadata: request.metadata.clone(),
+    };
+    // Caller idempotency commits the submitted body. The worker commits the options
+    // actually dispatched, including a backend elected from an omitted client field.
     WorkerCreateSessionRequest {
         operation_id,
         tenant_id,
         idempotency_key,
-        canonical_request_hash,
+        canonical_request_hash: options.canonical_request_hash(requested_isolation),
         expected_worker_epoch,
         placement_version,
         session_incarnation: 1,
-        requested_isolation: match request.isolation {
-            IsolationRequest::SharedContext => WorkerIsolationProfile::SharedContext,
-            IsolationRequest::TenantDedicatedShard => WorkerIsolationProfile::TenantDedicatedShard,
-            IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
-            IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
-        },
-        options_version: WorkerSessionOptionsV1::wire_version(request.backend),
-        options: WorkerSessionOptionsV1 {
-            backend: request.backend,
-            workload_class_hint: request.workload_class_hint.clone(),
-            viewport: WorkerViewport {
-                width: request.viewport.width,
-                height: request.viewport.height,
-                device_scale_factor: request.viewport.device_scale_factor,
-            },
-            locale: request.locale.clone(),
-            timezone: request.timezone.clone(),
-            user_agent: request.user_agent.clone(),
-            network_policy_id: request.network_policy_id.clone(),
-            network_class: request.network_class.clone(),
-            checkpoint_ref: request.checkpoint_ref.clone(),
-            dialog_policy: request.dialog_policy.clone(),
-            feature_profile: request.feature_profile.clone(),
-            ttl_seconds: request.ttl_seconds,
-            idle_timeout_seconds: request.idle_timeout_seconds,
-            metadata: request.metadata.clone(),
-        },
+        requested_isolation,
+        options_version: WorkerSessionOptionsV1::wire_version(options.backend),
+        options,
         now_unix_millis,
     }
 }

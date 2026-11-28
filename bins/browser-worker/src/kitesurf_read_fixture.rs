@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use browserd_backend_kitesurf::{
-    ENGINE_REVISION, FixtureField, FixtureReadGuard, KitesurfPage, READER_FIXTURE, READER_PROFILE,
+    ENGINE_REVISION, FixtureField, FixtureReadGuard, KitesurfPage, READER_FIXTURE, SESSION_PROFILE,
 };
 use browserd_core::{
     ActionId, EngineInstance, IsolationProfile, PageId, SessionId, TenantId, WorkerId,
@@ -69,24 +69,14 @@ impl KitesurfReadFixtureFactory {
         {
             return Err(DependencyError::Rejected);
         }
-        let page_id = PageId::new();
-        let driver = FixtureDriver {
-            tenant: tenant.clone(),
-            session: session.clone(),
-            fence: fence.clone(),
-            page: page_id.clone(),
-            lease: expected_lease,
-            instance_id,
-            connection_generation,
-            reader: Arc::new(tokio::sync::Mutex::new(page)),
-            runtime: Handle::current(),
-        };
-        let prepared = ProvisionedSessionShard::with_isolation(
-            page_id,
-            Arc::new(driver),
+        let prepared = page_driver(
+            tenant.clone(),
+            session.clone(),
+            fence.clone(),
             lifecycle.clone(),
+            page,
             WorkerIsolationProfile::SharedContext,
-        );
+        )?;
         Ok(Self {
             tenant,
             session,
@@ -144,7 +134,53 @@ impl SessionShardFactory for KitesurfReadFixtureFactory {
     }
 }
 
-struct FixtureDriver {
+pub(crate) fn page_driver(
+    tenant: TenantId,
+    session: SessionId,
+    fence: OwnershipFence,
+    lifecycle: Arc<dyn SessionShardLifecycle>,
+    page: KitesurfPage,
+    isolation: WorkerIsolationProfile,
+) -> Result<ProvisionedSessionShard, DependencyError> {
+    let Some(EngineInstance::Kitesurf {
+        instance_id,
+        connection_generation,
+    }) = lifecycle.engine_instance()
+    else {
+        return Err(DependencyError::Rejected);
+    };
+    let lease = lifecycle
+        .kitesurf_lease_id()
+        .ok_or(DependencyError::Rejected)?;
+    let page_id = PageId::new();
+    let driver = KitesurfDriver {
+        tenant,
+        session,
+        fence,
+        page: page_id.clone(),
+        lease,
+        instance_id,
+        connection_generation,
+        reader: Arc::new(tokio::sync::Mutex::new(page)),
+        runtime: Handle::current(),
+        isolation,
+    };
+    Ok(ProvisionedSessionShard::with_isolation(
+        page_id,
+        Arc::new(driver),
+        lifecycle,
+        isolation,
+    ))
+}
+
+#[derive(Clone)]
+enum Operation {
+    Read(FixtureField),
+    Navigate(String, &'static str),
+    Reload,
+}
+
+struct KitesurfDriver {
     tenant: TenantId,
     session: SessionId,
     fence: OwnershipFence,
@@ -154,14 +190,42 @@ struct FixtureDriver {
     connection_generation: NonZeroU64,
     reader: Arc<tokio::sync::Mutex<KitesurfPage>>,
     runtime: Handle,
+    isolation: WorkerIsolationProfile,
 }
 
-impl FixtureDriver {
-    fn field(action: &WorkerActionCommand) -> Result<FixtureField, ApprovedActionError> {
+impl KitesurfDriver {
+    fn operation(&self, action: &WorkerActionCommand) -> Result<Operation, ApprovedActionError> {
         match action {
-            WorkerActionCommand::GetUrl => Ok(FixtureField::Url),
-            WorkerActionCommand::GetTitle => Ok(FixtureField::Title),
-            WorkerActionCommand::GetHtml { node_ref: None } => Ok(FixtureField::Html),
+            WorkerActionCommand::GetUrl => Ok(Operation::Read(FixtureField::Url)),
+            WorkerActionCommand::GetTitle => Ok(Operation::Read(FixtureField::Title)),
+            WorkerActionCommand::GetHtml { node_ref: None } => {
+                Ok(Operation::Read(FixtureField::Html))
+            }
+            WorkerActionCommand::Navigate { url, wait_until }
+                if self.isolation == WorkerIsolationProfile::DedicatedProcess =>
+            {
+                let url_value =
+                    Url::parse(url).map_err(|_| ApprovedActionError::DispatchRevoked)?;
+                if !matches!(url_value.scheme(), "https" | "http")
+                    || url_value.host().is_none()
+                    || !url_value.username().is_empty()
+                    || url_value.password().is_some()
+                {
+                    return Err(ApprovedActionError::DispatchRevoked);
+                }
+                let wait = match wait_until {
+                    browserd_worker::WorkerNavigateWaitUntil::Load => "load",
+                    browserd_worker::WorkerNavigateWaitUntil::Domcontentloaded => {
+                        "domcontentloaded"
+                    }
+                };
+                Ok(Operation::Navigate(url.clone(), wait))
+            }
+            WorkerActionCommand::Reload
+                if self.isolation == WorkerIsolationProfile::DedicatedProcess =>
+            {
+                Ok(Operation::Reload)
+            }
             _ => Err(ApprovedActionError::DispatchRevoked),
         }
     }
@@ -197,15 +261,18 @@ impl FixtureDriver {
         deadline: Instant,
     ) -> Result<(FixtureReadGuard, TypedApprovalObservation), ApprovedActionError> {
         let reader = Arc::clone(&self.reader);
+        let production = self.isolation == WorkerIsolationProfile::DedicatedProcess;
         let guard = self.wait(deadline, async move {
             let mut owner = reader.lock().await;
             if Instant::now() >= deadline {
                 return Err(ApprovedActionError::DeadlineBeforeDispatch);
             }
-            owner
-                .inspect_fixture()
-                .await
-                .map_err(|_| ApprovedActionError::DispatchRevoked)
+            (if production {
+                owner.inspect_session().await
+            } else {
+                owner.inspect_fixture().await
+            })
+            .map_err(|_| ApprovedActionError::DispatchRevoked)
         })?;
         if guard.instance != self.instance_id.to_string()
             || guard.lease_id != self.lease
@@ -213,20 +280,37 @@ impl FixtureDriver {
         {
             return Err(ApprovedActionError::DispatchRevoked);
         }
-        let build = format!("{ENGINE_REVISION}/{READER_PROFILE}");
+        let build = format!("{ENGINE_REVISION}/{}", guard.profile);
         let mut digest = Sha256::new();
         digest.update(self.instance_id.as_bytes());
         digest.update(self.connection_generation.get().to_be_bytes());
         digest.update(guard.token.as_bytes());
-        let origin = Origin::parse(READER_FIXTURE).map_err(|_| ApprovedActionError::Unavailable)?;
+        let href = if guard.profile == SESSION_PROFILE {
+            guard
+                .url
+                .as_deref()
+                .ok_or(ApprovedActionError::Unavailable)?
+        } else {
+            READER_FIXTURE
+        };
+        let (origin, context_scope) = if href == "about:blank" {
+            (
+                Origin::opaque_document_scope(),
+                ApprovalContextScope::OpaqueDocument,
+            )
+        } else {
+            let origin = Origin::parse(href).map_err(|_| ApprovedActionError::Unavailable)?;
+            let scope = ApprovalContextScope::HttpOrigin {
+                origin: origin.as_str().to_owned(),
+            };
+            (origin, scope)
+        };
         let observation = TypedApprovalObservation {
             tenant_id: self.tenant.clone(),
             session_id: self.session.clone(),
             page_id: Some(self.page.clone()),
             fence: self.fence.clone(),
-            context_scope: ApprovalContextScope::HttpOrigin {
-                origin: origin.as_str().to_owned(),
-            },
+            context_scope,
             target_binding_sha256: digest.finalize().into(),
             node_binding: None,
             build_identity_sha256: Sha256::digest(build.as_bytes()).into(),
@@ -240,14 +324,18 @@ impl FixtureDriver {
                 resolved_ips: Vec::new(),
                 credential_refs: Vec::new(),
                 chromium_build: build,
-                effective_isolation: IsolationProfile::SharedContext,
+                effective_isolation: if production {
+                    IsolationProfile::DedicatedProcess
+                } else {
+                    IsolationProfile::SharedContext
+                },
             },
         };
         Ok((guard, observation))
     }
 }
 
-impl BrowserDriver for FixtureDriver {
+impl BrowserDriver for KitesurfDriver {
     fn inspect_typed_approval_until(
         &self,
         tenant: &TenantId,
@@ -264,7 +352,7 @@ impl BrowserDriver for FixtureDriver {
         {
             return Err(ApprovedActionError::DispatchRevoked);
         }
-        Self::field(action)?;
+        self.operation(action)?;
         self.inspect(deadline).map(|(_, observation)| observation)
     }
 
@@ -287,7 +375,7 @@ impl BrowserDriver for FixtureDriver {
         }
         let command =
             serde_json::from_slice(payload).map_err(|_| ApprovedActionError::DispatchRevoked)?;
-        let field = Self::field(&command)?;
+        let operation = self.operation(&command)?;
         let (guard, now) = self.inspect(deadline)?;
         if let Some(reason) = expected.live.stale_reason(&now.live) {
             return Err(ApprovedActionError::ApprovalStale(reason));
@@ -307,10 +395,14 @@ impl BrowserDriver for FixtureDriver {
             if Instant::now() >= deadline {
                 return Err(ApprovedActionError::DeadlineBeforeDispatch);
             }
-            owner
-                .read_fixture_field(&guard, field)
-                .await
-                .map_err(|_| ApprovedActionError::Unavailable)
+            match operation {
+                Operation::Read(field) => owner.read_fixture_field(&guard, field).await,
+                Operation::Navigate(url, wait) => {
+                    owner.navigate_session(&guard, Some((&url, wait))).await
+                }
+                Operation::Reload => owner.navigate_session(&guard, None).await,
+            }
+            .map_err(|_| ApprovedActionError::Unavailable)
         });
         Ok(
             match result
@@ -343,7 +435,7 @@ impl BrowserDriver for FixtureDriver {
         Err(DependencyError::Rejected)
     }
     fn execute_action(&self, _: &SessionId, _: Option<&PageId>, _: &[u8]) -> ActionExecutionResult {
-        ActionExecutionResult::FailedKnown("typed_fixture_read_required".into())
+        ActionExecutionResult::FailedKnown("typed_browser_action_required".into())
     }
     fn inspect_approval_context(
         &self,

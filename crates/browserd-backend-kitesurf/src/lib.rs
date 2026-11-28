@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{io::Cursor, net::SocketAddr, time::Duration};
+use std::{io::Cursor, net::SocketAddr, path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use browserd_cdp::{CdpCommand, CdpIncoming};
@@ -13,7 +13,11 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpStream, UnixStream},
+    time::timeout,
+};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{
@@ -27,6 +31,7 @@ use url::{Host, Url};
 
 pub const READER_FIXTURE: &str = "https://fixture.browserd.test/worker-read";
 pub const ENGINE_REVISION: &str = "615b974a367b8a1751893c2e569330a447c84f97";
+pub const SESSION_PROFILE: &str = "browserd-session-read-v1";
 pub const READER_PROFILE: &str = "browserd-fixture-read-v1";
 
 /// Private to one admitted host connection and its initial main document.
@@ -40,6 +45,12 @@ pub struct FixtureReadGuard {
     pub generation: String,
     pub engine: String,
     pub profile: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "viewportWidth")]
+    pub viewport_width: Option<u32>,
+    #[serde(default, rename = "viewportHeight")]
+    pub viewport_height: Option<u32>,
     pub epoch: u64,
     pub revision: u64,
 }
@@ -94,8 +105,11 @@ enum Route {
     Closing,
 }
 
+trait CdpStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> CdpStream for T {}
+
 pub struct KitesurfPage {
-    socket: Option<WebSocketStream<TcpStream>>,
+    socket: Option<WebSocketStream<Box<dyn CdpStream>>>,
     next_id: u64,
     target_id: String,
     session_id: String,
@@ -124,7 +138,40 @@ impl KitesurfPage {
         {
             return Err(ObservationError::InvalidConfiguration);
         }
-        let mut request = format!("ws://{endpoint}/devtools/browser")
+        let request = Self::upgrade_request(&format!("ws://{endpoint}/devtools/browser"), ticket)?;
+        let stream = timeout(DEADLINE, TcpStream::connect(endpoint))
+            .await
+            .map_err(|_| ObservationError::Timeout)?
+            .map_err(|_| ObservationError::Disconnected)?;
+        let mut page = Self::attach(Box::new(stream), request).await?;
+        let navigation = page
+            .command(
+                "Page.navigate",
+                json!({"url":fixture.as_str()}),
+                Route::Page,
+            )
+            .await?;
+        if navigation.get("errorText").is_some() || read_id(&navigation, "frameId").is_err() {
+            return Err(ObservationError::Rejected);
+        }
+        page.navigation_loader = read_id(&navigation, "loaderId").ok();
+        Ok(page)
+    }
+
+    /// Each Unix socket belongs to one worker-owned engine process and one route ticket.
+    pub async fn open_session(socket: &Path, ticket: &str) -> Result<Self, ObservationError> {
+        let request = Self::upgrade_request("ws://localhost/devtools/browser", Some(ticket))?;
+        let stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| ObservationError::Disconnected)?;
+        Self::attach(Box::new(stream), request).await
+    }
+
+    fn upgrade_request(
+        ws_url: &str,
+        ticket: Option<&str>,
+    ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ObservationError> {
+        let mut request = ws_url
             .into_client_request()
             .map_err(|_| ObservationError::InvalidConfiguration)?;
         if let Some(ticket) = ticket {
@@ -141,13 +188,17 @@ impl KitesurfPage {
             header.set_sensitive(true);
             request.headers_mut().insert(AUTHORIZATION, header);
         }
+        Ok(request)
+    }
+
+    async fn attach(
+        stream: Box<dyn CdpStream>,
+        request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    ) -> Result<Self, ObservationError> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
         let (socket, _) = timeout(DEADLINE, async {
-            let stream = TcpStream::connect(endpoint)
-                .await
-                .map_err(|_| ObservationError::Disconnected)?;
             client_async_with_config(request, stream, Some(config))
                 .await
                 .map_err(|_| ObservationError::Disconnected)
@@ -183,18 +234,59 @@ impl KitesurfPage {
             )
             .await?;
         page.session_id = read_id(&attach, "sessionId")?;
-        let navigation = page
+        Ok(page)
+    }
+
+    pub async fn set_viewport(&mut self, width: u32, height: u32) -> Result<(), ObservationError> {
+        self.command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":height,"deviceScaleFactor":1,"mobile":false}),
+            Route::Page,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn inspect_session(&mut self) -> Result<FixtureReadGuard, ObservationError> {
+        let result = self
             .command(
-                "Page.navigate",
-                json!({"url":fixture.as_str()}),
+                "Kitesurf.inspectBrowserdPage",
+                json!({"targetId": self.target_id}),
                 Route::Page,
             )
             .await?;
-        if navigation.get("errorText").is_some() || read_id(&navigation, "frameId").is_err() {
-            return Err(ObservationError::Rejected);
+        let guard: FixtureReadGuard =
+            serde_json::from_value(result).map_err(|_| ObservationError::InvalidResult)?;
+        if guard.engine != ENGINE_REVISION
+            || guard.profile != SESSION_PROFILE
+            || guard.epoch == 0
+            || guard.revision == 0
+            || guard.token.len() != 36
+            || guard.url.as_ref().is_none_or(|url| url.len() > 8192)
+        {
+            return Err(ObservationError::InvalidResult);
         }
-        page.navigation_loader = read_id(&navigation, "loaderId").ok();
-        Ok(page)
+        Ok(guard)
+    }
+
+    pub async fn navigate_session(
+        &mut self,
+        guard: &FixtureReadGuard,
+        destination: Option<(&str, &str)>,
+    ) -> Result<Value, ObservationError> {
+        let mut params = json!({"targetId":self.target_id, "token":guard.token});
+        let method = if let Some((url, wait)) = destination {
+            params["url"] = json!(url);
+            params["waitUntil"] = json!(wait);
+            "Kitesurf.navigateBrowserdPage"
+        } else {
+            "Kitesurf.reloadBrowserdPage"
+        };
+        let result = self.command(method, params, Route::Page).await?;
+        if result != json!({"ok":true}) {
+            return Err(ObservationError::InvalidResult);
+        }
+        Ok(result)
     }
 
     /// Checks the generation pin established by the authenticated fixture wrapper.
@@ -238,19 +330,29 @@ impl KitesurfPage {
             FixtureField::Title => "title",
             FixtureField::Html => "html",
         };
-        let loader = self
-            .navigation_loader
-            .as_ref()
-            .ok_or(ObservationError::InvalidResult)?;
-        let result = self.command("Kitesurf.readBrowserdFixture",
-            json!({"targetId": self.target_id, "loaderId": loader, "token": guard.token, "field": key}), Route::Page).await?;
+        let result = if guard.profile == SESSION_PROFILE {
+            self.command(
+                "Kitesurf.readBrowserdPage",
+                json!({"targetId": self.target_id, "token": guard.token, "field": key}),
+                Route::Page,
+            )
+            .await?
+        } else {
+            let loader = self
+                .navigation_loader
+                .as_ref()
+                .ok_or(ObservationError::InvalidResult)?;
+            self.command("Kitesurf.readBrowserdFixture",
+            json!({"targetId": self.target_id, "loaderId": loader, "token": guard.token, "field": key}), Route::Page).await?
+        };
         let text = result
             .get(key)
             .and_then(Value::as_str)
             .ok_or(ObservationError::InvalidResult)?;
         if result.as_object().is_none_or(|m| m.len() != 1)
             || text.len() > 65536
-            || matches!(field, FixtureField::Url) && text != READER_FIXTURE
+            || matches!(field, FixtureField::Url)
+                && text != guard.url.as_deref().unwrap_or(READER_FIXTURE)
             || matches!(field, FixtureField::Title) && text.chars().any(char::is_control)
         {
             return Err(ObservationError::InvalidResult);

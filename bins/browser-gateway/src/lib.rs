@@ -2638,47 +2638,15 @@ where
             Ok(now_unix_millis) => now_unix_millis,
             Err(error) => return RuntimeCreateResult::ConfirmedFailure(error),
         };
-        let worker_request = WorkerCreateSessionRequest {
-            operation_id: dispatch.operation_id().clone(),
-            tenant_id: authority.tenant_id().clone(),
-            idempotency_key: hex::encode(dispatch.downstream_dedupe_key().as_bytes()),
-            canonical_request_hash: *dispatch.canonical_request_hash(),
-            expected_worker_epoch: self.placement.worker_epoch,
-            placement_version: self.placement.placement_version,
-            session_incarnation: 1,
-            // Preserve the canonical request for exact lost-response recovery. The worker
-            // applies current safety only when starting an actual unreserved context.
-            requested_isolation: match request.isolation {
-                IsolationRequest::SharedContext => WorkerIsolationProfile::SharedContext,
-                IsolationRequest::TenantDedicatedShard => {
-                    WorkerIsolationProfile::TenantDedicatedShard
-                }
-                IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
-                IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
-            },
-            options_version: WorkerSessionOptionsV1::wire_version(request.backend),
-            options: WorkerSessionOptionsV1 {
-                backend: request.backend,
-                workload_class_hint: request.workload_class_hint.clone(),
-                viewport: WorkerViewport {
-                    width: request.viewport.width,
-                    height: request.viewport.height,
-                    device_scale_factor: request.viewport.device_scale_factor,
-                },
-                locale: request.locale.clone(),
-                timezone: request.timezone.clone(),
-                user_agent: request.user_agent.clone(),
-                network_policy_id: request.network_policy_id.clone(),
-                network_class: request.network_class.clone(),
-                checkpoint_ref: request.checkpoint_ref.clone(),
-                dialog_policy: request.dialog_policy.clone(),
-                feature_profile: request.feature_profile.clone(),
-                ttl_seconds: request.ttl_seconds,
-                idle_timeout_seconds: request.idle_timeout_seconds,
-                metadata: request.metadata.clone(),
-            },
+        let worker_request = fleet::worker_create_request(
+            dispatch.operation_id().clone(),
+            authority.tenant_id().clone(),
+            hex::encode(dispatch.downstream_dedupe_key().as_bytes()),
+            self.placement.worker_epoch,
+            self.placement.placement_version,
             now_unix_millis,
-        };
+            request,
+        );
         let receipt = match self.client.create_session(worker_request) {
             Ok(receipt) => receipt,
             Err(error) => {
