@@ -122,6 +122,8 @@ client.create_action(session_id, {
 client.create_session({**session_options, "checkpoint_ref": checkpoint_ref})
 ```
 
-Session creation accepts an optional `backend` field in the request body. Use
-`"chromium"` for explicit selection. Omit it to replay a legacy request with
-the same idempotency key. Kitesurf is currently unqualified for new sessions.
+Omit `backend` to use the server’s default for the requested session settings.
+Eligible single-page sessions use Kitesurf. For an explicit engine, pass
+`"backend": "kitesurf"` or `"backend": "chromium"`. Use Chromium for
+files, checkpoints and viewer control. When retrying with the same idempotency
+key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
