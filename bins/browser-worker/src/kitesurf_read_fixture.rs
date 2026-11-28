@@ -1,5 +1,6 @@
 //! Typed driver for an owned Kitesurf connection, shared with the fixed-document fixture.
 
+mod capture;
 mod document;
 use document::{DocumentNodes, DocumentOperation};
 
@@ -364,10 +365,36 @@ impl BrowserDriver for KitesurfDriver {
         {
             return Err(ApprovedActionError::DispatchRevoked);
         }
+        if let WorkerActionCommand::Screenshot { options } = action {
+            let (guard, observation) = self.inspect(deadline)?;
+            self.screenshot_geometry(&guard, options)?;
+            return Ok(observation);
+        }
         let operation = self.operation(action)?;
         let (guard, mut observation) = self.inspect(deadline)?;
         self.inspect_document_action(&operation, &guard, &mut observation, deadline)?;
         Ok(observation)
+    }
+
+    fn execute_typed_capture_until(
+        &self,
+        expected: &TypedApprovalObservation,
+        command: browserd_features::CaptureCommand,
+        request: browserd_worker::GeneratedArtifactRequest,
+        store: Arc<dyn browserd_worker::SandboxClient>,
+        deadline: Instant,
+        authorize_and_commit: &mut dyn FnMut(
+            &TypedApprovalObservation,
+        ) -> Result<(), ApprovedActionError>,
+    ) -> Result<browserd_worker::GeneratedCaptureResult, ApprovedActionError> {
+        self.capture_screenshot(
+            expected,
+            command,
+            request,
+            store,
+            deadline,
+            authorize_and_commit,
+        )
     }
 
     fn execute_typed_browser_until(
