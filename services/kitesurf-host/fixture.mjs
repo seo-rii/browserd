@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { ENGINE_REVISION } from "./hooks.mjs";
 
 const [source, mode, output] = process.argv.slice(2);
-if (!source || !(["serve", "qualify"].includes(mode) && !output || mode === "bundle" && output)) {
-  throw new Error("usage: node fixture.mjs <prepared-kitesurf-checkout> serve | qualify | bundle <existing-output-directory>");
+if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output || mode === "bundle" && output)) {
+  throw new Error("usage: node fixture.mjs <prepared-kitesurf-checkout> serve | qualify | qualify-input | bundle <existing-output-directory>");
 }
 
 const checkout = await realpath(source);
@@ -31,10 +31,12 @@ try {
     await copyFile(join(import.meta.dirname, file), join(staging, file));
   }
   await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
+  const inputCheck = mode === "qualify-input";
+  if (inputCheck) await copyFile(join(import.meta.dirname, "test/input-host.mjs"), join(staging, "input-host.mjs"));
   const compatibility_date = "2026-09-11";
   const host = {
     name: "browserd-kitesurf-fixture",
-    main: "./index.mjs",
+    main: inputCheck ? "./input-host.mjs" : "./index.mjs",
     base_dir: engine,
     compatibility_date,
     compatibility_flags: ["global_fetch_strictly_public"],
@@ -57,7 +59,7 @@ try {
   await writeFile(join(staging, "policy.json"), JSON.stringify(policy));
   let port = Number(process.env.BROWSERD_KITESURF_FIXTURE_PORT ?? 8787);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid fixture port");
-  if (mode === "qualify") {
+  if (mode === "qualify" || inputCheck) {
     const listener = createServer();
     listener.listen(0, "127.0.0.1");
     await once(listener, "listening");
@@ -73,9 +75,9 @@ try {
     child.once("error", reject);
     child.once("exit", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 130 : 1)));
   });
-  if (mode === "qualify") {
+  if (mode === "qualify" || inputCheck) {
     try {
-      await qualify(port, runId, exited);
+      await qualify(port, runId, exited, inputCheck ? (await import("./test/input-check.mjs")).qualifyGuardedInput : undefined);
     } finally {
       child.kill("SIGTERM");
       await exited;

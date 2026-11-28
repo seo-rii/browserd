@@ -47,6 +47,10 @@ if (typeof Worker === "function") {
 
 const routes = new Map([
   ["/worker-read", ["text/html", "<!doctype html><html><head><title>Owned worker fixture</title></head><body><main>Fenced fixture text</main></body></html>"]],
+  ["/guarded-input", ["text/html", `<!doctype html><input id="field"><output id="events">0</output>
+    <script>document.getElementById("field").addEventListener("input", () => {
+      const counter = document.getElementById("events"); counter.textContent = String(Number(counter.textContent) + 1);
+    });</script>`]],
   ["/read", ["text/html", page]],
   ["/storage", ["text/html", "<!doctype html><main>storage fixture</main>"]],
   ["/frame", ["text/html", "<!doctype html><p>frame document</p>"]],

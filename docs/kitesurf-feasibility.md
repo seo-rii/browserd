@@ -69,6 +69,25 @@ For approved input, the pinned public embed exports `handleInput`. Its expected-
 
 The original observations come from [REMEDIATION.md](../REMEDIATION.md). In the migration test stack, `double_click_release_failure_after_a_landed_press_is_outcome_unknown` injected a release failure after the first press and retained the uncertain outcome. The generation-scoped egress tests also passed for cancellation during revocation and revocation racing renewal. These regressions cover the existing Chromium and control-plane paths. Reproducing the native 192-cycle failure still requires its original kernel and workload configuration.
 
+## Document-fenced input on the wrapped engine
+
+Run `node services/kitesurf-host/fixture.mjs /path/to/pinned/kitesurf qualify-input`
+with the prepared source build. Only this local mode includes the extra CDP
+commands. They exercise the public embed `handleInput` guard with a saved
+target and navigation generation, one fixed textbox and the synthetic value
+`x`. The wrapper spends each observation token before dispatch.
+
+On the pinned build the input changed the textbox and fired one input event.
+Reusing the token produced zero additional events. Navigating again to the
+same URL and using the previous document's observation left the new textbox
+empty with zero events. The test checks the DOM after dispatch because the
+engine may return an empty result.
+
+A typed browserd action still needs a live node binding, ownership and lease
+checks, an approval-ledger commit, cancellation handling and an uncertain
+outcome when a dispatched action loses its response. This fixture qualifies
+the document guard only. Secret fill and tenant input remain unverified.
+
 ## Qualification corpus
 
 Use two independent fixture sessions when comparing engines. Choose synthetic values for every action. The entries below identify the result to observe and the boundary that owns it.
