@@ -33,7 +33,10 @@ try {
   if (!files.includes(entry)) throw new Error("missing bundled session entrypoint");
   const modules = [];
   for (const file of [entry, ...files.filter(file => file !== entry)]) {
-    if (file === "README.md") continue;
+    if (file === "README.md" || file === entry + ".map") {
+      await rm(join(modulesDir, file));
+      continue;
+    }
     const kind = file === entry ? "esModule" : file.endsWith(".wasm") ? "wasm" :
       /\.(glue\.js|css|dat)$/.test(file) ? "text" : /\.(woff2|bin)$/.test(file) ? "data" : null;
     if (!kind || !/^[a-zA-Z0-9_.-]+$/.test(file)) throw new Error("unexpected bundled module: " + file);
