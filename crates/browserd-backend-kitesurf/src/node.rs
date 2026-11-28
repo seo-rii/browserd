@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 const ON_ELEMENT: &str = r#"function(action, expectedUrl, value) {
   const el = this, doc = el.ownerDocument;
-  const live = () => el.isConnected && doc === document && doc.defaultView === globalThis &&
+  const live = () => el.isConnected && doc === document && doc.defaultView?.document === doc &&
     doc.location.href === expectedUrl;
   if (!live()) return null;
   if (action === 'text') {
