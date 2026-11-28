@@ -1,7 +1,6 @@
-//! Read-only qualification client for a dedicated local Kitesurf and trusted fixture content.
-//! Each call observes one page on one connection. Document fields come from one evaluation.
-//! A screenshot is an independent observation. Neither result carries a live DOM reference.
-//! Tenant admission, mandatory egress and proof of resource reclamation belong to the host.
+//! CDP client for one owned Kitesurf session and target. Production commands carry the
+//! host's document pin so a navigation invalidates earlier observations and node actions.
+//! The loopback fixture constructor is retained for standalone observations.
 
 #![forbid(unsafe_code)]
 
