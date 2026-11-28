@@ -1,0 +1,35 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+
+export async function qualifyGuardedInput(cdp, sessionId, signal) {
+  const call = (method, params = {}) => cdp(method, params, sessionId);
+  const read = async expression => {
+    const reply = await call("Runtime.evaluate", { expression, returnByValue: true });
+    assert.ok(!reply.exceptionDetails);
+    return reply.result.value;
+  };
+  const load = async () => {
+    await call("Page.navigate", { url: "https://fixture.browserd.test/guarded-input" });
+    for (let i = 0; i < 40; i++) {
+      if (await read("document.querySelector('#field') !== null")) {
+        await read("document.querySelector('#field').focus(); true");
+        return;
+      }
+      await delay(100, null, { signal });
+    }
+    throw new Error("input fixture did not load");
+  };
+  const state = () => read("({value: document.querySelector('#field').value, events: document.querySelector('#events').textContent})");
+  await load();
+  const first = await call("Kitesurf.observeInputFixture");
+  assert.equal(typeof first.token, "string");
+  await call("Kitesurf.applyInputFixture", first);
+  assert.deepEqual(await state(), { value: "x", events: "1" });
+  await assert.rejects(call("Kitesurf.applyInputFixture", first), /unknown fixture observation/);
+  assert.deepEqual(await state(), { value: "x", events: "1" });
+  const old = await call("Kitesurf.observeInputFixture");
+  await load();
+  await assert.rejects(call("Kitesurf.applyInputFixture", old), /observed document retired before input/);
+  assert.deepEqual(await state(), { value: "", events: "0" });
+  console.log(JSON.stringify({ guardedFixtureInput: { liveEffects: 1, replayEffects: 0, retiredDocumentEffects: 0 } }));
+}

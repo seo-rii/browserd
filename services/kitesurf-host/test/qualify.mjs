@@ -109,7 +109,7 @@ async function verifyStorage(port, signal, firstCdp, firstSession, origin, url) 
 }
 
 // Keep the socket on loopback; all navigations use named in-process fixture destinations.
-export async function qualify(port, runId, onExit) {
+export async function qualify(port, runId, onExit, checkInput) {
   const origin = `http://127.0.0.1:${port}`;
   const stop = new AbortController();
   onExit.then(() => stop.abort(new Error("local Wrangler stopped")), (error) => stop.abort(error));
@@ -127,6 +127,7 @@ export async function qualify(port, runId, onExit) {
   const { cdp, socket, live } = await connect(port, "a", signal);
   try {
     const { targetId, sessionId } = await createPage(cdp);
+    if (checkInput) await checkInput(cdp, sessionId, live);
     const fixture = "https://fixture.browserd.test";
     await cdp("Page.navigate", { url: fixture + "/read" }, sessionId);
     const expected = {
