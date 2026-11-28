@@ -3046,7 +3046,7 @@ fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
     let handle = |role: &str, name: &str| {
         snapshot["nodes"]
             .as_array()
-            .unwrap()
+            .expect("snapshot nodes")
             .iter()
             .find(|n| n["role"] == role && n["name"] == name)
             .and_then(|n| n["node_ref"].as_str())
