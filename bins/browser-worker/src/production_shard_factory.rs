@@ -890,45 +890,10 @@ where
     }
 
     fn qualify_daemon(&self) -> Result<(), DependencyError> {
-        let mut phase = self
-            .qualification
-            .phase
-            .lock()
-            .map_err(|_| DependencyError::Unavailable)?;
-        loop {
-            match *phase {
-                QualificationPhase::Terminal(result) => return result,
-                QualificationPhase::Running => {
-                    phase = self
-                        .qualification
-                        .changed
-                        .wait(phase)
-                        .map_err(|_| DependencyError::Unavailable)?;
-                }
-                QualificationPhase::Unstarted => {
-                    *phase = QualificationPhase::Running;
-                    let owner = ProductionSessionShardFactory::clone(self);
-                    let qualification = Arc::clone(&self.qualification);
-                    let task = std::thread::Builder::new()
-                        .name("browserd-readiness-qualification".to_owned())
-                        .spawn(move || {
-                            let result =
-                                catch_unwind(AssertUnwindSafe(|| owner.run_qualification()))
-                                    .unwrap_or(Err(DependencyError::OutcomeUncertain));
-                            let mut phase = match qualification.phase.lock() {
-                                Ok(phase) => phase,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            *phase = QualificationPhase::Terminal(result);
-                            qualification.changed.notify_all();
-                        });
-                    if task.is_err() {
-                        *phase = QualificationPhase::Terminal(Err(DependencyError::Unavailable));
-                        self.qualification.changed.notify_all();
-                    }
-                }
-            }
+        if self.kitesurf.is_some() {
+            return self.probe_daemon();
         }
+        self.qualify_chromium()
     }
 
     fn heartbeat_daemon(
@@ -938,6 +903,9 @@ where
     ) -> Result<(), DependencyError> {
         if worker_id != &self.config.worker_id || worker_epoch != self.config.worker_epoch {
             return Err(DependencyError::Rejected);
+        }
+        if self.kitesurf.is_some() {
+            return self.probe_daemon();
         }
         let qualification = self
             .qualification
@@ -1070,6 +1038,11 @@ where
                     &self.runtime,
                 );
         }
+        // Mixed workers can admit Kitesurf without launching a probe Chromium process.
+        // Preserve the Chromium launch and cleanup contract on its first actual placement.
+        if self.kitesurf.is_some() {
+            self.qualify_chromium()?;
+        }
         if let Some(assignment) = &self.config.worker_tenant_assignment {
             if assignment.tenant_id() != tenant_id {
                 return Err(DependencyError::Rejected);
@@ -1126,6 +1099,48 @@ impl<B> ProductionSessionShardFactory<B>
 where
     B: ProductionSandboxControl,
 {
+    fn qualify_chromium(&self) -> Result<(), DependencyError> {
+        let mut phase = self
+            .qualification
+            .phase
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?;
+        loop {
+            match *phase {
+                QualificationPhase::Terminal(result) => return result,
+                QualificationPhase::Running => {
+                    phase = self
+                        .qualification
+                        .changed
+                        .wait(phase)
+                        .map_err(|_| DependencyError::Unavailable)?;
+                }
+                QualificationPhase::Unstarted => {
+                    *phase = QualificationPhase::Running;
+                    let owner = ProductionSessionShardFactory::clone(self);
+                    let qualification = Arc::clone(&self.qualification);
+                    let task = std::thread::Builder::new()
+                        .name("browserd-readiness-qualification".to_owned())
+                        .spawn(move || {
+                            let result =
+                                catch_unwind(AssertUnwindSafe(|| owner.run_qualification()))
+                                    .unwrap_or(Err(DependencyError::OutcomeUncertain));
+                            let mut phase = match qualification.phase.lock() {
+                                Ok(phase) => phase,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            *phase = QualificationPhase::Terminal(result);
+                            qualification.changed.notify_all();
+                        });
+                    if task.is_err() {
+                        *phase = QualificationPhase::Terminal(Err(DependencyError::Unavailable));
+                        self.qualification.changed.notify_all();
+                    }
+                }
+            }
+        }
+    }
+
     fn run_qualification(&self) -> Result<(), DependencyError> {
         let deadline = Instant::now()
             .checked_add(self.config.qualification_bounds.qualification_timeout)
