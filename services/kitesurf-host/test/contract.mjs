@@ -54,9 +54,21 @@ export default {
     await rejects(() => first.egress().fetch(new Request("https://fixture.browserd.test/policy-offline")), "offline policy allowed");
     await rejects(() => first.egress().fetch(new Request(firstUrl, { method: "POST" })), "mutation allowed");
     await rejects(() => first.egress().fetch(new Request(firstUrl, { headers: { Upgrade: "websocket" } })), "upgrade allowed");
-    const expired = ctx.exports.SessionEgress({ props: { id: "a", expiresAt: 0 } });
+    const expired = ctx.exports.SessionEgress({ props: { id: "a", generation: "1", expiresAt: 0 } });
     await rejects(() => expired.fetch(new Request(firstUrl)), "expired lease allowed");
-    await env.BROWSERD_POLICY.revoke("a");
+    const pending = [];
+    const emit = first.telemetry({ meta: { sessionId: "engine-a" }, env, waitUntil: p => pending.push(p) }).emit;
+    await env.BROWSERD_POLICY.endConnection("a", "18446744073709551615", "stale");
+    emit({ name: "session_start" });
+    check((await env.BROWSERD_POLICY.observations()).ended.length === 0, "unmatched close revoked a lease");
+    const oldBinding = first.egress();
+    emit({ name: "session_end" });
+    emit({ name: "session_end" });
+    await Promise.all(pending);
+    const closing = await env.BROWSERD_POLICY.observations();
+    check(pending.length === 1 && closing.ended.length === 1 && closing.ended[0][0] === "a" &&
+          closing.ended[0][1] === "engine-a" && closing.held === 2, "incorrect close accounting");
+    await rejects(() => oldBinding.fetch(new Request(firstUrl)), "issued service binding survived revocation");
     check((await createHooks().admit(upgrade("a"), build, ctx)).status === 403, "revoked ticket was reused");
     await rejects(() => first.egress().fetch(new Request(firstUrl)), "revoked grant allowed");
     const slow = createHooks();

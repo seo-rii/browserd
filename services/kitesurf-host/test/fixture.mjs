@@ -2,7 +2,9 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 
 const allowedOrigin = "https://fixture.browserd.test";
 const spent = new Set();
-const leases = new Set();
+const leases = new Map();
+let nextGeneration = 1n;
+const ended = [];
 const visits = [];
 const forwarded = [];
 const denied = [];
@@ -70,13 +72,17 @@ export class Policy extends WorkerEntrypoint {
     if (!["a", "b", "slow"].includes(ticket)) return null;
     if (spent.has(ticket)) return null;
     spent.add(ticket);
-    leases.add(ticket);
-    return { id: ticket, expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
+    const grant = { id: ticket, generation: String(nextGeneration++), expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
+    leases.set(ticket, { grant, active: true });
+    return grant;
   }
 
-  async forward(id, request, deadline) {
+  async forward(id, generation, request, deadline) {
     if (id === "slow") await scheduler.wait(400);
-    if (!leases.has(id) || !Number.isSafeInteger(deadline) || Date.now() >= deadline || new URL(request.url).origin !== allowedOrigin ||
+    const recordForLease = leases.get(id);
+    if (!recordForLease?.active || generation !== recordForLease.grant.generation ||
+        !Number.isSafeInteger(deadline) || Date.now() >= deadline || Date.now() >= recordForLease.grant.expiresAt ||
+        new URL(request.url).origin !== allowedOrigin ||
         request.url.endsWith("/policy-offline") || request.redirect !== "manual") {
       record(denied, id, request.url);
       throw new Error("fixture policy denied");
@@ -85,8 +91,15 @@ export class Policy extends WorkerEntrypoint {
     return this.ctx.exports.Destination.receive(id, request);
   }
 
-  revoke(id) {
-    leases.delete(id);
+  endConnection(id, generation, connectionId) {
+    const recordForLease = leases.get(id);
+    if (!recordForLease || recordForLease.grant.generation !== generation || !recordForLease.active) return;
+    recordForLease.active = false;
+    record(ended, id, connectionId);
+  }
+
+  observations() {
+    return { ended, held: leases.size };
   }
 }
 
@@ -115,7 +128,7 @@ export default {
       return new Response(env.FIXTURE_RUN_ID);
     }
     if (request.method === "GET" && path === "/fixture-observations") {
-      return Response.json({ visits: await ctx.exports.Destination.visits(), forwarded, denied, overflow });
+      return Response.json({ visits: await ctx.exports.Destination.visits(), forwarded, denied, overflow, ended, held: leases.size });
     }
     return env.CDP.fetch(request);
   },

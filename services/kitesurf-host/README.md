@@ -35,15 +35,20 @@ In the two-connection check, each cookie jar and localStorage started empty. Bot
 
 ## Private policy contract
 
-The host sends the admission ticket and the fixed engine revision and profile to `BROWSERD_POLICY.claim(ticket, revision, profile)`. The service must atomically consume a ticket scoped to a tenant, session, owner fence and connection generation. It returns `null` to deny or an opaque `{id, expiresAt}` lease with a millisecond Unix deadline. An expired, malformed or unavailable claim fails admission. A claim may arrive after the client times out, so the service must reclaim unused leases on expiry.
+The host sends the admission ticket and the fixed engine revision and profile to `BROWSERD_POLICY.claim(ticket, revision, profile)`. The service must atomically consume a ticket scoped to a tenant, session, owner fence and connection generation. It returns `null` to deny or an opaque `{id, generation, expiresAt}` lease with a millisecond Unix deadline. An expired, malformed or unavailable claim fails admission. The generation is a positive u64 in canonical decimal string form. A claim can complete after the client times out. On expiry the issuer stops new network work; it retains the capacity charge until it can establish that the engine did not start or its resources were reclaimed.
 
-The host gives the engine a loopback `SessionEgress` service binding through `EngineHost.egress`. For a GET or HEAD, that binding calls `BROWSERD_POLICY.forward(id, request, deadline)`. The lease ID travels as a private RPC argument. The service must recheck ownership, revocation and the absolute deadline immediately before transport, apply DNS/IP policy at connect time and return one HTTP hop with manual redirects. Admission has a five-second deadline. Each hop has at most ten seconds and must complete within its lease. The host rejects WebSocket upgrades and other methods before reaching the bridge.
+The host gives the engine a loopback `SessionEgress` service binding through `EngineHost.egress`. For a GET or HEAD, that binding calls `BROWSERD_POLICY.forward(id, generation, request, deadline)`. The lease ID travels as a private RPC argument. The service must recheck ownership, revocation and the absolute deadline immediately before transport, apply DNS/IP policy at connect time and return one HTTP hop with manual redirects. Admission has a five-second deadline. Each hop has at most ten seconds and must complete within its lease. The host rejects WebSocket upgrades and other methods before reaching the bridge.
 
 The included policy service is an in-memory, loopback fixture. Production requires the browserd lease and egress bridge, verified isolation and cleanup evidence. The fixture exercises host boundaries and cannot establish Chromium parity, client-disconnect cleanup or safe production DNS handling. Browserd routing and capabilities require separate qualification.
 
 ## Production lifecycle gate
 
-The Kitesurf session ID can correlate engine telemetry with a granted connection.
+The host forwards the public embed `session_end` event to the private policy service as
+`endConnection(id, generation, engineConnectionId)`. The service revokes outbound
+access for the matching generation and retains its capacity charge. An absent
+or late notification leaves the independent lease deadline and revocation checks
+in force. The local qualification requires two distinct ended connections and
+two retained capacity charges after disconnect.
 The pinned session implementation emits its end event before scheduling isolate
 retirement. The retirement path increments the kill counter on both resolution and
 rejection. Browserd releases a slot when the session lifecycle reports successful
