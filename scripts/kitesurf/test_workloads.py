@@ -4,6 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+from idle_memory import FIELDS, memory_bytes
 from process_samples import ProcessSamples
 
 from workloads import HERE, SCHEMA, WORKLOADS, compare, summarize
@@ -72,6 +73,13 @@ class WorkloadGateTests(unittest.TestCase):
         self.assertEqual(report["last"]["rss_bytes"], 5 * os.sysconf("SC_PAGE_SIZE"))
         self.assertEqual(report["sampled_cpu_seconds"], round(74 / os.sysconf("SC_CLK_TCK"), 2))
 
+    def test_smaps_requires_each_anonymous_file_and_shared_field_and_uses_bytes(self):
+        body = "\n".join(f"{name}: {i + 1} kB" for i, name in enumerate(FIELDS))
+        self.assertEqual(memory_bytes(body)["Pss_File"], 4096)
+        with self.assertRaises(ValueError):
+            memory_bytes(body.replace("Pss_Anon:", "Private_Dirty:"))
+        with self.assertRaises(ValueError):
+            memory_bytes(body.replace("kB", "mB"))
 
 
 if __name__ == "__main__":
