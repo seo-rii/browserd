@@ -1,2 +1,2 @@
-playwright==1.61.0
+websocket-client==1.8.0
 Pillow==12.1.1

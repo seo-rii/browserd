@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Run the same public-CDP experiment against a dedicated local Chromium or Kitesurf."""
 import argparse
-import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 from PIL import Image
-from playwright.async_api import async_playwright
+from websocket import create_connection
 
 HERE = Path(__file__).resolve().parent
 PIN = json.loads((HERE / "runtime.json").read_text())
@@ -62,50 +66,117 @@ def serve_fixture():
             thread.join()
 
 
-async def exercise(browser, backend, report, origin, requests):
-    root = await browser.new_browser_cdp_session()
-    version = await root.send("Browser.getVersion")
+@contextmanager
+def launch_chromium(executable):
+    executable = executable or os.getenv("BROWSERD_TEST_CHROMIUM") or shutil.which("chromium")
+    require(executable, "set --chromium-executable or BROWSERD_TEST_CHROMIUM")
+    with tempfile.TemporaryDirectory(prefix="browserd-probe-") as profile:
+        process = subprocess.Popen([
+            executable, "--headless", "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run",
+            "--disable-background-networking", "--disable-component-update", "about:blank",
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def read_endpoint():
+                require(process.poll() is None, "Chromium exited before opening CDP")
+                port_file = Path(profile) / "DevToolsActivePort"
+                if port_file.exists():
+                    lines = port_file.read_text().splitlines()
+                    if len(lines) == 2:
+                        return f"ws://127.0.0.1:{int(lines[0])}{lines[1]}"
+            yield wait_until(read_endpoint, "Chromium did not open CDP")
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def wait_until(predicate, message):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.05)
+    raise ValueError(message)
+
+
+class CDP:
+    """One outstanding command on one fixture connection; no discovery or auto-attach."""
+    def __init__(self, socket):
+        self.socket = socket
+        self.seq = 0
+
+    def send(self, method, params=None, session=None):
+        self.seq += 1
+        request = {"id": self.seq, "method": method, "params": params or {}}
+        if session is not None:
+            request["sessionId"] = session
+        self.socket.send(json.dumps(request))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.socket.settimeout(max(0.01, deadline - time.monotonic()))
+            reply = json.loads(self.socket.recv())
+            if reply.get("id") != self.seq:
+                continue
+            if "error" in reply:
+                raise ValueError(f"{method}: {reply['error']}")
+            return reply["result"]
+        raise TimeoutError(method)
+
+
+def exercise(cdp, backend, report, origin, requests):
+    version = cdp.send("Browser.getVersion")
     report["cdp_version"] = {key: version[key] for key in ("product", "revision", "protocolVersion")}
     require((version["revision"] == "@kitesurf") == (backend == "kitesurf"),
             "CDP revision does not match the requested backend")
-    # The plain CDP endpoint provides one default context; Chromium launched through Playwright
-    # starts without a context. Use a fresh page in either case on this dedicated test engine.
-    context = browser.contexts[0] if browser.contexts else await browser.new_context()
-    page = await context.new_page()
-    cdp = await context.new_cdp_session(page)
-    page.set_default_timeout(5000)
+    target = cdp.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+    session = cdp.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
 
-    async def navigate():
-        await page.goto(origin + "/start", wait_until="load")
-        require(page.url == origin + "/probe", "final URL does not match redirected fixture")
+    def send(method, params=None):
+        return cdp.send(method, params, session)
+
+    def evaluate(expression):
+        reply = send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        require("exceptionDetails" not in reply, "fixture evaluation threw")
+        return reply["result"].get("value")
+
+    def navigate():
+        reply = send("Page.navigate", {"url": origin + "/start"})
+        require(not reply.get("errorText"), f"fixture navigation failed: {reply.get('errorText')}")
+        wait_until(lambda: evaluate("document.title === 'browserd trusted fixture' && "
+                                    "document.readyState === 'complete'"),
+                   "fixture document did not finish loading")
+        require(evaluate("location.href") == origin + "/probe", "final URL does not match redirected fixture")
         require("/start" in requests and "/probe" in requests, "fixture did not receive both requests")
-        require(await page.title() == "browserd trusted fixture", "fixture title mismatch")
-        return {"path": "/probe", "title": await page.title()}
+        return {"path": "/probe", "title": "browserd trusted fixture"}
 
-    async def snapshot_node():
-        tree = await cdp.send("Accessibility.getFullAXTree")
+    def snapshot_node():
+        tree = send("Accessibility.getFullAXTree")
         matches = [node for node in tree["nodes"]
                    if node.get("role", {}).get("value") == "textbox"
                    and node.get("name", {}).get("value") == "Fixture note"]
         require(len(matches) == 1, "expected exactly one labeled AX textbox")
         backend_id = matches[0]["backendDOMNodeId"]
-        node = (await cdp.send("DOM.describeNode", {"backendNodeId": backend_id}))["node"]
+        node = send("DOM.describeNode", {"backendNodeId": backend_id})["node"]
         attrs = node["attributes"]
         require(node["localName"] == "input" and dict(zip(attrs[::2], attrs[1::2])).get("id") == "note",
                 "AX reference did not resolve to the fixture input")
         return {"backend_node_id": backend_id}
 
-    async def fill():
+    def fill():
         backend_id = report["checks"]["snapshot_node"]["observed"]["backend_node_id"]
-        await cdp.send("DOM.focus", {"backendNodeId": backend_id})
-        await cdp.send("Input.insertText", {"text": "case-one"})
-        state = await page.evaluate("""() => [document.querySelector('#note').value,
-            document.querySelector('#result').textContent]""")
+        send("DOM.focus", {"backendNodeId": backend_id})
+        send("Input.insertText", {"text": "case-one"})
+        state = evaluate("[document.querySelector('#note').value, document.querySelector('#result').textContent]")
         require(state == ["case-one", "observed case-one"], "input value or handler observation mismatch")
         return {"value": state[0], "handler_result": state[1]}
 
-    async def capture():
-        reply = await cdp.send("Page.captureScreenshot", {
+    def capture():
+        reply = send("Page.captureScreenshot", {
             "format": "png", "clip": {"x": 0, "y": 0, "width": 96, "height": 64, "scale": 1},
         })
         png = base64.b64decode(reply["data"], validate=True)
@@ -116,36 +187,41 @@ async def exercise(browser, backend, report, origin, requests):
                     and rgb.getpixel((72, 32)) == (241, 185, 53), "fixture pixel mismatch")
         return {"width": 96, "height": 64, "sha256": hashlib.sha256(png).hexdigest()}
 
-    async def reload():
+    def reload():
+        marker = evaluate("document.querySelector('#result').textContent = 'before reload'")
+        require(marker == "before reload", "could not mark the document before reload")
         before = requests.count("/probe")
-        await page.reload(wait_until="load")
-        require(requests.count("/probe") > before, "server did not observe reload")
-        require(await page.locator("#result").text_content() == "untouched", "document did not reset")
+        send("Page.reload", {"ignoreCache": True})
+        wait_until(lambda: requests.count("/probe") > before and
+                   evaluate("document.querySelector('#result')?.textContent") == "untouched",
+                   "reload did not fetch and reset the fixture")
         return {"handler_result": "untouched"}
 
-    async def close_page():
-        await page.close()
-        require(page.is_closed(), "page close event missing")
+    def close_page():
+        reply = cdp.send("Target.closeTarget", {"targetId": target})
+        require(reply.get("success"), "close target did not acknowledge")
+        wait_until(lambda: all(info["targetId"] != target for info in cdp.send("Target.getTargets")["targetInfos"]),
+                   "closed target still listed")
         return {"page_closed": True}
 
-    async def check(name, operation, requires=()):
+    def check(name, operation, requires=()):
         if any(report["checks"][dep]["status"] != "passed" for dep in requires):
             return
         try:
-            observed = await asyncio.wait_for(operation(), timeout=10)
+            observed = operation()
             report["checks"][name] = {"status": "passed", "observed": observed}
         except Exception as exc:
             report["checks"][name] = {"status": "failed", "error": str(exc)[:500] or type(exc).__name__}
 
-    await check("navigate", navigate)
-    await check("snapshot_node", snapshot_node, ("navigate",))
-    await check("fill", fill, ("snapshot_node",))
-    await check("capture", capture, ("navigate",))
-    await check("reload", reload, ("navigate",))
-    await check("close_page", close_page)
+    check("navigate", navigate)
+    check("snapshot_node", snapshot_node, ("navigate",))
+    check("fill", fill, ("snapshot_node",))
+    check("capture", capture, ("navigate",))
+    check("reload", reload, ("navigate",))
+    check("close_page", close_page)
 
 
-async def run(args):
+def run(args):
     report = {
         "backend": args.backend,
         "fixture_sha256": hashlib.sha256(FIXTURE).hexdigest(),
@@ -156,16 +232,11 @@ async def run(args):
         report["operator_image_revision"] = args.image_revision
         report["operator_image_digest"] = args.image_digest
     try:
-        async with async_playwright() as pw:
-            if args.endpoint:
-                browser = await pw.chromium.connect_over_cdp(args.endpoint, timeout=5000)
-            else:
-                browser = await pw.chromium.launch(executable_path=args.chromium_executable, chromium_sandbox=True)
-            try:
-                with serve_fixture() as (origin, requests):
-                    await asyncio.wait_for(exercise(browser, args.backend, report, origin, requests), timeout=85)
-            finally:
-                await asyncio.wait_for(browser.close(), timeout=5)
+        connection = nullcontext(args.endpoint) if args.endpoint else launch_chromium(args.chromium_executable)
+        with connection as endpoint, serve_fixture() as (origin, requests):
+            with closing(create_connection(endpoint, suppress_origin=True, timeout=5,
+                                           http_no_proxy=["127.0.0.1", "::1"])) as socket:
+                exercise(CDP(socket), args.backend, report, origin, requests)
     except Exception as exc:
         report["error"] = str(exc)[:500] or type(exc).__name__
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -195,7 +266,7 @@ def main():
         if (endpoint.scheme != "ws" or endpoint.hostname not in ("127.0.0.1", "::1")
                 or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
             parser.error("expected a dedicated loopback WebSocket endpoint without credentials")
-    return asyncio.run(run(args))
+    return run(args)
 
 
 if __name__ == "__main__":
