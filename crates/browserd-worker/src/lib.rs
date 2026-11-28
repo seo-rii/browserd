@@ -605,7 +605,9 @@ pub trait BrowserDriver: Send + Sync + 'static {
         requested: WorkerIsolationProfile,
     ) -> Result<CreatedSessionContext, DependencyError> {
         let effective_isolation = self.effective_isolation();
-        if !requested.satisfied_by(effective_isolation) {
+        if !requested.satisfied_by(effective_isolation)
+            || options.and_then(|o| o.backend) == Some(browserd_core::SessionBackend::Kitesurf)
+        {
             return Err(DependencyError::Rejected);
         }
         let primary_page_id = match options {
@@ -2426,13 +2428,6 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             }
 
             let operation_id = claim.operation_id().clone();
-            if options.is_some_and(|opts| !opts.backend.unwrap_or_default().admits_new_sessions()) {
-                worker.create_operations.insert(
-                    operation_id,
-                    CreateOperationResult::Failed(WorkerError::InvalidConfiguration),
-                );
-                return Err(WorkerError::InvalidConfiguration);
-            }
             // One scan tallies both the global occupied slots and this tenant's retained sessions
             // (any lifecycle, so terminal-not-yet-reclaimed entries count toward its bound).
             let mut tenant_retained = 0usize;

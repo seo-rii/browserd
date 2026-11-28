@@ -80,7 +80,7 @@ impl RuntimeApiBackend for RecordingRuntime {
     ) -> RuntimeCreateResult {
         self.calls.fetch_add(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
-            backend: browserd_core::SessionBackend::Chromium,
+            backend: request.backend.unwrap_or_default(),
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: 1,
@@ -1205,8 +1205,8 @@ fn stored_backend_is_fixed_and_legacy_intents_recover_as_chromium()
 }
 
 #[test]
-fn unqualified_create_replays_its_rejection_without_worker_allocation() -> Result<(), Box<dyn Error>>
-{
+fn incompatible_explicit_backend_replays_its_rejection_without_worker_allocation()
+-> Result<(), Box<dyn Error>> {
     let database = MemoryCoordinationDatabase::default();
     let runtime = Arc::new(RecordingRuntime::new());
     let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
@@ -1227,5 +1227,43 @@ fn unqualified_create_replays_its_rejection_without_worker_allocation() -> Resul
     );
     assert_eq!(first.id(), submit()?.id());
     assert_eq!(runtime.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn compatible_implicit_session_pins_kitesurf_and_replays_without_a_second_dispatch()
+-> Result<(), Box<dyn Error>> {
+    let database = MemoryCoordinationDatabase::default();
+    let runtime = Arc::new(RecordingRuntime::new());
+    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
+    let key = Uuid::new_v4().to_string();
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.locale = "en-US".into();
+    body.timezone = "UTC".into();
+    let submit = || {
+        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
+        router
+            .execute(&principal, create_request(body.clone(), key.clone()))
+            .map(create_response)
+    };
+    let first = submit()?;
+    assert_eq!(first.state(), CreateOperationState::Succeeded);
+    let snapshot = actor(database.clone())
+        .get(principal.tenant_id(), first.id())?
+        .expect("intent");
+    assert!(
+        snapshot
+            .intent()
+            .canonical_request()
+            .get("backend")
+            .is_none()
+    );
+    assert_eq!(snapshot.intent().policy_context()["backend"], "kitesurf");
+    assert_eq!(
+        SessionCreateRequest::from_admitted_intent(snapshot.intent())?.backend,
+        Some(browserd_core::SessionBackend::Kitesurf)
+    );
+    assert_eq!(submit()?.id(), first.id());
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
