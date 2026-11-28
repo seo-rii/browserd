@@ -19,6 +19,7 @@ pub(super) struct Cgroups {
 impl Cgroups {
     pub fn open(root: &Path, limits: CgroupLimits) -> io::Result<Arc<Self>> {
         if !root.is_absolute()
+            || root == Path::new("/sys/fs/cgroup")
             || root != root.canonicalize()?
             || statfs(root)?.filesystem_type() != CGROUP2_SUPER_MAGIC
         {

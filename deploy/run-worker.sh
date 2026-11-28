@@ -15,4 +15,13 @@ if [ -z "${BROWSERD_KITESURF_CGROUP_ROOT:-}" ]; then
     printf '%s\n' '+cpu +memory +pids' > "$BROWSERD_KITESURF_CGROUP_ROOT/cgroup.subtree_control"
     export BROWSERD_KITESURF_CGROUP_ROOT
 fi
+# Type=notify keeps dependents waiting for the existing authenticated RPC probe.
+# The probe and notifier are spawned only after the worker enters its leaf, so
+# the unit's delegation root stays free of processes while enabling controllers.
+if [ -n "${NOTIFY_SOCKET:-}" ]; then
+    (
+        /usr/bin/python3 "$BROWSERD_RELEASE_ROOT/deploy/wait_ready.py" worker &&
+            exec /usr/bin/systemd-notify --ready
+    ) &
+fi
 exec "$BROWSERD_RELEASE_ROOT/bin/browser-worker"
