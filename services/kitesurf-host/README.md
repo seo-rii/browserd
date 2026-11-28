@@ -10,7 +10,7 @@ From this directory, run the workerd hook and private RPC contract test.
 workerd test --no-verbose test.capnp
 ```
 
-The contract checks two concurrent admissions, spent tickets, expiry, revocation, policy failures, redirect decisions, unsupported methods and destination receipts. It uses the real workerd service-binding transport and simulated session claims. It can run before building Kitesurf.
+The contract checks two concurrent admissions, spent tickets, expiry, revocation, policy failures and delayed decisions, redirect decisions, unsupported methods and destination receipts. It uses the real workerd service-binding transport and simulated session claims. It can run before building Kitesurf.
 
 For a browser result, prepare a dedicated checkout with Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Use a fresh build of the pinned tree. Upstream stages generated Wasm, renderer bundles and assets into the checkout. [Build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
 

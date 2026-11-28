@@ -59,6 +59,11 @@ export default {
     await env.BROWSERD_POLICY.revoke("a");
     check((await createHooks().admit(upgrade("a"), build, ctx)).status === 403, "revoked ticket was reused");
     await rejects(() => first.egress().fetch(new Request(firstUrl)), "revoked grant allowed");
+    const slow = createHooks();
+    check(await slow.admit(upgrade("slow"), build, ctx) === null, "short lease rejected");
+    await rejects(() => slow.egress().fetch(new Request(firstUrl)), "late policy decision allowed");
+    // Give the bridge time to resume its delayed call and observe the expired dispatch deadline.
+    await scheduler.wait(450);
     check(JSON.stringify(await env.DEST.visits()) === JSON.stringify([
       ["a", firstUrl], ["b", "https://fixture.browserd.test/redirect"],
     ]), "unexpected destination receipts");

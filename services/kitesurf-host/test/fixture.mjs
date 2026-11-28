@@ -14,14 +14,15 @@ export class Policy extends WorkerEntrypoint {
     }
     if (ticket === "offline") throw new Error("fixture admission offline");
     if (ticket === "expired") return { id: ticket, expiresAt: 0 };
-    if (!["a", "b"].includes(ticket)) return null;
+    if (!["a", "b", "slow"].includes(ticket)) return null;
     if (spent.has(ticket)) return null;
     spent.add(ticket);
     leases.add(ticket);
-    return { id: ticket, expiresAt: Date.now() + 60_000 };
+    return { id: ticket, expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
   }
 
   async forward(id, request, deadline) {
+    if (id === "slow") await scheduler.wait(400);
     if (!leases.has(id) || !Number.isSafeInteger(deadline) || Date.now() >= deadline || new URL(request.url).origin !== allowedOrigin ||
         request.url.endsWith("/policy-offline") || request.redirect !== "manual") {
       denied.push([id, request.url]);
