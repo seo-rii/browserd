@@ -71,9 +71,12 @@ fn broker_routes(app: AppState, capacity: usize, expected_digest: Option<[u8; 32
         .route("/v1/kitesurf/issue", post(issue))
         .route("/v1/kitesurf/claim", post(claim))
         .route("/v1/kitesurf/read-active", post(read_active))
-        .route("/v1/kitesurf/forward", post(forward))
         .route("/v1/kitesurf/end", post(end))
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .route(
+            "/v1/kitesurf/forward",
+            post(forward).layer(DefaultBodyLimit::max(1_600_000)),
+        )
         .with_state(Broker {
             app,
             slots: Arc::new(Semaphore::new(capacity)),
@@ -565,6 +568,8 @@ struct Hop {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
+    #[serde(default)]
+    body: String,
 }
 #[derive(Serialize)]
 struct Reply {
@@ -579,13 +584,13 @@ async fn forward(
     Json(input): Json<Hop>,
 ) -> Result<Json<Reply>, StatusCode> {
     let key = credential(&headers)?;
-    let (grant, expires) = {
+    let (grant, expires, session) = {
         let entries = broker.entries()?;
         let entry = entries
             .get(&key)
             .filter(|e| e.unclaimed_lease.is_none() && e.scope.generation == input.generation)
             .ok_or(StatusCode::FORBIDDEN)?;
-        (entry.grant.clone(), entry.deadline)
+        (entry.grant.clone(), entry.deadline, entry.session.is_some())
     };
     let now = Instant::now();
     let remaining =
@@ -597,6 +602,10 @@ async fn forward(
     let method = match input.method.as_str() {
         "GET" => Method::GET,
         "HEAD" => Method::HEAD,
+        "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" if session => {
+            Method::from_bytes(input.method.as_bytes())
+                .map_err(|_| StatusCode::METHOD_NOT_ALLOWED)?
+        }
         _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
     };
     if input.headers.len() > 96 || input.url.len() > 8192 {
@@ -608,8 +617,18 @@ async fn forward(
         let value = HeaderValue::from_str(v).map_err(|_| StatusCode::BAD_REQUEST)?;
         origin_headers.append(name, value);
     }
+    let max_body: usize = 1024 * 1024;
+    if input.body.len() > 4 * max_body.div_ceil(3usize) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let body = STANDARD
+        .decode(input.body)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if body.len() > max_body {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let response = grant
-        .forward(method, &input.url, origin_headers, deadline)
+        .forward_with_body(method, &input.url, origin_headers, body.into(), deadline)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let headers = response

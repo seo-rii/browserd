@@ -38,6 +38,34 @@ async function readReply(response, limit) {
   }
 }
 
+async function requestBody(request, deadline) {
+  if (!request.body) return undefined;
+  const limit = 1024 * 1024;
+  if (Number(request.headers.get("content-length")) > limit) throw new Error("request body exceeds limit");
+  const reader = request.body.getReader();
+  const timer = setTimeout(() => { reader.cancel().catch(() => {}); }, Math.max(0, deadline - Date.now()));
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (Date.now() >= deadline) throw new Error("request body expired");
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new Error("request body exceeds limit");
+      chunks.push(value);
+    }
+  } finally {
+    clearTimeout(timer);
+    if (size > limit) await reader.cancel();
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+  return body.toBase64();
+}
+
 // This entrypoint is private to the engine host. BROWSERD_EGRESS is a fixed
 // service binding to the daemon's control listener, never a caller-supplied URL.
 export class Policy extends WorkerEntrypoint {
@@ -56,12 +84,18 @@ export class Policy extends WorkerEntrypoint {
   }
 
   async forward(id, generation, request, deadline) {
-    if (!["GET", "HEAD"].includes(request.method) || request.redirect !== "manual" ||
-        !Number.isSafeInteger(deadline) || deadline <= Date.now() || request.body) {
+    if (!["GET", "HEAD"].includes(request.method)) throw new Error("invalid fixture method");
+    return this.forwardSession(id, generation, request, deadline);
+  }
+
+  async forwardSession(id, generation, request, deadline) {
+    if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(request.method) || request.redirect !== "manual" ||
+        !Number.isSafeInteger(deadline) || deadline <= Date.now() || (request.body && ["GET", "HEAD"].includes(request.method))) {
       throw new Error("invalid read hop");
     }
     const response = await submit(this.env, "forward", id, {
       generation, deadline, method: request.method, url: request.url, headers: [...request.headers],
+      body: await requestBody(request, deadline),
     });
     const hop = await readReply(response, maxEncoded + 6 * maxHeaders + 2048);
     if (!Number.isInteger(hop.status) || hop.status < 200 || hop.status > 599 ||
