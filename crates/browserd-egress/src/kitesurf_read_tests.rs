@@ -356,3 +356,36 @@ async fn read_hop_route_quota_aborts_an_eof_delimited_response() {
     );
     assert!(matches!(reply, Err(KitesurfReadError::Transport)));
 }
+
+#[tokio::test]
+async fn read_hop_keeps_http1_request_stream_open_until_the_origin_replies() {
+    let (_manager, _, grant, listener, _) = fixture(PUBLIC).await;
+    let hits = AtomicUsize::new(0);
+    let hit_counter = &hits;
+    let service =
+        hyper::service::service_fn(|request: http::Request<hyper::body::Incoming>| async move {
+            // The origin needs the request connection to stay live while it computes its response.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(request.uri(), "/doc?part=2");
+            hit_counter.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Full::new(
+                bytes::Bytes::from_static(b"one hop"),
+            )))
+        });
+    let origin = async {
+        let (stream, _) = listener.accept().await.expect("accept");
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+            .await
+    };
+    let (reply, origin) = tokio::join!(
+        grant.forward(Method::GET, HTTP_URL, HeaderMap::new(), deadline()),
+        origin
+    );
+    origin.expect("HTTP/1.1 origin finished its response");
+    assert_eq!(
+        reply.expect("full HTTP/1.1 response").body().as_ref(),
+        b"one hop"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

@@ -498,7 +498,13 @@ where
         }
 
         let mut tunnel_established = request.kind() == ProxyRequestKind::ConnectTunnel;
-        if request.kind() == ProxyRequestKind::ForwardHttp && !websocket_upgrade_requested {
+        // The fenced HTTP client has sent a complete, bodyless request with
+        // Connection: close. A FIN here can cancel the origin handler before
+        // it writes its response (including on default Hyper HTTP/1 servers).
+        if read_fence.is_none()
+            && request.kind() == ProxyRequestKind::ForwardHttp
+            && !websocket_upgrade_requested
+        {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(DataPlaneError::RouteRevoked),
