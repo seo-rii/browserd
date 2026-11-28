@@ -1,0 +1,9 @@
+{
+  "upstream": "https://github.com/cloudflare/kitesurf.git",
+  "commit": "615b974a367b8a1751893c2e569330a447c84f97",
+  "browserd_baseline": "91543171528958136617a7f0814342b9963bd9fe",
+  "profile": "linux-local-workerd-v8",
+  "dockerfile": "docker/Dockerfile",
+  "build_args": {"DEVTOOLS": "0"},
+  "runtime_env": {"KITESURF_NATIVE_EVAL": "1", "KITESURF_HOST": "127.0.0.1", "KITESURF_ALLOW_PRIVATE_NETWORK": ""}
+}
