@@ -1081,6 +1081,12 @@ authenticated and encrypted, retained for 24 hours, and bounded to 32 KiB of sta
 128 cookies and 256 storage entries. The store holds at most 128 records and
 8 MiB. Checkpoints are excluded from normal artifact listing and download.
 
+The writer emits the legacy schema 1 envelope during the rollback window.
+Readers also accept schema 2 with an authenticated `format` descriptor of
+`{"backend":"chromium","state_format":"browserd.checkpoint.v1"}`. Both
+schemas carry the same cookie and local-storage snapshot. A worker with the
+legacy reader requires a store containing only schema 1 records.
+
 Pass the returned reference as `checkpoint_ref` in a new session request.
 Restoration requires both `session:create` and `checkpoint:read`, the same tenant
 and the exact Chromium artifact identity. A mandatory audit intent precedes
