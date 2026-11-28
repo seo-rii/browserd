@@ -191,24 +191,6 @@ impl DocumentOperation {
                 json!({"action":"scroll","deltaX":delta_x,"deltaY":delta_y}),
                 "ok",
             ),
-            A::PressKey { key }
-                if matches!(
-                    key.as_str(),
-                    "Enter"
-                        | "Tab"
-                        | "Backspace"
-                        | "Escape"
-                        | "ArrowUp"
-                        | "ArrowDown"
-                        | "ArrowLeft"
-                        | "ArrowRight"
-                        | "Delete"
-                        | "Home"
-                        | "End"
-                ) =>
-            {
-                (Act, None, json!({"action":"press_key","key":key}), "ok")
-            }
             _ => return None,
         };
         Some(Self {

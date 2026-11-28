@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod node;
+
 use std::{io::Cursor, net::SocketAddr, path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -140,6 +142,9 @@ impl KitesurfPage {
     ) -> Result<Value, ObservationError> {
         if guard.profile != SESSION_PROFILE {
             return Err(ObservationError::InvalidConfiguration);
+        }
+        if let Some(reply) = self.dispatch_node_command(guard, command, &params).await? {
+            return Ok(reply);
         }
         let method = match command {
             SessionDomCommand::Snapshot => "Kitesurf.snapshotBrowserdPage",

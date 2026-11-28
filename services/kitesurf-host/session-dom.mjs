@@ -82,28 +82,13 @@ function attribute(node, name) {
   return null;
 }
 
-const namedKeys = new Map(Object.entries({
-  Enter: 13, Tab: 9, Backspace: 8, Escape: 27, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37,
-  ArrowRight: 39, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34,
-}));
-
 async function pageInput(ctx, req, pin, live, handleInput) {
-  const { action, key, deltaX, deltaY } = req.params;
+  const { action, deltaX, deltaY } = req.params;
   const expected = { targetId: pin.target.targetId, generation: pin.epoch - 1 };
   const send = (method, params) => {
     requireLive(live);
     return handleInput(ctx, { id: req.id, sessionId: req.sessionId, method, params }, expected);
   };
-  if (action === "press_key") {
-    if (!namedKeys.has(key)) throw new Error("unsupported keyboard key");
-    const fields = { key, code: key, windowsVirtualKeyCode: namedKeys.get(key) };
-    await send("Input.dispatchKeyEvent", { ...fields, type: "keyDown",
-      ...(key === "Enter" ? { text: "\r" } : key === "Tab" ? { text: "\t" } : {}) });
-    await send("Input.dispatchKeyEvent", { ...fields, type: "keyUp" });
-    // The pinned engine returns {} for both a delivered event and an isolate error.
-    // It has no acknowledgement for a key with an arbitrary page-defined effect.
-    throw new Error("keyboard outcome unconfirmed");
-  }
   if (action !== "scroll" || !Number.isSafeInteger(deltaX) || !Number.isSafeInteger(deltaY)) {
     throw new Error("unsupported browserd input");
   }
