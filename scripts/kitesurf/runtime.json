@@ -1,0 +1,16 @@
+{
+  "upstream": "https://github.com/cloudflare/kitesurf.git",
+  "commit": "615b974a367b8a1751893c2e569330a447c84f97",
+  "browserd_baseline": "91543171528958136617a7f0814342b9963bd9fe",
+  "profile": "linux-local-workerd-v8",
+  "source_build": {
+    "bazel_version": "9.3.0",
+    "target": "//docker:engine",
+    "lockfile_mode": "error",
+    "linux_x86_64_workerd": "@cloudflare/workerd-linux-64@1.20261123.1",
+    "workerd_tarball_integrity": "sha512-hQs6svgH3YxdgKw7K0IVZ/gmeW49/z4UEHcxpsQHEa6Y2ZabUQef7YCI/BVcaCoHHp8p3cE/cziU3qh9ALIICw=="
+  },
+  "dockerfile": "docker/Dockerfile",
+  "build_args": {"DEVTOOLS": "0"},
+  "runtime_env": {"KITESURF_NATIVE_EVAL": "1", "KITESURF_HOST": "127.0.0.1", "KITESURF_ALLOW_PRIVATE_NETWORK": ""}
+}
