@@ -138,16 +138,12 @@ impl KitesurfPage {
         {
             return Err(ObservationError::InvalidConfiguration);
         }
+        let request = Self::upgrade_request(&format!("ws://{endpoint}/devtools/browser"), ticket)?;
         let stream = timeout(DEADLINE, TcpStream::connect(endpoint))
             .await
             .map_err(|_| ObservationError::Timeout)?
             .map_err(|_| ObservationError::Disconnected)?;
-        let mut page = Self::attach(
-            Box::new(stream),
-            &format!("ws://{endpoint}/devtools/browser"),
-            ticket,
-        )
-        .await?;
+        let mut page = Self::attach(Box::new(stream), request).await?;
         let navigation = page
             .command(
                 "Page.navigate",
@@ -164,22 +160,17 @@ impl KitesurfPage {
 
     /// Each Unix socket belongs to one worker-owned engine process and one route ticket.
     pub async fn open_session(socket: &Path, ticket: &str) -> Result<Self, ObservationError> {
+        let request = Self::upgrade_request("ws://localhost/devtools/browser", Some(ticket))?;
         let stream = UnixStream::connect(socket)
             .await
             .map_err(|_| ObservationError::Disconnected)?;
-        Self::attach(
-            Box::new(stream),
-            "ws://localhost/devtools/browser",
-            Some(ticket),
-        )
-        .await
+        Self::attach(Box::new(stream), request).await
     }
 
-    async fn attach(
-        stream: Box<dyn CdpStream>,
+    fn upgrade_request(
         ws_url: &str,
         ticket: Option<&str>,
-    ) -> Result<Self, ObservationError> {
+    ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ObservationError> {
         let mut request = ws_url
             .into_client_request()
             .map_err(|_| ObservationError::InvalidConfiguration)?;
@@ -197,6 +188,13 @@ impl KitesurfPage {
             header.set_sensitive(true);
             request.headers_mut().insert(AUTHORIZATION, header);
         }
+        Ok(request)
+    }
+
+    async fn attach(
+        stream: Box<dyn CdpStream>,
+        request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    ) -> Result<Self, ObservationError> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
