@@ -47,8 +47,7 @@ pub struct KitesurfReadGrant {
     registry: RouteRegistry,
     claim: RouteClaim,
     handler: Arc<dyn AcceptedIngressHandler>,
-    origin: CanonicalUrl,
-    expires_at: MonotonicMillis,
+    fixed: Option<(CanonicalUrl, MonotonicMillis)>,
     revoked: CancellationToken,
     tls: Option<TlsConnector>,
 }
@@ -64,7 +63,19 @@ impl KitesurfReadGrant {
         if !matches!(origin.scheme(), "http" | "https") || origin.wire_path_and_query() != "/" {
             return Err(KitesurfReadError::Request);
         }
-        let tls = if origin.scheme() == "https" {
+        Self::with_scope(registry, claim, handler, Some((origin, expires_at)))
+    }
+
+    pub(crate) fn with_scope(
+        registry: RouteRegistry,
+        claim: RouteClaim,
+        handler: Arc<dyn AcceptedIngressHandler>,
+        fixed: Option<(CanonicalUrl, MonotonicMillis)>,
+    ) -> Result<Self, KitesurfReadError> {
+        let tls = if fixed
+            .as_ref()
+            .is_none_or(|(origin, _)| origin.scheme() == "https")
+        {
             let config =
                 ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
                     .with_safe_default_protocol_versions()
@@ -80,25 +91,52 @@ impl KitesurfReadGrant {
             registry,
             claim,
             handler,
-            origin,
-            expires_at,
+            fixed,
             revoked: CancellationToken::new(),
             tls,
         })
     }
 
-    /// Renewal of the underlying route never extends a capability already issued.
+    /// Attached fixture grants retain their original expiry. A worker may renew its own session grant.
     pub fn remaining_lifetime(&self) -> Duration {
         let now = self.registry.clock().now();
-        if self.revoked.is_cancelled() || self.registry.binding(&self.claim, now).is_err() {
+        let Ok(binding) = self.registry.binding(&self.claim, now) else {
+            return Duration::ZERO;
+        };
+        if self.revoked.is_cancelled() {
             return Duration::ZERO;
         }
-        Duration::from_millis(self.expires_at.value().saturating_sub(now.value()))
+        let expires = self
+            .fixed
+            .as_ref()
+            .map_or(binding.expires_at(), |(_, expiry)| *expiry);
+        Duration::from_millis(expires.value().saturating_sub(now.value()))
     }
 
     /// Stops in-flight and future reads through every clone of this grant.
     pub fn revoke(&self) {
         self.revoked.cancel();
+    }
+
+    /// Session mode owns its route and can extend it only while the current lease lives.
+    pub fn renew_session(&self, ttl: Duration) -> Result<(), KitesurfReadError> {
+        if self.fixed.is_some() || self.remaining_lifetime().is_zero() {
+            return Err(KitesurfReadError::Grant);
+        }
+        let now = self.registry.clock().now();
+        let expires = u64::try_from(ttl.as_millis())
+            .ok()
+            .and_then(|ms| now.value().checked_add(ms))
+            .ok_or(KitesurfReadError::Expired)?;
+        self.registry
+            .renew(&self.claim, now, MonotonicMillis::new(expires))
+            .map_err(|_| KitesurfReadError::Grant)
+    }
+
+    /// Release only resources belonging to this exact in-process route after I/O drains.
+    pub fn finish_session(&self) -> bool {
+        self.revoke();
+        self.fixed.is_none() && self.registry.finish_session_route(&self.claim)
     }
 
     /// Dispatches at most one GET/HEAD through the existing egress data plane.
@@ -118,9 +156,12 @@ impl KitesurfReadGrant {
             return Err(KitesurfReadError::Request);
         }
         let url = CanonicalUrl::parse(url).map_err(|_| KitesurfReadError::Request)?;
-        if url.scheme() != self.origin.scheme()
-            || url.host() != self.origin.host()
-            || url.port() != self.origin.port()
+        if !matches!(url.scheme(), "http" | "https")
+            || self.fixed.as_ref().is_some_and(|(origin, _)| {
+                url.scheme() != origin.scheme()
+                    || url.host() != origin.host()
+                    || url.port() != origin.port()
+            })
             || headers.contains_key(header::UPGRADE)
             || !bounded_headers(&headers)
             || headers.contains_key(header::TRANSFER_ENCODING)
@@ -137,8 +178,7 @@ impl KitesurfReadGrant {
             .registry
             .begin_live_ingress(&self.claim)
             .map_err(|_| KitesurfReadError::Grant)?;
-        let lifetime = self.expires_at.value().saturating_sub(now.value());
-        let deadline = deadline.min(start + MAX_HOP.min(Duration::from_millis(lifetime)));
+        let deadline = deadline.min(start + MAX_HOP.min(self.remaining_lifetime()));
         if Instant::now() >= deadline {
             return Err(KitesurfReadError::Expired);
         }
@@ -188,7 +228,8 @@ impl KitesurfReadGrant {
             url.host().to_owned()
         };
         let authority = format!("{host}:{}", url.port());
-        let (socket, target): (BoxedEgressIo, String) = if let Some(tls) = &self.tls {
+        let (socket, target): (BoxedEgressIo, String) = if url.scheme() == "https" {
+            let tls = self.tls.as_ref().ok_or(KitesurfReadError::Transport)?;
             let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
             socket
                 .write_all(connect.as_bytes())

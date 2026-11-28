@@ -2961,7 +2961,9 @@ fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
                     Path::new(&setting("BROWSERD_KITESURF_WORKERD")),
                     Path::new(&setting("BROWSERD_KITESURF_CONFIG")),
                     setting("BROWSERD_KITESURF_BROKER").parse().expect("broker"),
-                    Path::new(&setting("BROWSERD_KITESURF_TOKEN_FILE")),
+                    browser_worker::KitesurfCredential::File(Path::new(&setting(
+                        "BROWSERD_KITESURF_TOKEN_FILE",
+                    ))),
                 )
                 .expect("runtime config"),
             );

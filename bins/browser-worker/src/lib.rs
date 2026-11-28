@@ -44,4 +44,4 @@ pub use artifact_store::{
     ArtifactStoreConfig, ProductionArtifactStore,
 };
 pub use kitesurf_read_fixture::KitesurfReadFixtureFactory;
-pub use kitesurf_runtime::KitesurfRuntime;
+pub use kitesurf_runtime::{KitesurfCredential, KitesurfRuntime};

@@ -443,6 +443,39 @@ impl EgressDaemon {
         Ok(response)
     }
 
+    /// Public-web sessions enter the same native route registry and data plane as attached descriptors.
+    pub fn kitesurf_session_grant(
+        &self,
+        tenant: browserd_core::TenantId,
+        fence: EgressFence,
+        ttl: Duration,
+    ) -> Result<browserd_egress::KitesurfReadGrant, DaemonControlError> {
+        if ttl.is_zero() || ttl > self.limits.max_lease {
+            return Err(DaemonControlError::UnsupportedPolicy);
+        }
+        let expires = self
+            .manager
+            .now()
+            .value()
+            .checked_add(
+                u64::try_from(ttl.as_millis())
+                    .map_err(|_| DaemonControlError::InvalidPrepareRequest)?,
+            )
+            .ok_or(DaemonControlError::InvalidPrepareRequest)?;
+        let binding = RouteBinding::new(
+            tenant,
+            fence.session_id().clone(),
+            fence.shard().shard_id().clone(),
+            fence.shard().owner().worker_epoch().get(),
+            EgressPolicy::public_web_default(),
+            self.limits.quotas.clone(),
+            MonotonicMillis::new(expires),
+        );
+        self.manager
+            .kitesurf_session_grant(fence, binding)
+            .map_err(|_| DaemonControlError::PlanConflict)
+    }
+
     /// Issue a read capability only for the exact receipt committed by this daemon.
     /// The caller is the trusted control plane, which selects the allowed origin.
     pub fn kitesurf_read_grant(

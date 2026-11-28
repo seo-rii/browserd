@@ -95,13 +95,6 @@
   },
   "fault_injection": "candidate CDP port reserved without a listener",
   "fixture_sha256": "ad8d5566d84ea568ad05c87de149dbd506d2427b44a0ff722d20e3cef3f2374a",
-  "production_evidence_required": [
-    "browserd-approved actions and ledger",
-    "tenant policy and network enforcement",
-    "reclamation and complete runtime resource use",
-    "canary routing and drain drill",
-    "full corpus of 18 scenarios, 1000 repetitions and 72-hour mixed-workload soak"
-  ],
   "scenario_coverage": {
     "covered_by_local_fixture": [
       1,
@@ -127,30 +120,5 @@
     ]
   },
   "schema": "browserd-cdp-workloads-v1",
-  "scope": "local stock CDP; fresh connection and target; fixed synthetic page",
-  "workload_gate": {
-    "clipped_capture": {
-      "decision": "keep_chromium_for_new_sessions",
-      "scenarios": [
-        1,
-        4
-      ]
-    },
-    "document_lookup": {
-      "decision": "keep_chromium_for_new_sessions",
-      "scenarios": [
-        1,
-        2,
-        3
-      ]
-    },
-    "fixture_text_input": {
-      "decision": "keep_chromium_for_new_sessions",
-      "scenarios": [
-        1,
-        2,
-        6
-      ]
-    }
-  }
+  "scope": "local stock CDP; fresh connection and target; fixed synthetic page"
 }

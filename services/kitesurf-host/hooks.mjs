@@ -8,7 +8,9 @@ export function validGeneration(value) {
     (value.length < 20 || value <= "18446744073709551615");
 }
 
-export function createHooks(onAdmission) {
+export const SESSION_PROFILE = "browserd-session-read-v1";
+
+export function createHooks(onAdmission, profile = HOST_PROFILE) {
   let outbound;
   let admitted;
   return {
@@ -34,14 +36,14 @@ export function createHooks(onAdmission) {
           deadline = setTimeout(() => reject(new Error("admission deadline")), 5000);
         });
         const lease = await Promise.race([
-          env.BROWSERD_POLICY.claim(bearer[1], ENGINE_REVISION, HOST_PROFILE), timeout,
+          env.BROWSERD_POLICY.claim(bearer[1], ENGINE_REVISION, profile), timeout,
         ]);
         if (lease === null) return new Response(null, { status: 403 });
         if (!lease || typeof lease.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(lease.id) ||
             !validGeneration(lease.generation) || !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= Date.now()) {
           return new Response(null, { status: 503 });
         }
-        const binding = ctx.exports.SessionEgress({ props: { id: lease.id, generation: lease.generation, expiresAt: lease.expiresAt } });
+        const binding = ctx.exports.SessionEgress({ props: { id: lease.id, generation: lease.generation, expiresAt: lease.expiresAt, renewable: profile === SESSION_PROFILE } });
         if (!binding || typeof binding.fetch !== "function") return new Response(null, { status: 503 });
         admitted = { id: lease.id, generation: lease.generation };
         onAdmission?.(lease);
