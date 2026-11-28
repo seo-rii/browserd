@@ -1,8 +1,30 @@
-# Kitesurf fixture host
+# Kitesurf session host
 
-This Worker admits native CDP clients on `/devtools/browser`. It gives each connection a workerd service binding scoped to the lease returned by a private policy service. The local runner accepts only Kitesurf commit `615b974a367b8a1751893c2e569330a447c84f97`, compatibility date `2026-09-11`, and the local fixture profile. The wrapper imports the engine through its [public embed module](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/embed.ts).
+The host accepts browserd CDP connections on `/devtools/browser`. Each connection presents a single-use ticket issued by browserd's egress broker. The host imports the engine through its [public embed module](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/embed.ts).
 
-## Verify locally
+## Build and configure the self-hosted runtime
+
+On Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a clean checkout at browserd's pinned engine revision and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
+
+```sh
+git -C "$KITESURF_SOURCE" checkout --detach 615b974a367b8a1751893c2e569330a447c84f97
+pnpm --dir "$KITESURF_SOURCE" install --frozen-lockfile
+pnpm --dir "$KITESURF_SOURCE" run build
+node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"
+```
+
+Copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. Set the following variables on `browser-worker` using absolute paths readable by its service account.
+
+| Variable | Value |
+| --- | --- |
+| `BROWSERD_KITESURF_WORKERD` | `$KITESURF_OUTPUT/workerd` |
+| `BROWSERD_KITESURF_CONFIG` | `$KITESURF_OUTPUT/host/runtime.capnp` |
+| `BROWSERD_KITESURF_BROKER` | Loopback address and port of the browser-egressd control listener |
+| `BROWSERD_KITESURF_TOKEN_FILE` | Worker bearer accepted by that listener, in a mode-0600 file outside the host bundle |
+
+Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
+
+## Local fixtures
 
 From this directory, run the workerd hook and private RPC contract test.
 
@@ -12,12 +34,9 @@ workerd test --no-verbose test.capnp
 
 The contract checks two concurrent admissions, spent tickets, expiry, revocation, policy failures and delayed decisions, redirect decisions, unsupported methods and destination receipts. It uses the real workerd service-binding transport and simulated session claims. It can run before building Kitesurf.
 
-For a browser result, prepare a dedicated checkout with Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Use a fresh build of the pinned tree. Upstream stages generated Wasm, renderer bundles and assets into the checkout. [Build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
+To run the browser fixture against the prepared source, use the local runner.
 
 ```sh
-git -C "$KITESURF_SOURCE" checkout --detach 615b974a367b8a1751893c2e569330a447c84f97
-pnpm --dir "$KITESURF_SOURCE" install --frozen-lockfile
-pnpm --dir "$KITESURF_SOURCE" run build
 node fixture.mjs "$KITESURF_SOURCE" qualify
 ```
 
@@ -39,11 +58,11 @@ The host sends the admission ticket and the fixed engine revision and profile to
 
 The host gives the engine a loopback `SessionEgress` service binding through `EngineHost.egress`. For a GET or HEAD, that binding calls `BROWSERD_POLICY.forward(id, generation, request, deadline)`. The lease ID travels as a private RPC argument. The service must recheck ownership, revocation and the absolute deadline immediately before transport, apply DNS/IP policy at connect time and return one HTTP hop with manual redirects. Admission has a five-second deadline. Each hop has at most ten seconds and must complete within its lease. The host rejects WebSocket upgrades and other methods before reaching the bridge.
 
-The included policy service is an in-memory, loopback fixture. Production requires the browserd lease and egress bridge, verified isolation and cleanup evidence. The fixture exercises host boundaries and cannot establish Chromium parity, client-disconnect cleanup or safe production DNS handling. Browserd routing and capabilities require separate qualification.
+The local runner uses an in-memory loopback policy. The packaged session host uses the browser-egressd broker.
 
 ## Worker read qualification
 
-The local `KitesurfReadFixtureFactory` accepts one preassigned tenant, session, ownership fence and host lease. It opens the operator fixture at `https://fixture.browserd.test/worker-read` during preparation. After the worker's typed approval callback, the host reads URL, title or bounded document-element HTML from the pinned main document. Navigation, a different attached session, lease expiry or a retired pin rejects the read. The inspection response carries the public resource identifier `leaseId`. The host keeps the private `id` credential inside its policy binding and redacts status-service errors. The worker's tenant admission gate still rejects Kitesurf.
+The local `KitesurfReadFixtureFactory` accepts one preassigned tenant, session, ownership fence and host lease. It opens the operator fixture at `https://fixture.browserd.test/worker-read` during preparation. After the worker's typed approval callback, the host reads URL, title or bounded document-element HTML from the pinned main document. Navigation, a different attached session, lease expiry or a retired pin rejects the read. The inspection response carries the public resource identifier `leaseId`. The host keeps the private `id` credential inside its policy binding and redacts status-service errors.
 
 Run the host guard tests with `node --test services/kitesurf-host/test/read-fixture.test.mjs`. To exercise the worker router against the pinned engine, start a fresh fixture with the existing `serve` command, then run the following on the same machine. The fixture grants its local `reader` ticket once per process.
 
@@ -52,22 +71,9 @@ BROWSERD_KITESURF_READ_ENDPOINT=127.0.0.1:8787 \
   cargo test --locked -p browser-worker --test kitesurf_read_fixture -- --ignored
 ```
 
-## Production lifecycle gate
+## Session lifecycle
 
-The host forwards the public embed `session_end` event to the private policy service as
-`endConnection(id, generation, engineConnectionId)`. The service revokes outbound
-access for the matching generation and retains its capacity charge. An absent
-or late notification leaves the independent lease deadline and revocation checks
-in force. The local qualification requires two distinct ended connections and
-two retained capacity charges after disconnect.
-The pinned session implementation emits its end event before scheduling isolate
-retirement. The retirement path increments the kill counter on both resolution and
-rejection. Browserd releases a slot when the session lifecycle reports successful
-termination. The fixture therefore cannot be registered as a production shard
-factory. A production host must identify the exact lease and generation and prove
-reclamation, or keep the tenant's capacity charged while cleanup is unresolved.
-Exercise close-response loss and delayed retirement with the same lease before
-allowing a read-only tenant session. [Kitesurf session disposal](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/connection.ts#L408-L470), [isolate retirement](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/page-script-generation.ts#L53-L66), [browserd route closure](https://github.com/seo-rii/browserd/blob/91543171528958136617a7f0814342b9963bd9fe/bins/browser-worker/src/session_shard_router.rs).
+The host forwards the public embed `session_end` event to the private policy service as `endConnection(id, generation, engineConnectionId)`. The service revokes outbound access for the matching generation. The worker owns the process and keeps the session's capacity charged until it reaps the child. [Kitesurf session disposal](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/connection.ts#L408-L470)
 
 ### Dedicated local process qualification
 
