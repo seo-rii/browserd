@@ -26,16 +26,36 @@ python probe.py --backend kitesurf --endpoint ws://127.0.0.1:8787/devtools/brows
   --image-revision "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "browserd-kitesurf:$revision")" > kitesurf.json
 ```
 
+For a direct build with the pinned Bazel target and workerd package in the manifest, run the CDP probe with `--source-revision "$revision"`. The source report identifies the checkout used by the operator. Run the connectivity check separately against the same dedicated endpoint.
+
+```sh
+python session_loss.py --endpoint ws://127.0.0.1:8787/devtools/browser --source-revision "$revision"
+```
+
 ## Observed behavior
 
 | Local runtime | Public CDP checks | Evidence |
 | --- | --- | --- |
 | Sandboxed Chromium headless shell 158.0.8127.18 | 6/6 passed | [Chromium report](../scripts/kitesurf/evidence/chromium.json) |
-| Kitesurf 2026.11.12, Linux amd64, native V8 | 6/6 passed | [Kitesurf report with OCI digest and revision](../scripts/kitesurf/evidence/kitesurf-2026.11.12.json) |
+| Kitesurf 2026.11.12, Linux amd64, native V8 | 6/6 passed | [Released image and digest](../scripts/kitesurf/evidence/kitesurf-2026.11.12.json) |
+| Pinned Kitesurf `615b974`, Linux amd64, native V8 | 6/6 passed | [Source-built engine report](../scripts/kitesurf/evidence/kitesurf-615b974.json) |
 
-Both sessions followed the redirect, mapped the named AX textbox to the intended DOM element, delivered text and its input event, rendered both expected colors in a 96×64 PNG, reloaded from the fixture server and removed the closed page from the target list. The runtimes assigned different backend node IDs. A new snapshot must issue references in the scope of its own document and connection.
+All three sessions followed the redirect, mapped the named AX textbox to the intended DOM element, delivered text and its input event, rendered both expected colors in a 96×64 PNG, reloaded from the fixture server and removed the closed page from the target list. The runtimes assigned different backend node IDs. A new snapshot must issue references in the scope of its own document and connection.
 
-The tested OCI revision is `d430ad910f78719c9da460d932692d2b9e621775`. Its image is suitable for a separately pinned feasibility measurement. The candidate host uses a later embed interface at `615b974a367b8a1751893c2e569330a447c84f97`. The release result leaves the candidate unverified. The fixture fill used synthetic text directly over CDP and does not establish an atomic approval boundary. Proceed with a read-only adapter experiment. Keep tenant routing, approved mutations and secret fill gated on the host and production qualification.
+The release used OCI revision `d430ad910f78719c9da460d932692d2b9e621775`. The candidate used the checked-out source at `615b974a367b8a1751893c2e569330a447c84f97`, Bazel 9.3.0, the upstream `//docker:engine` target and lockfile-pinned workerd 1.20261123.1. Both Kitesurf versions produced the same PNG digest for the fixture.
+
+On a second connection to the candidate, the original page was absent from the target inventory and a fresh page had empty input. The first connection issued one synthetic effect. The destination counted one receipt before disconnect and still counted one after a 500 ms observation on the new connection. This measures a single disconnect scenario. Strict rejection of old handles by raw CDP remains unverified. Browserd must reject stale references using the issuing connection and document scope. [Reconnect measurement](../scripts/kitesurf/evidence/session-loss-pinned.json)
+
+| Capability in this configuration | Status | Scope |
+| --- | --- | --- |
+| Navigation, reload, mapped AX field, clipped screenshot and target removal | Verified | Stock engine, trusted local fixture |
+| Fixture text entry | Verified | Direct CDP observed the value and the input handler |
+| Approved mutation, secret fill, production egress, positive reclamation | Unverified | Tenant admission stays closed pending these contracts |
+| Popup login and full checkpoint restore | Unsupported in the initial browserd profile | Route workloads requiring these features to Chromium |
+
+The local results support a read-only adapter experiment. Tenant routing, approved mutations and secret fill require separate host and production qualification.
+
+For approved input, the pinned public embed exports `handleInput`. Its expected-document argument checks the target, navigation generation and active page-script instance. A browserd command extension would still have to bind that check to the tenant lease, frame, approved node and effect-start ledger entry. The direct fixture fill exercises none of those authority checks. Keep mutating capabilities disabled until the integration proves both pre-dispatch rejection and uncertain-result handling. [Pinned input guard](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/input.ts#L97-L135)
 
 ## Failure baseline
 
@@ -47,7 +67,7 @@ The tested OCI revision is `d430ad910f78719c9da460d932692d2b9e621775`. Its image
 | The native journal reproduced cleanup ordering between egress revocation and abort; another full run lost its cleanup RPC after 675 cycles. | Lifecycle and recovery | Require independent positive reclamation evidence before capacity returns. |
 | The latest full native run reported 192 completed cycles before a session-create backend error. | Cause unresolved | Keep the original failure visible until a matched workload isolates the cause. |
 
-These are historical observations recorded in [REMEDIATION.md](../REMEDIATION.md). The HTML probe below measures public CDP behavior. It does not reproduce native lifecycle stress.
+The original observations come from [REMEDIATION.md](../REMEDIATION.md). In the migration test stack, `double_click_release_failure_after_a_landed_press_is_outcome_unknown` injected a release failure after the first press and retained the uncertain outcome. The generation-scoped egress tests also passed for cancellation during revocation and revocation racing renewal. These regressions cover the existing Chromium and control-plane paths. Reproducing the native 192-cycle failure still requires its original kernel and workload configuration.
 
 ## Qualification corpus
 

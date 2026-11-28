@@ -229,8 +229,11 @@ def run(args):
     }
     if args.backend == "kitesurf":
         report["expected_source_commit"] = PIN["commit"]
-        report["operator_image_revision"] = args.image_revision
-        report["operator_image_digest"] = args.image_digest
+        if args.source_revision:
+            report["operator_source_revision"] = args.source_revision
+        else:
+            report["operator_image_revision"] = args.image_revision
+            report["operator_image_digest"] = args.image_digest
     try:
         connection = nullcontext(args.endpoint) if args.endpoint else launch_chromium(args.chromium_executable)
         with connection as endpoint, serve_fixture() as (origin, requests):
@@ -248,16 +251,21 @@ def main():
     parser.add_argument("--backend", required=True, choices=("chromium", "kitesurf"))
     parser.add_argument("--endpoint", help="loopback ws:// browser CDP URL in the fixture network namespace")
     parser.add_argument("--chromium-executable", help="Chromium binary to launch locally")
-    parser.add_argument("--image-revision", help="Kitesurf commit from locally verified image provenance")
+    revision = parser.add_mutually_exclusive_group()
+    revision.add_argument("--image-revision", help="Kitesurf commit from locally verified image provenance")
+    revision.add_argument("--source-revision", help="checked-out Kitesurf commit used for a source build")
     parser.add_argument("--image-digest", help="Kitesurf OCI image digest observed by operator")
     args = parser.parse_args()
     if args.backend == "kitesurf" and not args.endpoint:
         parser.error("Kitesurf requires a dedicated local CDP endpoint")
     if args.endpoint and args.chromium_executable:
         parser.error("--endpoint and --chromium-executable are mutually exclusive")
-    if args.backend == "chromium" and (args.image_revision or args.image_digest):
-        parser.error("image provenance applies only to Kitesurf")
-    if args.image_revision and not re.fullmatch(r"[0-9a-f]{40}", args.image_revision):
+    if args.backend == "chromium" and (args.image_revision or args.image_digest or args.source_revision):
+        parser.error("engine provenance applies only to Kitesurf")
+    if args.source_revision and args.image_digest:
+        parser.error("an OCI digest requires an image build")
+    commit = args.source_revision or args.image_revision
+    if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):
         parser.error("expected a full git revision")
     if args.image_digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image_digest):
         parser.error("expected an OCI sha256 digest")
