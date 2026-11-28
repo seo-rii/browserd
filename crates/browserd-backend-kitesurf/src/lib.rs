@@ -34,7 +34,8 @@ pub const READER_PROFILE: &str = "browserd-fixture-read-v1";
 #[serde(deny_unknown_fields)]
 pub struct FixtureReadGuard {
     pub token: String,
-    pub lease: String,
+    #[serde(rename = "leaseId")]
+    pub lease_id: String,
     pub instance: String,
     pub generation: String,
     pub engine: String,

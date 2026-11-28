@@ -64,7 +64,7 @@ impl KitesurfReadFixtureFactory {
             .await
             .map_err(|_| DependencyError::Rejected)?;
         if guard.instance != instance_id.to_string()
-            || guard.lease != expected_lease
+            || guard.lease_id != expected_lease
             || guard.generation != connection_generation.to_string()
         {
             return Err(DependencyError::Rejected);
@@ -208,7 +208,7 @@ impl FixtureDriver {
                 .map_err(|_| ApprovedActionError::DispatchRevoked)
         })?;
         if guard.instance != self.instance_id.to_string()
-            || guard.lease != self.lease
+            || guard.lease_id != self.lease
             || guard.generation != self.connection_generation.to_string()
         {
             return Err(ApprovedActionError::DispatchRevoked);

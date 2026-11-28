@@ -145,7 +145,7 @@ async fn mock_host() -> TestResult<(
                 }
                 "Kitesurf.inspectBrowserdFixture" => {
                     assert_eq!(request["params"]["loaderId"], "first");
-                    json!({"token":"3acd9362-9b71-41cc-b474-b0fabec92339", "lease":"worker-reader-lease","instance":"70b082bb-5f1a-4f38-a6e9-93829343a730","generation":"1","engine":browserd_backend_kitesurf::ENGINE_REVISION,
+                    json!({"token":"3acd9362-9b71-41cc-b474-b0fabec92339", "leaseId":"worker-reader-lease","instance":"70b082bb-5f1a-4f38-a6e9-93829343a730","generation":"1","engine":browserd_backend_kitesurf::ENGINE_REVISION,
                         "profile":browserd_backend_kitesurf::READER_PROFILE, "epoch":3,"revision":4})
                 }
                 "Kitesurf.readBrowserdFixture" => {
