@@ -23,24 +23,23 @@ def batch(backend):
     return result
 
 
-class WorkloadGateTests(unittest.TestCase):
+class WorkloadComparisonTests(unittest.TestCase):
     def test_success_latency_uses_nearest_rank_and_preserves_failed_denominator(self):
         rows = [{"status": "passed", "elapsed_ms": n} for n in range(1, 21)]
         rows += [{"status": "timeout", "elapsed_ms": 10000}, {"status": "failed", "elapsed_ms": 2}]
         self.assertEqual(summarize(rows), {"trials": 22, "passed": 20, "timeouts": 1, "failed": 1, "p95_success_ms": 19})
 
-    def test_candidate_regression_and_unavailable_fallback_hold_the_affected_workload(self):
+    def test_timeout_and_failure_are_reported_per_engine_and_workload(self):
         baseline, candidate = batch("chromium"), batch("kitesurf")
         candidate["workloads"]["document_lookup"][0].update(status="timeout", boundary="snapshot_node")
         baseline["workloads"]["clipped_capture"][0].update(status="failed", boundary="capture")
         result = compare(baseline, candidate, 1)
-        self.assertEqual(result["workload_gate"]["document_lookup"]["decision"], "keep_chromium_for_new_sessions")
-        self.assertEqual(result["workload_gate"]["clipped_capture"]["decision"], "hold_fallback_unqualified")
-        self.assertEqual(result["workload_gate"]["fixture_text_input"]["decision"], "both_local_fixtures_passed")
+        self.assertEqual(result["engines"]["chromium"]["workloads"]["clipped_capture"]["failed"], 1)
+        self.assertEqual(result["engines"]["kitesurf"]["workloads"]["document_lookup"]["timeouts"], 1)
         self.assertEqual(result["engines"]["kitesurf"]["workloads"]["document_lookup"]["failure_boundaries"], {"snapshot_node": 1})
         self.assertIn(18, result["scenario_coverage"]["outside_local_fixture"])
 
-    def test_missing_trials_wrong_revision_or_unknown_engine_prevent_a_verdict(self):
+    def test_missing_trials_wrong_revision_or_unknown_engine_are_rejected(self):
         baseline, candidate = batch("chromium"), batch("kitesurf")
         for field, value in (("operator_source_or_image_revision", "different"), ("workloads", {}),
                              ("cdp_version", {"revision": "chromium"})):

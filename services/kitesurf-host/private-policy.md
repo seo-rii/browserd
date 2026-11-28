@@ -39,17 +39,11 @@ workerd test services/kitesurf-host/policy-test.capnp
 scripts/kitesurf/qualify-policy-service.sh /path/to/pinned/workerd
 ```
 
-Configuring a real private network path, qualifying the deployed engine and
-providing durable session ownership are separate promotion gates. This
-package does not provision or enable a production backend.
-
 ## Qualify the typed read against a TLS origin
 
 On Linux with user namespaces, iproute2, OpenSSL and Python 3, pass a prepared
-source-pinned Kitesurf checkout, the version of this host containing the pinned
-document reader (PR #35), and the browserd checkout containing the
-`kitesurf_native_read_fixture` worker integration test. After those prerequisites
-land, the last two arguments can point to this checkout's host and root.
+source-pinned Kitesurf checkout, this checkout’s host directory and the
+browserd repository root.
 
 ```sh
 scripts/kitesurf/qualify-native-engine.sh /path/to/prepared/kitesurf \
