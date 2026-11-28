@@ -18,7 +18,14 @@ use tokio::task::JoinHandle;
 const INSTANCE: &str = "70b082bb-5f1a-4f38-a6e9-93829343a730";
 const OWNER_LEASE: &str = "owned-test-lease";
 
+#[derive(Default)]
+struct ForwardReceipts {
+    delivered: std::sync::atomic::AtomicUsize,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
 struct BrokerFixture {
+    forward_receipts: Arc<ForwardReceipts>,
     app: AppState,
     server: JoinHandle<()>,
     address: SocketAddr,
@@ -64,7 +71,26 @@ impl BrokerFixture {
         assert_eq!(control.await??, Some(active.clone()));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
-        let router = routes(app.clone(), 4);
+        let forward_receipts = Arc::new(ForwardReceipts::default());
+        let observed = Arc::clone(&forward_receipts);
+        let router = routes(app.clone(), 4).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    let forward = request.uri().path() == "/v1/kitesurf/forward";
+                    let response = next.run(request).await;
+                    if forward {
+                        let count = if response.status().is_success() {
+                            &observed.delivered
+                        } else {
+                            &observed.refused
+                        };
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    response
+                }
+            },
+        ));
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("fixture server");
         });
@@ -73,6 +99,7 @@ impl BrokerFixture {
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {
+            forward_receipts,
             app,
             server,
             address,
@@ -444,6 +471,106 @@ async fn workerd_policy_binding_forwards_only_the_live_approved_read() -> anyhow
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     no_connections(&denied).await;
     origin.abort();
+    fixture.app.daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires qualify-native-engine.sh with the pinned engine, typed reader, and isolated TLS origin"]
+async fn pinned_engine_and_typed_worker_read_through_the_installed_route() -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+
+    let work = std::path::PathBuf::from(std::env::var("BROWSERD_ENGINE_CHAIN_DIR")?);
+    let fixture = BrokerFixture::start().await?;
+    let mut engine = tokio::process::Command::new("node")
+        .arg(std::env::var("BROWSERD_ENGINE_CHAIN_SCRIPT")?)
+        .arg(fixture.address.to_string())
+        .current_dir(&work)
+        // Only the native TLS connector trusts the fixture CA.
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
+        .env_remove("NODE_EXTRA_CA_CERTS")
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let endpoint = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(status) = engine.try_wait()? {
+                anyhow::bail!("fixture engine exited during startup: {status}");
+            }
+            match std::fs::read_to_string(work.join("endpoint")) {
+                Ok(endpoint) => return Ok(endpoint),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(anyhow::Error::from(error)),
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await??;
+
+    let ticket = fixture
+        .issue("https://fixture.browserd.test", 15_000)
+        .await?;
+    let fence = fixture.active.egress_fence();
+    let owner = fence.shard().owner();
+    let marker = std::fs::read_to_string(work.join("marker"))?;
+    let config = work.join("typed-read.json");
+    let mut private = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&config)?;
+    serde_json::to_writer(
+        &mut private,
+        &json!({
+            "endpoint": endpoint, "ticket": ticket, "leaseId": OWNER_LEASE,
+            "instanceId": INSTANCE, "generation": 17, "tenantId": fixture.tenant,
+            "sessionId": fence.session_id(), "workerId": owner.worker_id(),
+            "workerEpoch": owner.worker_epoch().get(), "sessionIncarnation": fence.session_incarnation().get(),
+            // The worker allocates its first placement for this fixture session.
+            "placementVersion": 1, "title": format!("Title {marker}"), "mainText": format!("Body {marker}"),
+        }),
+    )?;
+    private.flush()?;
+    drop(private);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(std::env::var("BROWSERD_ENGINE_CHAIN_READER")?)
+            .env("BROWSERD_NATIVE_FIXTURE_CONFIG", config)
+            .args([
+                "--ignored",
+                "--exact",
+                "authenticated_router_reads_native_policy_fixture",
+                "--format",
+                "terse",
+            ])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    // libtest also exits successfully when no test matches.
+    anyhow::ensure!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"),
+        "the typed worker qualification did not complete exactly one passing test"
+    );
+    drop(engine.stdin.take());
+    anyhow::ensure!(
+        tokio::time::timeout(Duration::from_secs(5), engine.wait())
+            .await??
+            .success(),
+        "fixture engine did not shut down normally"
+    );
+    use std::sync::atomic::Ordering;
+    assert_eq!(
+        fixture.forward_receipts.delivered.load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(fixture.forward_receipts.refused.load(Ordering::Relaxed), 1);
     fixture.app.daemon.shutdown().await?;
     Ok(())
 }

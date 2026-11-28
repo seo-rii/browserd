@@ -42,3 +42,26 @@ scripts/kitesurf/qualify-policy-service.sh /path/to/pinned/workerd
 Configuring a real private network path, qualifying the deployed engine and
 providing durable session ownership are separate promotion gates. This
 package does not provision or enable a production backend.
+
+## Qualify the typed read against a TLS origin
+
+On Linux with user namespaces, iproute2, OpenSSL and Python 3, pass a prepared
+source-pinned Kitesurf checkout, the version of this host containing the pinned
+document reader (PR #35), and the browserd checkout containing the
+`kitesurf_native_read_fixture` worker integration test. After those prerequisites
+land, the last two arguments can point to this checkout's host and root.
+
+```sh
+scripts/kitesurf/qualify-native-engine.sh /path/to/prepared/kitesurf \
+    /path/to/browserd/services/kitesurf-host /path/to/browserd
+```
+
+The command bundles the host locally and compiles the two Rust test binaries.
+A disconnected network namespace owns its DNS fixtures, TLS origin and ephemeral
+CA. The asserted path starts at the typed worker approval, crosses the real
+engine and its private Policy binding, and uses an egress descriptor installed
+by SCM_RIGHTS. The origin must receive the page and its stylesheet redirect.
+The worker must read the fresh document marker and the redirected destination
+must receive zero TCP connections. Tickets and keys stay in the private temporary
+directory. This gate covers the pinned local fixture and has no production
+routing or deployment step.
