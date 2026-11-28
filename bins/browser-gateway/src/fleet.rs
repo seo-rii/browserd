@@ -8,6 +8,7 @@ use browserd_coordination::{
 use std::collections::BTreeMap;
 
 mod saga;
+pub(super) use saga::worker_create_request;
 
 pub struct GatewayFleetPeer<C> {
     worker_id: WorkerId,

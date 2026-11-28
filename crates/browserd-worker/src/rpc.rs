@@ -527,6 +527,24 @@ pub struct WorkerSessionOptionsV1 {
 
 impl WorkerSessionOptionsV1 {
     #[must_use]
+    pub fn supports_kitesurf(&self) -> bool {
+        browserd_core::KitesurfSessionOptions {
+            width: self.viewport.width,
+            height: self.viewport.height,
+            device_scale_factor: self.viewport.device_scale_factor,
+            locale: &self.locale,
+            timezone: &self.timezone,
+            user_agent: self.user_agent.as_deref(),
+            checkpoint_ref: self.checkpoint_ref.as_deref(),
+            feature_profile: &self.feature_profile,
+            dialog_policy: &self.dialog_policy,
+            network_class: &self.network_class,
+            network_policy_id: &self.network_policy_id,
+        }
+        .supported()
+    }
+
+    #[must_use]
     pub const fn wire_version(backend: Option<browserd_core::SessionBackend>) -> u16 {
         if backend.is_some() {
             2
@@ -1923,17 +1941,6 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                     "create operation binding conflicts with an existing request",
                 ))
             };
-        }
-        if !request
-            .options
-            .backend
-            .unwrap_or_default()
-            .admits_new_sessions()
-        {
-            return Err(WorkerRpcFailure::new(
-                WorkerRpcFailureCode::InvalidRequest,
-                "requested session backend is unqualified",
-            ));
         }
         if bindings.len() >= self.operation_binding_capacity {
             return Err(WorkerRpcFailure::new(

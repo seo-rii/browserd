@@ -269,9 +269,36 @@ impl CreateAuthority {
 }
 
 impl SessionCreateRequest {
+    /// Select once, before allocating a browser. Explicit engine requests never fall back.
+    fn backend_for_new_session(&self) -> Option<browserd_core::SessionBackend> {
+        use browserd_core::SessionBackend::{Chromium, Kitesurf};
+
+        let supports_options = browserd_core::KitesurfSessionOptions {
+            width: self.viewport.width,
+            height: self.viewport.height,
+            device_scale_factor: self.viewport.device_scale_factor,
+            locale: &self.locale,
+            timezone: &self.timezone,
+            user_agent: self.user_agent.as_deref(),
+            checkpoint_ref: self.checkpoint_ref.as_deref(),
+            feature_profile: &self.feature_profile,
+            dialog_policy: &self.dialog_policy,
+            network_class: &self.network_class,
+            network_policy_id: &self.network_policy_id,
+        }
+        .supported()
+            && self.isolation != IsolationRequest::DedicatedWorker;
+        match self.backend {
+            Some(Kitesurf) if !supports_options => None,
+            Some(backend) => Some(backend),
+            None if supports_options => Some(Kitesurf),
+            None => Some(Chromium),
+        }
+    }
+
     /// Recover the original election for operation dispatch and fleet reservation replay.
     pub fn from_admitted_intent(intent: &RecoverableCreateIntent) -> Result<Self, ApiError> {
-        let body: Self = serde_json::from_value(intent.canonical_request().clone())
+        let mut body: Self = serde_json::from_value(intent.canonical_request().clone())
             .map_err(|_| ApiError::new(ErrorCode::Internal, "stored create intent is invalid"))?;
         // Records written before backend selection always refer to Chromium. A stored explicit
         // selection requires a matching admission result, including after a gateway restart.
@@ -288,11 +315,18 @@ impl SessionCreateRequest {
                     ));
                 }
             };
-        if body.backend.unwrap_or_default() != selected_backend {
+        if body
+            .backend
+            .is_some_and(|requested| requested != selected_backend)
+        {
             return Err(ApiError::new(
                 ErrorCode::Internal,
                 "stored session backend is unavailable",
             ));
+        }
+        // Old implicit Chromium admissions must replay the original v1 worker request and hash.
+        if selected_backend == browserd_core::SessionBackend::Kitesurf {
+            body.backend = Some(selected_backend);
         }
         Ok(body)
     }
@@ -2763,8 +2797,8 @@ where
             request_json,
             now,
             deadline,
-            if body.backend.unwrap_or_default().admits_new_sessions() {
-                serde_json::json!({"backend": body.backend.unwrap_or_default()})
+            if let Some(selected) = body.backend_for_new_session() {
+                serde_json::json!({"backend": selected})
             } else {
                 serde_json::json!({"backend_admitted": false})
             },
@@ -2848,7 +2882,7 @@ where
                 {
                     OperationMutation::fail(CreateOperationError::new(
                         "invalid_request",
-                        "requested session backend is unqualified",
+                        "requested session backend cannot provide the session options",
                         false,
                         serde_json::json!({}),
                     ))
@@ -3753,6 +3787,10 @@ impl InMemoryApiService {
         let (operation, dispatch, created) =
             self.claim_session_creation(tenant_id, &request, idempotency_key, now)?;
         if created {
+            let mut request = request;
+            if request.backend_for_new_session() == Some(browserd_core::SessionBackend::Kitesurf) {
+                request.backend = Some(browserd_core::SessionBackend::Kitesurf);
+            }
             operation
                 .begin_reservation()
                 .map_err(|_| ApiError::new(ErrorCode::Internal, "operation reservation failed"))?;
@@ -3825,7 +3863,7 @@ impl InMemoryApiService {
             })?;
         let operation_id = claim.operation_id().clone();
         let created = matches!(&claim, IdempotencyClaim::Created(_))
-            && request.backend.unwrap_or_default().admits_new_sessions();
+            && request.backend_for_new_session().is_some();
         let operation = match claim {
             IdempotencyClaim::Created(_) => {
                 let operation = Arc::new(CreateSessionOperation::new(
