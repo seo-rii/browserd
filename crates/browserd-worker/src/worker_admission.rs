@@ -12,7 +12,7 @@ use browserd_session::{OwnershipFence, SessionLifecycle};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AuthenticatedPeer, ChromiumDriver, CreateSessionCommand, SandboxClient, WorkerControlPlane,
+    AuthenticatedPeer, BrowserDriver, CreateSessionCommand, SandboxClient, WorkerControlPlane,
     WorkerCreateSessionReceipt, WorkerCreateSessionRequest, WorkerError, WorkerIsolationProfile,
     WorkerSessionFence, WorkerSessionReceipt,
 };
@@ -343,7 +343,7 @@ impl WorkerAdmissionState {
     }
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub(crate) fn reserved_create_isolation(
         &self,
         request: &WorkerReservationRequest,

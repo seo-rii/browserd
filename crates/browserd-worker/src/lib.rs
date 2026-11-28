@@ -209,6 +209,17 @@ pub enum DependencyError {
     OutcomeUncertain,
 }
 
+/// The exact runtime owner shared by sessions that may qualify and renew it together.
+/// A Kitesurf connection loss ends that ownership even if the host instance survives.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum EngineInstance {
+    Chromium(browserd_core::ShardFence),
+    Kitesurf {
+        instance_id: Uuid,
+        connection_generation: std::num::NonZeroU64,
+    },
+}
+
 /// The actual placement returned by the trusted context factory, fixed for this session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreatedSessionContext {
@@ -306,7 +317,13 @@ enum ApprovalAdmissionClockError {
     PlacementOwnershipInvalid(SessionTime),
 }
 
-pub trait ChromiumDriver: Send + Sync + 'static {
+/// Compatibility name for existing Chromium drivers and callers.
+pub use BrowserDriver as ChromiumDriver;
+
+/// The browser effects available to the fenced worker control plane.
+/// Implementations provide the effects for the session assigned by the factory and must
+/// honor the authorization, cancellation, and outcome contracts on each operation.
+pub trait BrowserDriver: Send + Sync + 'static {
     #[allow(clippy::too_many_arguments)]
     fn inspect_typed_approval_until(
         &self,
@@ -1958,7 +1975,7 @@ pub struct WorkerControlPlane<D, S> {
     session_event_journal: Option<Arc<SessionEventJournal>>,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     #[must_use]
     pub fn new(config: WorkerConfig, driver: Arc<D>, sandbox: Arc<S>) -> Self {
         Self::new_with_emergency_policy(
@@ -6063,7 +6080,7 @@ struct WorkerCleanup<'a, D, S> {
     fence: &'a OwnershipFence,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> CleanupBackend for WorkerCleanup<'_, D, S> {
+impl<D: BrowserDriver, S: SandboxClient> CleanupBackend for WorkerCleanup<'_, D, S> {
     fn run_stage(
         &mut self,
         stage: CleanupStage,
@@ -6457,7 +6474,7 @@ impl DurableWorkerEpoch {
 #[derive(Default)]
 pub struct UnavailableChromiumDriver;
 
-impl ChromiumDriver for UnavailableChromiumDriver {
+impl BrowserDriver for UnavailableChromiumDriver {
     fn qualify(&self) -> Result<(), DependencyError> {
         Err(DependencyError::Unavailable)
     }
@@ -6568,7 +6585,7 @@ mod tests {
     #[derive(Default)]
     struct DecisionDriver;
 
-    impl ChromiumDriver for DecisionDriver {
+    impl BrowserDriver for DecisionDriver {
         fn qualify(&self) -> Result<(), DependencyError> {
             Ok(())
         }
