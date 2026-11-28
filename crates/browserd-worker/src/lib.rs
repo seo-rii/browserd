@@ -151,7 +151,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use browserd_core::ApprovalId;
+pub use browserd_core::{ApprovalId, EngineInstance};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerError {
@@ -207,17 +207,6 @@ pub enum DependencyError {
     Unavailable,
     Rejected,
     OutcomeUncertain,
-}
-
-/// The exact runtime owner shared by sessions that may qualify and renew it together.
-/// A Kitesurf connection loss ends that ownership even if the host instance survives.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum EngineInstance {
-    Chromium(browserd_core::ShardFence),
-    Kitesurf {
-        instance_id: Uuid,
-        connection_generation: std::num::NonZeroU64,
-    },
 }
 
 /// The actual placement returned by the trusted context factory, fixed for this session.

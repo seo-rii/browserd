@@ -1,8 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use browserd_core::{PlacementFence, SessionId, TenantId, WorkerId};
+use browserd_core::{EngineInstance, PlacementFence, SessionId, TenantId, WorkerId};
 
 use crate::{
     DocumentEpoch, FlattenedSessionId, FrameId, PageId, SessionIncarnation, TargetIncarnation,
@@ -64,6 +65,7 @@ pub struct FrameEpochFence {
 /// Internal provenance only. Public APIs expose the opaque node token, never these routes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeFrameScope {
+    pub engine_instance: Arc<EngineInstance>,
     pub owner: NodeOwnerBinding,
     pub page_id: PageId,
     pub frame_id: FrameId,
@@ -75,7 +77,8 @@ pub struct NodeFrameScope {
 
 impl NodeFrameScope {
     fn same_route(&self, current: &Self) -> bool {
-        self.owner == current.owner
+        self.engine_instance == current.engine_instance
+            && self.owner == current.owner
             && self.page_id == current.page_id
             && self.frame_id == current.frame_id
             && self.cdp_session_id == current.cdp_session_id
@@ -203,6 +206,7 @@ pub struct NodeHandleStore {
     capacity: usize,
     ttl_millis: Option<u64>,
     last_observed: TargetTime,
+    namespace: uuid::Uuid,
     next_handle: ExpandingCounter,
     next_access: ExpandingCounter,
     entries: BTreeMap<NodeHandle, NodeEntry>,
@@ -223,6 +227,7 @@ impl NodeHandleStore {
             capacity,
             ttl_millis,
             last_observed: TargetTime::new(0),
+            namespace: uuid::Uuid::new_v4(),
             next_handle: ExpandingCounter(vec![1]),
             next_access: ExpandingCounter(vec![1]),
             entries: BTreeMap::new(),
@@ -231,7 +236,9 @@ impl NodeHandleStore {
 
     pub fn insert(&mut self, binding: NodeBinding, now: TargetTime) -> NodeHandle {
         let handle_sequence = self.next_handle.take_and_increment();
-        let mut token = String::new();
+        // The store is recreated with the transport. Never let its first counter value
+        // revive a caller's token from a retired connection or a pre-namespace worker.
+        let mut token = format!("{}-", self.namespace.simple());
         for word in handle_sequence.0.iter().rev() {
             token.push_str(&format!("{word:016x}"));
         }
