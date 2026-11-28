@@ -128,6 +128,7 @@ async fn mock_host() -> TestResult<(
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let recorded = Arc::clone(&calls);
     let server = tokio::spawn(async move {
+        let titles = ["Owned worker fixture", "Fixture\u{0085}title"];
         let (stream, _) = listener.accept().await?;
         let mut socket = tokio_tungstenite::accept_async(stream).await?;
         while let Some(Ok(Message::Text(raw))) = socket.next().await {
@@ -149,9 +150,10 @@ async fn mock_host() -> TestResult<(
                         "profile":browserd_backend_kitesurf::READER_PROFILE, "epoch":3,"revision":4})
                 }
                 "Kitesurf.readBrowserdFixture" => {
-                    recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let index = recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let title = titles.get(index).ok_or("unexpected title read")?;
                     assert_eq!(request["params"]["field"], "title");
-                    json!({"title":"Owned worker fixture"})
+                    json!({"title":title})
                 }
                 other => return Err(format!("unexpected fixture method {other}").into()),
             };
@@ -167,7 +169,7 @@ async fn mock_host() -> TestResult<(
 }
 
 #[test]
-fn unauthorized_and_unsupported_actions_make_no_read_dispatch() -> TestResult<()> {
+fn typed_reads_enforce_approval_and_validate_dispatched_titles() -> TestResult<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let (endpoint, calls, server) = runtime.block_on(mock_host())?;
     let f = fixture(endpoint, &runtime)?;
@@ -235,7 +237,7 @@ fn unauthorized_and_unsupported_actions_make_no_read_dispatch() -> TestResult<()
             .execute_action(&f.session, Some(&f.page), br#"{"type":"get_title"}"#),
         ActionExecutionResult::FailedKnown(_)
     ));
-    let url = f
+    let title = f
         .router
         .inspect_typed_approval_until(
             &f.tenant,
@@ -249,7 +251,7 @@ fn unauthorized_and_unsupported_actions_make_no_read_dispatch() -> TestResult<()
     let payload = br#"{"type":"get_title"}"#;
     assert!(
         f.router
-            .execute_typed_browser_until(&url, payload, until, &mut |_| Err(
+            .execute_typed_browser_until(&title, payload, until, &mut |_| Err(
                 ApprovedActionError::DispatchRevoked
             ))
             .is_err()
@@ -257,11 +259,19 @@ fn unauthorized_and_unsupported_actions_make_no_read_dispatch() -> TestResult<()
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(matches!(
         f.router
-            .execute_typed_browser_until(&url, payload, until, &mut |_| Ok(()))
+            .execute_typed_browser_until(&title, payload, until, &mut |_| Ok(()))
             .map_err(driver_error)?,
         ActionExecutionResult::Succeeded(_)
     ));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // An invalid result after dispatch keeps the approved read's outcome uncertain.
+    assert!(matches!(
+        f.router
+            .execute_typed_browser_until(&title, payload, until, &mut |_| Ok(()))
+            .map_err(driver_error)?,
+        ActionExecutionResult::OutcomeUnknown
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     drop(f);
     runtime.block_on(server)??;
     Ok(())

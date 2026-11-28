@@ -251,6 +251,7 @@ impl KitesurfPage {
         if result.as_object().is_none_or(|m| m.len() != 1)
             || text.len() > 65536
             || matches!(field, FixtureField::Url) && text != READER_FIXTURE
+            || matches!(field, FixtureField::Title) && text.chars().any(char::is_control)
         {
             return Err(ObservationError::InvalidResult);
         }
