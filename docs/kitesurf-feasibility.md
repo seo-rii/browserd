@@ -20,12 +20,22 @@ cd scripts/kitesurf
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-python -m playwright install chromium
 revision=$(python -c 'import json; print(json.load(open("runtime.json"))["commit"])')
-python probe.py --backend chromium > chromium.json
+python probe.py --backend chromium --chromium-executable /path/to/chromium > chromium.json
 python probe.py --backend kitesurf --endpoint ws://127.0.0.1:8787/devtools/browser \
   --image-revision "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "browserd-kitesurf:$revision")" > kitesurf.json
 ```
+
+## Observed behavior
+
+| Local runtime | Public CDP checks | Evidence |
+| --- | --- | --- |
+| Sandboxed Chromium headless shell 158.0.8127.18 | 6/6 passed | [Chromium report](../scripts/kitesurf/evidence/chromium.json) |
+| Kitesurf 2026.11.12, Linux amd64, native V8 | 6/6 passed | [Kitesurf report with OCI digest and revision](../scripts/kitesurf/evidence/kitesurf-2026.11.12.json) |
+
+Both sessions followed the redirect, mapped the named AX textbox to the intended DOM element, delivered text and its input event, rendered both expected colors in a 96×64 PNG, reloaded from the fixture server and removed the closed page from the target list. The runtimes assigned different backend node IDs. A new snapshot must issue references in the scope of its own document and connection.
+
+The tested OCI revision is `d430ad910f78719c9da460d932692d2b9e621775`. Its image is suitable for a separately pinned feasibility measurement. The candidate host uses a later embed interface at `615b974a367b8a1751893c2e569330a447c84f97`. The release result leaves the candidate unverified. The fixture fill used synthetic text directly over CDP and does not establish an atomic approval boundary. Proceed with a read-only adapter experiment. Keep tenant routing, approved mutations and secret fill gated on the host and production qualification.
 
 ## Failure baseline
 
