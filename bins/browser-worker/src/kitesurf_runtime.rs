@@ -9,9 +9,9 @@ use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     net::UnixStream as StdUnixStream,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use browserd_backend_kitesurf::KitesurfPage;
@@ -34,8 +34,7 @@ use crate::{KitesurfReclamationReceipt, ProvisionedSessionShard, SessionShardLif
 
 #[derive(Clone)]
 pub struct KitesurfRuntime {
-    executable: PathBuf,
-    config: PathBuf,
+    launcher: mpsc::SyncSender<Launch>,
     broker: SocketAddr,
     client: reqwest::Client,
     bearer: String,
@@ -99,9 +98,24 @@ impl KitesurfRuntime {
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(io::Error::other)?;
+        // Linux ties parent-death signals to the spawning thread. RPC pool threads
+        // may retire while their sessions are still open, so launch on a permanent owner.
+        let (launcher, requests) = mpsc::sync_channel::<Launch>(256);
+        std::thread::Builder::new()
+            .name("kitesurf-launch".into())
+            .spawn(move || {
+                for request in requests {
+                    let result = EngineProcess::spawn(
+                        &executable,
+                        &config,
+                        request.directory,
+                        request.relay,
+                    );
+                    let _ = request.reply.send(result);
+                }
+            })?;
         Ok(Self {
-            executable,
-            config,
+            launcher,
             broker,
             client,
             bearer: bearer.to_owned(),
@@ -192,11 +206,25 @@ impl KitesurfRuntime {
         let relay = runtime
             .block_on(start_relay(&directory, self.broker))
             .map_err(|_| DependencyError::Unavailable)?;
+        let (reply, result) = mpsc::sync_channel(1);
+        if let Err(error) = self.launcher.try_send(Launch {
+            directory,
+            relay,
+            reply,
+        }) {
+            let request = match error {
+                mpsc::TrySendError::Full(r) | mpsc::TrySendError::Disconnected(r) => r,
+            };
+            request.relay.abort();
+            return Err(DependencyError::Unavailable);
+        }
         *lease
             .process
             .get_mut()
             .map_err(|_| DependencyError::Unavailable)? = Some(
-            EngineProcess::spawn(self, directory, relay)
+            result
+                .recv()
+                .map_err(|_| DependencyError::Unavailable)?
                 .map_err(|_| DependencyError::Unavailable)?,
         );
         let lease = Arc::new(lease);
@@ -290,6 +318,12 @@ async fn start_relay(
     }))
 }
 
+struct Launch {
+    directory: tempfile::TempDir,
+    relay: JoinHandle<()>,
+    reply: mpsc::SyncSender<io::Result<EngineProcess>>,
+}
+
 struct EngineProcess {
     launcher: Child,
     engine: OwnedFd,
@@ -299,11 +333,12 @@ struct EngineProcess {
 
 impl EngineProcess {
     fn spawn(
-        config: &KitesurfRuntime,
+        executable: &Path,
+        config: &Path,
         directory: tempfile::TempDir,
         relay: JoinHandle<()>,
     ) -> io::Result<Self> {
-        let result = Self::launch(config, &directory);
+        let result = Self::launch(executable, config, &directory);
         match result {
             Ok((launcher, engine)) => Ok(Self {
                 launcher,
@@ -319,17 +354,16 @@ impl EngineProcess {
     }
 
     fn launch(
-        config: &KitesurfRuntime,
+        executable: &Path,
+        config: &Path,
         directory: &tempfile::TempDir,
     ) -> io::Result<(Child, OwnedFd)> {
         let (info, writer) = StdUnixStream::pair()?;
         info.set_read_timeout(Some(Duration::from_secs(5)))?;
         let bundle = config
-            .config
             .parent()
             .ok_or_else(|| io::Error::other("missing bundle directory"))?;
         let file = config
-            .config
             .file_name()
             .ok_or_else(|| io::Error::other("missing bundle config"))?;
         let mut command = Command::new("/usr/bin/bwrap");
@@ -360,7 +394,7 @@ impl EngineProcess {
                 "/tmp",
                 "--ro-bind",
             ])
-            .arg(&config.executable)
+            .arg(executable)
             .arg("/workerd")
             .arg("--ro-bind")
             .arg(bundle)
