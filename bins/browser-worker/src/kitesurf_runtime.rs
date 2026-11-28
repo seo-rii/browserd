@@ -32,6 +32,12 @@ use uuid::Uuid;
 
 use crate::{KitesurfReclamationReceipt, ProvisionedSessionShard, SessionShardLifecycle};
 
+/// The worker credential stays outside the isolated engine process.
+pub enum KitesurfCredential<'a> {
+    File(&'a Path),
+    Bearer(&'a str),
+}
+
 #[derive(Clone)]
 pub struct KitesurfRuntime {
     launcher: mpsc::SyncSender<Launch>,
@@ -45,13 +51,12 @@ impl KitesurfRuntime {
         executable: &Path,
         config: &Path,
         broker: SocketAddr,
-        token: &Path,
+        credential: KitesurfCredential,
     ) -> io::Result<Self> {
         if !broker.ip().is_loopback()
             || broker.port() == 0
             || !executable.is_absolute()
             || !config.is_absolute()
-            || !token.is_absolute()
         {
             return Err(io::Error::other("invalid Kitesurf runtime address or path"));
         }
@@ -59,28 +64,33 @@ impl KitesurfRuntime {
         let bundle = config
             .parent()
             .ok_or_else(|| io::Error::other("missing Kitesurf bundle"))?;
-        if token.canonicalize()?.starts_with(bundle) {
-            return Err(io::Error::other(
-                "keep the worker credential outside the engine bundle",
-            ));
-        }
-        let token = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(token)?;
-        let meta = token.metadata()?;
-        if !meta.is_file()
-            || meta.mode() & 0o077 != 0
-            || (meta.uid() != 0 && meta.uid() != nix::unistd::Uid::effective().as_raw())
-            || meta.len() > 1024
-        {
-            return Err(io::Error::other(
-                "Kitesurf broker credential must be a private regular file",
-            ));
-        }
-        let mut value = String::new();
-        token.take(1025).read_to_string(&mut value)?;
-        let bearer = value.trim_end_matches(['\r', '\n']);
+        let bearer = match credential {
+            KitesurfCredential::File(token) => {
+                if !token.is_absolute() || token.canonicalize()?.starts_with(bundle) {
+                    return Err(io::Error::other(
+                        "keep the worker credential outside the engine bundle",
+                    ));
+                }
+                let token = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .open(token)?;
+                let meta = token.metadata()?;
+                if !meta.is_file()
+                    || meta.mode() & 0o077 != 0
+                    || (meta.uid() != 0 && meta.uid() != nix::unistd::Uid::effective().as_raw())
+                    || meta.len() > 1024
+                {
+                    return Err(io::Error::other(
+                        "Kitesurf broker credential must be a private regular file",
+                    ));
+                }
+                let mut value = String::new();
+                token.take(1025).read_to_string(&mut value)?;
+                value.trim_end_matches(['\r', '\n']).to_owned()
+            }
+            KitesurfCredential::Bearer(value) => value.to_owned(),
+        };
         if !(32..=512).contains(&bearer.len()) || !bearer.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(io::Error::other("invalid Kitesurf broker credential"));
         }
@@ -118,7 +128,7 @@ impl KitesurfRuntime {
             launcher,
             broker,
             client,
-            bearer: bearer.to_owned(),
+            bearer,
         })
     }
 
