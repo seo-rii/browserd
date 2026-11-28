@@ -22,6 +22,7 @@ use browserd_core::{
 use browserd_sandbox::EgressPolicyBinding;
 use browserd_session::OwnershipFence;
 use browserd_worker::{DependencyError, WorkerIsolationProfile, WorkerSessionOptionsV1};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -469,16 +470,39 @@ impl EngineProcess {
         }
     }
 
+    fn exited(&self) -> io::Result<bool> {
+        let mut fds = [PollFd::new(&self.engine, PollFlags::IN)];
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )?;
+        Ok(fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP))
+    }
+
     fn stop(&mut self) -> io::Result<()> {
         self.relay.abort();
-        if self.launcher.try_wait()?.is_none() {
-            match pidfd_send_signal(&self.engine, Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                Err(err) => return Err(err.into()),
-            }
-            self.launcher.wait()?;
+        match pidfd_send_signal(&self.engine, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(err) => return Err(err.into()),
         }
-        Ok(())
+        // The launcher may have died first. Its exit by itself does not prove
+        // that Linux has completed termination of the isolated namespace init.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.launcher.try_wait()?.is_some() && self.exited()? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Kitesurf termination pending",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -506,10 +530,26 @@ impl SessionLease {
         let Some(p) = p.as_mut() else {
             return Ok(false);
         };
-        p.launcher
+        Ok(p.launcher
             .try_wait()
-            .map(|s| s.is_none())
-            .map_err(|_| DependencyError::Unavailable)
+            .map_err(|_| DependencyError::Unavailable)?
+            .is_none()
+            && !p.exited().map_err(|_| DependencyError::Unavailable)?)
+    }
+    fn reaped(&self) -> Result<bool, DependencyError> {
+        let mut process = self
+            .process
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?;
+        let Some(process) = process.as_mut() else {
+            return Ok(true);
+        };
+        Ok(process
+            .launcher
+            .try_wait()
+            .map_err(|_| DependencyError::Unavailable)?
+            .is_some()
+            && process.exited().map_err(|_| DependencyError::Unavailable)?)
     }
     fn revoke(&self) -> Result<(), DependencyError> {
         let mut done = self
@@ -581,7 +621,7 @@ impl SessionShardLifecycle for SessionLease {
     fn observe_kitesurf_reclamation(
         &self,
     ) -> Result<Option<KitesurfReclamationReceipt>, DependencyError> {
-        if self.running()? {
+        if !self.reaped()? {
             return Ok(None);
         }
         self.revoke()?;
