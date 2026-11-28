@@ -18,7 +18,10 @@ import time
 from urllib.parse import urlsplit
 
 from PIL import Image
-from websocket import create_connection
+from websocket import WebSocketTimeoutException, create_connection
+
+from workloads import SCHEMA, WORKLOADS
+from process_samples import ProcessSamples
 
 HERE = Path(__file__).resolve().parent
 PIN = json.loads((HERE / "runtime.json").read_text())
@@ -57,7 +60,7 @@ def serve_fixture():
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}", requests
@@ -101,7 +104,7 @@ def wait_until(predicate, message):
         if result:
             return result
         time.sleep(0.05)
-    raise ValueError(message)
+    raise TimeoutError(message)
 
 
 class CDP:
@@ -128,7 +131,7 @@ class CDP:
         raise TimeoutError(method)
 
 
-def exercise(cdp, backend, report, origin, requests):
+def exercise(cdp, backend, report, origin, requests, checks=CHECKS):
     version = cdp.send("Browser.getVersion")
     report["cdp_version"] = {key: version[key] for key in ("product", "revision", "protocolVersion")}
     require((version["revision"] == "@kitesurf") == (backend == "kitesurf"),
@@ -170,9 +173,13 @@ def exercise(cdp, backend, report, origin, requests):
     def fill():
         backend_id = report["checks"]["snapshot_node"]["observed"]["backend_node_id"]
         send("DOM.focus", {"backendNodeId": backend_id})
+        if "input_effect" in report:
+            report["input_effect"] = "unconfirmed"
         send("Input.insertText", {"text": "case-one"})
         state = evaluate("[document.querySelector('#note').value, document.querySelector('#result').textContent]")
         require(state == ["case-one", "observed case-one"], "input value or handler observation mismatch")
+        if "input_effect" in report:
+            report["input_effect"] = "observed"
         return {"value": state[0], "handler_result": state[1]}
 
     def capture():
@@ -205,6 +212,8 @@ def exercise(cdp, backend, report, origin, requests):
         return {"page_closed": True}
 
     def check(name, operation, requires=()):
+        if name not in checks:
+            return
         if any(report["checks"][dep]["status"] != "passed" for dep in requires):
             return
         try:
@@ -212,6 +221,8 @@ def exercise(cdp, backend, report, origin, requests):
             report["checks"][name] = {"status": "passed", "observed": observed}
         except Exception as exc:
             report["checks"][name] = {"status": "failed", "error": str(exc)[:500] or type(exc).__name__}
+            if isinstance(exc, (TimeoutError, WebSocketTimeoutException)):
+                report["checks"][name]["timeout"] = True
 
     check("navigate", navigate)
     check("snapshot_node", snapshot_node, ("navigate",))
@@ -219,6 +230,61 @@ def exercise(cdp, backend, report, origin, requests):
     check("capture", capture, ("navigate",))
     check("reload", reload, ("navigate",))
     check("close_page", close_page)
+
+
+def measure(args):
+    batch = {
+        "schema": SCHEMA, "backend": args.backend, "runtime": args.runtime,
+        "fixture_sha256": hashlib.sha256(FIXTURE).hexdigest(), "cdp_version": None,
+        "workloads": {key: [] for key in WORKLOADS},
+    }
+    if args.backend == "kitesurf":
+        batch["operator_source_or_image_revision"] = args.source_revision or args.image_revision
+    sampling = ProcessSamples(args.runtime_pid) if args.sample_resources else nullcontext()
+    with sampling as sampler:
+        measure_trials(args, batch)
+    if sampler is not None:
+        batch["process_samples"] = sampler.report()
+    print(json.dumps(batch, indent=2, sort_keys=True))
+    return int(any(row["status"] != "passed" for rows in batch["workloads"].values() for row in rows))
+
+
+def measure_trials(args, batch):
+    for _ in range(args.trials):
+        for key, (checks, _) in WORKLOADS.items():
+            case = {"checks": {name: {"status": "unverified"} for name in checks}}
+            if "fill" in checks:
+                case["input_effect"] = "not_dispatched"
+            sample = {"status": "failed", "boundary": "session", "elapsed_ms": 0}
+            # A fresh fixture port supplies an origin and destination receipt log unique to this trial.
+            # Successful latency covers socket open through target and socket close. Startup is excluded.
+            started = time.perf_counter()
+            try:
+                connection = nullcontext(args.endpoint) if args.endpoint else launch_chromium(args.chromium_executable)
+                with connection as endpoint, serve_fixture() as (origin, requests):
+                    started = time.perf_counter()
+                    with closing(create_connection(endpoint, suppress_origin=True, timeout=5,
+                                                   http_no_proxy=["127.0.0.1", "::1"])) as socket:
+                        exercise(CDP(socket), args.backend, case, origin, requests, checks)
+                    sample["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
+                    version = case["cdp_version"]
+                    require(batch["cdp_version"] in (None, version), "engine version changed between trials")
+                    batch["cdp_version"] = version
+                    for name in checks:
+                        result = case["checks"][name]
+                        if result["status"] != "passed":
+                            sample.update(status="timeout" if result.get("timeout") else "failed", boundary=name)
+                            break
+                    else:
+                        sample["status"] = "passed"
+                        del sample["boundary"]
+            except Exception as exc:
+                sample.update(status="timeout" if isinstance(exc, (TimeoutError, WebSocketTimeoutException)) else "failed",
+                              boundary="session", elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
+            sample["target_removal_observed"] = case["checks"]["close_page"]["status"] == "passed"
+            if "input_effect" in case:
+                sample["input_effect"] = case["input_effect"]
+            batch["workloads"][key].append(sample)
 
 
 def run(args):
@@ -255,7 +321,23 @@ def main():
     revision.add_argument("--image-revision", help="Kitesurf commit from locally verified image provenance")
     revision.add_argument("--source-revision", help="checked-out Kitesurf commit used for a source build")
     parser.add_argument("--image-digest", help="Kitesurf OCI image digest observed by operator")
+    parser.add_argument("--trials", type=int, help="repeat each qualification workload on a fresh connection")
+    parser.add_argument("--runtime", help="observed local runtime version and launch profile for repetitions")
+    parser.add_argument("--sample-resources", action="store_true", help="sample the local Linux process tree once per second")
+    parser.add_argument("--runtime-pid", type=int, help="PID of the already running local endpoint service")
     args = parser.parse_args()
+    if args.sample_resources and (not args.trials or not Path("/proc/self/stat").exists()):
+        parser.error("--sample-resources requires workload trials on Linux")
+    if args.runtime_pid is not None and (not args.sample_resources or not args.endpoint or args.runtime_pid <= 0):
+        parser.error("--runtime-pid requires a local endpoint and --sample-resources")
+    if args.sample_resources and args.endpoint and args.runtime_pid is None:
+        parser.error("supply --runtime-pid to include the endpoint in the measured process tree")
+    if args.trials is not None and (not 1 <= args.trials <= 1000 or not args.runtime):
+        parser.error("--trials requires 1 to 1000 repetitions and --runtime")
+    if args.runtime and args.trials is None:
+        parser.error("--runtime requires --trials")
+    if args.trials and args.backend == "kitesurf" and (args.source_revision or args.image_revision) != PIN["commit"]:
+        parser.error("measured comparisons require the pinned Kitesurf commit")
     if args.backend == "kitesurf" and not args.endpoint:
         parser.error("Kitesurf requires a dedicated local CDP endpoint")
     if args.endpoint and args.chromium_executable:
@@ -274,7 +356,7 @@ def main():
         if (endpoint.scheme != "ws" or endpoint.hostname not in ("127.0.0.1", "::1")
                 or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
             parser.error("expected a dedicated loopback WebSocket endpoint without credentials")
-    return run(args)
+    return measure(args) if args.trials else run(args)
 
 
 if __name__ == "__main__":
