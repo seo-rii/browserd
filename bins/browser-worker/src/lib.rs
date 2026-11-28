@@ -1,8 +1,6 @@
 mod artifact_scanner;
 mod fleet_worker_policy;
 pub mod kernel_probe;
-mod kitesurf_read_fixture;
-pub use kitesurf_read_fixture::KitesurfReadFixtureFactory;
 mod lifecycle;
 mod production_runtime;
 mod production_shard_factory;
@@ -30,6 +28,8 @@ pub use session_shard_router::{
     SessionShardLifecycle, SessionShardRouter,
 };
 mod artifact_store;
+mod kitesurf_read_fixture;
+pub use kitesurf_read_fixture::KitesurfReadFixtureFactory;
 pub use artifact_scanner::{
     ArtifactScanResult, ArtifactScanner, ClamAvFreshnessPolicy, UnixClamAvScanner,
 };
