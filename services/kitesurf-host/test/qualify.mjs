@@ -188,4 +188,21 @@ export async function qualify(port, runId, onExit) {
   } finally {
     socket.close();
   }
+
+  // Disconnect can reach the private policy service after the CDP close acknowledgment.
+  const deadline = Date.now() + 8_000;
+  for (;;) {
+    const { ended, held, overflow } = await (await fetch(origin + "/fixture-observations", { signal })).json();
+    if (ended.length === 2) {
+      assert.equal(overflow, false);
+      assert.deepEqual(ended.map(([lease]) => lease).sort(), ["a", "b"]);
+      assert.ok(ended.every(([, connection]) => typeof connection === "string" && connection.length > 0));
+      assert.equal(new Set(ended.map(([, connection]) => connection)).size, 2);
+      assert.equal(held, 2, "logical disconnect returned physical capacity");
+      console.log(JSON.stringify({ endedConnections: ended.length, held }));
+      break;
+    }
+    assert.ok(Date.now() < deadline, "missing logical session-end notification");
+    await delay(100, undefined, { signal });
+  }
 }

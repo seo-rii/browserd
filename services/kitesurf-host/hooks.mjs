@@ -2,8 +2,15 @@
 export const ENGINE_REVISION = "615b974a367b8a1751893c2e569330a447c84f97";
 export const HOST_PROFILE = "browserd-fixture-read-v1";
 
+// u64 generations are strings on the JS/Rust boundary to preserve all bits.
+export function validGeneration(value) {
+  return typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value) &&
+    (value.length < 20 || value <= "18446744073709551615");
+}
+
 export function createHooks() {
   let outbound;
+  let admitted;
   return {
     async admit(request, env, ctx) {
       const url = new URL(request.url);
@@ -31,11 +38,12 @@ export function createHooks() {
         ]);
         if (lease === null) return new Response(null, { status: 403 });
         if (!lease || typeof lease.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(lease.id) ||
-            !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= Date.now()) {
+            !validGeneration(lease.generation) || !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= Date.now()) {
           return new Response(null, { status: 503 });
         }
-        const binding = ctx.exports.SessionEgress({ props: { id: lease.id, expiresAt: lease.expiresAt } });
+        const binding = ctx.exports.SessionEgress({ props: { id: lease.id, generation: lease.generation, expiresAt: lease.expiresAt } });
         if (!binding || typeof binding.fetch !== "function") return new Response(null, { status: 503 });
+        admitted = { id: lease.id, generation: lease.generation };
         outbound = binding;
         return null;
       } catch {
@@ -43,6 +51,22 @@ export function createHooks() {
       } finally {
         clearTimeout(deadline);
       }
+    },
+
+    telemetry({ meta, env, waitUntil }) {
+      // The engine constructs one sink for the admitted WebSocket. A target close is
+      // not a session end, and a session end is not a resource reclamation receipt.
+      const grant = admitted;
+      if (!grant) return;
+      let ended = false;
+      return {
+        emit(event) {
+          if (event.name !== "session_end" || ended) return;
+          ended = true;
+          outbound = undefined;
+          waitUntil(env.BROWSERD_POLICY.endConnection(grant.id, grant.generation, meta.sessionId));
+        },
+      };
     },
 
     egress() {
