@@ -3,7 +3,7 @@ import { validGeneration } from "./hooks.mjs";
 
 export const READ_FIXTURE = "https://fixture.browserd.test/worker-read";
 
-async function documentHtml(page) {
+export async function documentHtml(page) {
   const { nodeId } = await page.call.querySelector({ selector: "html" });
   if (!Number.isSafeInteger(nodeId) || nodeId <= 0) throw new Error("missing document element");
   const { byteLength, outerHTMLUtf8 } = await page.call.getOuterHTML({ nodeId });
