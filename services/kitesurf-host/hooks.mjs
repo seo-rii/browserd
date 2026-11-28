@@ -8,7 +8,7 @@ export function validGeneration(value) {
     (value.length < 20 || value <= "18446744073709551615");
 }
 
-export function createHooks() {
+export function createHooks(onAdmission) {
   let outbound;
   let admitted;
   return {
@@ -44,6 +44,7 @@ export function createHooks() {
         const binding = ctx.exports.SessionEgress({ props: { id: lease.id, generation: lease.generation, expiresAt: lease.expiresAt } });
         if (!binding || typeof binding.fetch !== "function") return new Response(null, { status: 503 });
         admitted = { id: lease.id, generation: lease.generation };
+        onAdmission?.(lease);
         outbound = binding;
         return null;
       } catch {

@@ -79,5 +79,11 @@ export default {
     check(JSON.stringify(await env.DEST.visits()) === JSON.stringify([
       ["a", firstUrl], ["b", "https://fixture.browserd.test/redirect"],
     ]), "unexpected destination receipts");
+
+    const reader = createHooks();
+    check(await reader.admit(upgrade("reader"), build, ctx) === null, "reader fixture refused");
+    await reader.egress().fetch(new Request("https://fixture.browserd.test/worker-read"));
+    check((await env.DEST.visits()).at(-1)?.[0] === "worker-reader-lease",
+      "destination received a credential instead of the public resource id");
   },
 };
