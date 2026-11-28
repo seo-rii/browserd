@@ -1217,6 +1217,9 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
         fail: bool,
     }
     impl SessionShardLifecycle for FencedLifecycle {
+        fn kitesurf_lease_id(&self) -> Option<String> {
+            Some("renewal-fixture".into())
+        }
         fn engine_instance(&self) -> Option<EngineInstance> {
             Some(self.instance.clone())
         }
@@ -1509,3 +1512,259 @@ fn blocking_external_health_calls_do_not_hold_the_global_router_lock() {
 
 #[path = "support/shared_placement_router.rs"]
 mod shared_placement_router;
+
+#[allow(clippy::expect_used)]
+mod kitesurf_reclamation {
+    use super::*;
+    use browser_worker::KitesurfReclamationReceipt;
+    use browserd_worker::{EngineInstance, WorkerIsolationProfile};
+    use std::num::NonZeroU64;
+
+    struct Lease {
+        admitted: KitesurfReclamationReceipt,
+        close_result: Result<(), DependencyError>,
+        closes: AtomicUsize,
+        observations: AtomicUsize,
+        receipt: Mutex<Option<KitesurfReclamationReceipt>>,
+        observe_gate: Option<Arc<CallGate>>,
+    }
+
+    impl SessionShardLifecycle for Lease {
+        fn engine_instance(&self) -> Option<EngineInstance> {
+            Some(EngineInstance::Kitesurf {
+                instance_id: self.admitted.instance_id,
+                connection_generation: self.admitted.connection_generation,
+            })
+        }
+
+        fn kitesurf_lease_id(&self) -> Option<String> {
+            Some(self.admitted.lease_id.clone())
+        }
+
+        fn qualify(&self) -> Result<(), DependencyError> {
+            Ok(())
+        }
+        fn heartbeat(&self) -> Result<(), DependencyError> {
+            Ok(())
+        }
+        fn terminate(&self, _: &OwnershipFence) -> Result<(), DependencyError> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            self.close_result
+        }
+
+        fn observe_kitesurf_reclamation(
+            &self,
+        ) -> Result<Option<KitesurfReclamationReceipt>, DependencyError> {
+            self.observations.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.observe_gate {
+                gate.block()?;
+            }
+            Ok(self.receipt.lock().expect("receipt").clone())
+        }
+    }
+
+    fn fixture(
+        lease_id: &str,
+        close_result: Result<(), DependencyError>,
+        observe_gate: Option<Arc<CallGate>>,
+    ) -> (
+        Arc<Lease>,
+        Arc<SessionShardRouter<FixedProvisionFactory, RejectArtifacts>>,
+    ) {
+        let lease = Arc::new(Lease {
+            admitted: KitesurfReclamationReceipt {
+                tenant_id: TenantId::new(),
+                session_id: SessionId::new(),
+                fence: fence(&worker().expect("worker"), 1),
+                instance_id: uuid::Uuid::new_v4(),
+                connection_generation: NonZeroU64::MIN,
+                lease_id: lease_id.into(),
+            },
+            close_result,
+            observe_gate,
+            closes: AtomicUsize::new(0),
+            observations: AtomicUsize::new(0),
+            receipt: Mutex::new(None),
+        });
+        let factory = Arc::new(FixedProvisionFactory {
+            shard: ProvisionedSessionShard::with_isolation(
+                PageId::new(),
+                Arc::new(UnavailableChromiumDriver),
+                lease.clone(),
+                WorkerIsolationProfile::SharedContext,
+            ),
+        });
+        let router = router(factory, Arc::new(RejectArtifacts), 1).expect("router");
+        (lease, Arc::new(router))
+    }
+
+    #[test]
+    fn ack_and_lost_ack_both_hold_capacity_until_the_exact_receipt() {
+        for reply in [Ok(()), Err(DependencyError::OutcomeUncertain)] {
+            let (lease, router) = fixture("lease-a", reply, None);
+            let scope = &lease.admitted;
+            let other = SessionId::new();
+            router
+                .create_context_owned(&scope.tenant_id, &scope.session_id, &scope.fence)
+                .expect("admitted");
+            assert_eq!(
+                router.close_context_fenced(&scope.session_id, &scope.fence),
+                Err(DependencyError::OutcomeUncertain)
+            );
+            assert_eq!(
+                router.create_page(&scope.session_id),
+                Err(DependencyError::Rejected)
+            );
+
+            for foreign in [
+                KitesurfReclamationReceipt {
+                    lease_id: "lease-b".into(),
+                    ..scope.clone()
+                },
+                KitesurfReclamationReceipt {
+                    tenant_id: TenantId::new(),
+                    ..scope.clone()
+                },
+                KitesurfReclamationReceipt {
+                    session_id: SessionId::new(),
+                    ..scope.clone()
+                },
+                KitesurfReclamationReceipt {
+                    fence: fence(&worker().expect("worker"), 2),
+                    ..scope.clone()
+                },
+                KitesurfReclamationReceipt {
+                    instance_id: uuid::Uuid::new_v4(),
+                    ..scope.clone()
+                },
+                KitesurfReclamationReceipt {
+                    connection_generation: NonZeroU64::new(2).expect("generation"),
+                    ..scope.clone()
+                },
+            ] {
+                *lease.receipt.lock().expect("receipt") = Some(foreign);
+                assert_eq!(
+                    router.close_context_fenced(&scope.session_id, &scope.fence),
+                    Err(DependencyError::OutcomeUncertain)
+                );
+                assert_eq!(
+                    router.create_context_owned(&scope.tenant_id, &other, &scope.fence),
+                    Err(DependencyError::Unavailable)
+                );
+            }
+            *lease.receipt.lock().expect("receipt") = Some(scope.clone());
+            assert_eq!(
+                router
+                    .close_context_fenced(&scope.session_id, &fence(&worker().expect("worker"), 2)),
+                Err(DependencyError::Rejected)
+            );
+            assert_eq!(
+                router.create_context_owned(&scope.tenant_id, &other, &scope.fence),
+                Err(DependencyError::Unavailable)
+            );
+            SandboxClient::heartbeat(
+                &*router,
+                scope.fence.worker_id(),
+                scope.fence.worker_epoch(),
+            )
+            .expect("maintenance reconciles");
+            router
+                .create_context_owned(&scope.tenant_id, &other, &scope.fence)
+                .expect("one available slot");
+            let observations = lease.observations.load(Ordering::SeqCst);
+            router
+                .close_context_fenced(&scope.session_id, &scope.fence)
+                .expect("replay reads tombstone");
+            assert_eq!(lease.observations.load(Ordering::SeqCst), observations);
+            assert_eq!(lease.closes.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                router.create_context_owned(&scope.tenant_id, &SessionId::new(), &scope.fence),
+                Err(DependencyError::Unavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_close_and_maintenance_do_not_duplicate_dispatch_or_release() {
+        let (gate, entered) = CallGate::new();
+        let (lease, router) = fixture("lease-a", Ok(()), Some(gate.clone()));
+        let scope = &lease.admitted;
+        router
+            .create_context_owned(&scope.tenant_id, &scope.session_id, &scope.fence)
+            .expect("admitted");
+        let close = || {
+            let scope = scope.clone();
+            let router = router.clone();
+            std::thread::spawn(move || router.close_context_fenced(&scope.session_id, &scope.fence))
+        };
+        let first = close();
+        let started = entered.recv_timeout(TEST_TIMEOUT);
+        let second = close();
+        let occupied =
+            router.create_context_owned(&scope.tenant_id, &SessionId::new(), &scope.fence);
+        let maintenance = SandboxClient::heartbeat(
+            &*router,
+            scope.fence.worker_id(),
+            scope.fence.worker_epoch(),
+        );
+        *lease.receipt.lock().expect("receipt") = Some(scope.clone());
+        gate.release();
+        assert_eq!(started, Ok(()));
+        assert_eq!(occupied, Err(DependencyError::Unavailable));
+        assert_eq!(maintenance, Ok(()));
+        assert_eq!(first.join().expect("first caller"), Ok(()));
+        assert_eq!(second.join().expect("second caller"), Ok(()));
+        assert_eq!(lease.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(lease.observations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn placement_mismatch_cannot_release_without_reclamation() {
+        let (lease, router) = fixture("lease-a", Ok(()), None);
+        let scope = &lease.admitted;
+        let other = SessionId::new();
+        assert!(matches!(
+            router.create_context_owned_with_placement(
+                &scope.tenant_id,
+                &scope.session_id,
+                &scope.fence,
+                None,
+                WorkerIsolationProfile::DedicatedProcess,
+            ),
+            Err(DependencyError::OutcomeUncertain)
+        ));
+        assert_eq!(
+            router.create_context_owned(&scope.tenant_id, &other, &scope.fence),
+            Err(DependencyError::Unavailable)
+        );
+        *lease.receipt.lock().expect("receipt") = Some(scope.clone());
+        router
+            .close_context_fenced(&scope.session_id, &scope.fence)
+            .expect("proof recovered");
+        router
+            .create_context_owned(&scope.tenant_id, &other, &scope.fence)
+            .expect("slot reclaimed");
+        assert_eq!(lease.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn missing_admitted_lease_never_becomes_routable_or_reclaimable() {
+        let (lease, router) = fixture("", Ok(()), None);
+        let scope = &lease.admitted;
+        *lease.receipt.lock().expect("receipt") = Some(scope.clone());
+        assert_eq!(
+            router.create_context_owned(&scope.tenant_id, &scope.session_id, &scope.fence),
+            Err(DependencyError::OutcomeUncertain)
+        );
+        assert_eq!(
+            router.close_context_fenced(&scope.session_id, &scope.fence),
+            Err(DependencyError::OutcomeUncertain)
+        );
+        assert_eq!(
+            router.create_context_owned(&scope.tenant_id, &SessionId::new(), &scope.fence),
+            Err(DependencyError::Unavailable)
+        );
+        assert_eq!(lease.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(lease.observations.load(Ordering::SeqCst), 0);
+    }
+}
