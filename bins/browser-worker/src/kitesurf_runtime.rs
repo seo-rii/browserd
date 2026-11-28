@@ -517,8 +517,17 @@ impl SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        // Even a lost issue reply has an exact fence. Lease expiry covers loss of the daemon.
-        let _ = self.revoke();
+        // Drop may run on the async shutdown task. Normal close waits for both receipts.
+        // On abandoned preparation or shutdown, revoke best effort; the broker's finite
+        // lease remains authoritative even if this runtime is already stopping.
+        if self.revoked.get_mut().is_ok_and(|revoked| *revoked) {
+            return;
+        }
+        let broker = self.broker.clone();
+        let route = self.route.clone();
+        self.runtime.spawn(async move {
+            let _ = broker.post("/end", &route).await;
+        });
     }
 }
 
