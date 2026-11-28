@@ -26,11 +26,11 @@ class ValidationTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def source_tree(self):
+    def source_tree(self, entry="original source\n"):
         root = self.root / "source"
         root.mkdir()
         subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
-        (root / "entry.rs").write_text("original source\n")
+        (root / "entry.rs").write_text(entry)
         subprocess.run(["git", "add", "entry.rs"], cwd=root, check=True, capture_output=True)
         subprocess.run(["git", "-c", "user.name=probe-test", "-c", "user.email=probe@example.invalid",
                         "commit", "-qm", "fixture"], cwd=root, check=True, capture_output=True)
@@ -493,6 +493,65 @@ class ValidationTests(unittest.TestCase):
         for path in run_dir.iterdir():
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(json.loads((run_dir / "report.json").read_text())["status"], "failed")
+
+    def test_failed_cargo_test_reports_only_checked_in_test_function_names(self):
+        root = self.source_tree(
+            "#[test]\nfn checked_failure() {}\n"
+            "#[tokio::test(flavor = \"current_thread\")]\n#[ignore]\nasync fn another_failure() {}\n"
+            "fn private_helper() {}\n")
+        (root / "untracked.rs").write_text("#[test]\nfn untracked_secret() {}\n")
+        log = self.root / "output.txt"
+        log.write_text("test private_prefix::checked_failure ... FAILED\n"
+                       "test another_failure ... ok\n"
+                       "test private_helper ... FAILED\n"
+                       "test untracked_secret ... FAILED\n"
+                       "test SECRET_TOKEN ... FAILED\n"
+                       "assertion \u001b[31mhttps://user:password@invalid.example\n"
+                       "thread 'private_prefix::checked_failure' (45) panicked at entry.rs:2:1:\n"
+                       "failures:\n    nested::another_failure\n    checked_failure\n\n"
+                       "test result: FAILED. 1 passed; 2 failed\n")
+        cargo = self.root / "cargo"
+        cargo.write_text('#!/bin/sh\ncat "$FIXTURE_LOG"\nexit 101\n')
+        cargo.chmod(0o700)
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", FIXTURE_LOG=str(log))
+        command = validation.Command("rust-unit", ("cargo", "test", "--locked"), root)
+        run_dir, report = validation.execute("fast", [command], self.root / "logs", env)
+        self.assertEqual(report["status"], "failed")
+        entry = report["commands"][0]
+        self.assertEqual(entry["exit_code"], 101)
+        self.assertEqual(entry["failed_rust_tests"], ["another_failure", "checked_failure"])
+        self.assertEqual(entry["failed_rust_test_locations"],
+                         [{"name": "checked_failure", "path": "entry.rs", "line": 2}])
+        public = (run_dir / "report.json").read_text()
+        for marker in ("SECRET_TOKEN", "private_prefix", "private_helper", "untracked_secret",
+                       "invalid.example", "password", "assertion"):
+            self.assertNotIn(marker, public)
+
+    def test_rust_diagnostics_skip_unverified_panic_locations(self):
+        root = self.source_tree("#[test]\nfn checked_failure() {}\n")
+        (root / "entry.rs").write_text("#[test]\nfn checked_failure() {}\n" * 50)
+        (root / "untracked.rs").write_text("#[test]\nfn checked_failure() {}\n")
+        log = self.root / "output.txt"
+        for thread, location in [
+            ("test::checked_failure", "../entry.rs:2:1"), ("test::checked_failure", "/tmp/entry.rs:2:1"),
+            ("test::checked_failure", "untracked.rs:2:1"), ("test::checked_failure", "entry.rs:3:1"),
+            ("other::checked_failure", "entry.rs:2:1"), ("test::checked_failure", "entry.rs:0:1"),
+        ]:
+            with self.subTest(thread=thread, location=location):
+                log.write_text("test test::checked_failure ... FAILED\n"
+                               f"thread '{thread}' panicked at {location}:\n")
+                self.assertEqual(validation.rust_failure_diagnostics(log, root),
+                                 {"failed_rust_tests": ["checked_failure"]})
+
+    def test_rust_diagnostics_skip_an_incomplete_tail_and_missing_source(self):
+        root = self.source_tree("#[test]\nfn checked_failure() {}\n")
+        log = self.root / "output.txt"
+        start = b"test checked_failure ... FAILED\n"
+        log.write_bytes(b"earlier text on the same line " + start + b"x" * (512 * 1024 - len(start)))
+        self.assertEqual(validation.rust_failure_diagnostics(log, root), {})
+        log.write_bytes(start)
+        self.assertEqual(validation.rust_failure_diagnostics(log, self.root), {})
+        self.assertEqual(validation.rust_failure_diagnostics(self.root / "missing.log", root), {})
 
     def test_missing_executable_has_a_failed_report(self):
         command = validation.Command("missing", (str(self.root / "missing"),), self.root)
