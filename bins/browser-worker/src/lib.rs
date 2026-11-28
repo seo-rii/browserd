@@ -1,6 +1,8 @@
 mod artifact_scanner;
 mod fleet_worker_policy;
 pub mod kernel_probe;
+mod kitesurf_read_fixture;
+pub use kitesurf_read_fixture::KitesurfReadFixtureFactory;
 mod lifecycle;
 mod production_runtime;
 mod production_shard_factory;

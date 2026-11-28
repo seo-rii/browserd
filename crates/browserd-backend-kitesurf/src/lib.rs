@@ -25,6 +25,31 @@ use tokio_tungstenite::{
 };
 use url::{Host, Url};
 
+pub const READER_FIXTURE: &str = "https://fixture.browserd.test/worker-read";
+pub const ENGINE_REVISION: &str = "615b974a367b8a1751893c2e569330a447c84f97";
+pub const READER_PROFILE: &str = "browserd-fixture-read-v1";
+
+/// Private to one admitted host connection and its initial main document.
+#[derive(Clone, Eq, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureReadGuard {
+    pub token: String,
+    pub lease: String,
+    pub instance: String,
+    pub generation: String,
+    pub engine: String,
+    pub profile: String,
+    pub epoch: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum FixtureField {
+    Url,
+    Title,
+    Html,
+}
+
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const MAX_SIDE: u32 = 1024;
@@ -73,6 +98,7 @@ pub struct KitesurfPage {
     next_id: u64,
     target_id: String,
     session_id: String,
+    navigation_loader: Option<String>,
 }
 
 impl KitesurfPage {
@@ -132,6 +158,7 @@ impl KitesurfPage {
             next_id: 1,
             target_id: String::new(),
             session_id: String::new(),
+            navigation_loader: None,
         };
         let version = page
             .command("Browser.getVersion", json!({}), Route::Browser)
@@ -165,7 +192,68 @@ impl KitesurfPage {
         if navigation.get("errorText").is_some() || read_id(&navigation, "frameId").is_err() {
             return Err(ObservationError::Rejected);
         }
+        page.navigation_loader = read_id(&navigation, "loaderId").ok();
         Ok(page)
+    }
+
+    /// Checks the generation pin established by the authenticated fixture wrapper.
+    pub async fn inspect_fixture(&mut self) -> Result<FixtureReadGuard, ObservationError> {
+        let loader = self
+            .navigation_loader
+            .as_ref()
+            .ok_or(ObservationError::InvalidResult)?;
+        let result = self
+            .command(
+                "Kitesurf.inspectBrowserdFixture",
+                json!({"targetId": self.target_id, "loaderId": loader}),
+                Route::Page,
+            )
+            .await?;
+        let guard: FixtureReadGuard =
+            serde_json::from_value(result).map_err(|_| ObservationError::InvalidResult)?;
+        if guard.engine != ENGINE_REVISION
+            || guard.profile != READER_PROFILE
+            || guard.epoch == 0
+            || guard.revision == 0
+            || guard.token.len() != 36
+            || !guard
+                .token
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err(ObservationError::InvalidResult);
+        }
+        Ok(guard)
+    }
+
+    /// The pinned embed reads only the requested field from the existing fixture document.
+    pub async fn read_fixture_field(
+        &mut self,
+        guard: &FixtureReadGuard,
+        field: FixtureField,
+    ) -> Result<Value, ObservationError> {
+        let key = match field {
+            FixtureField::Url => "url",
+            FixtureField::Title => "title",
+            FixtureField::Html => "html",
+        };
+        let loader = self
+            .navigation_loader
+            .as_ref()
+            .ok_or(ObservationError::InvalidResult)?;
+        let result = self.command("Kitesurf.readBrowserdFixture",
+            json!({"targetId": self.target_id, "loaderId": loader, "token": guard.token, "field": key}), Route::Page).await?;
+        let text = result
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or(ObservationError::InvalidResult)?;
+        if result.as_object().is_none_or(|m| m.len() != 1)
+            || text.len() > 65536
+            || matches!(field, FixtureField::Url) && text != READER_FIXTURE
+        {
+            return Err(ObservationError::InvalidResult);
+        }
+        Ok(result)
     }
 
     /// Reads URL, title and body text together in one synchronous main-document evaluation.
