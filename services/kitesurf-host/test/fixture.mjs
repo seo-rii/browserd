@@ -45,6 +45,7 @@ if (typeof Worker === "function") {
 
 const routes = new Map([
   ["/read", ["text/html", page]],
+  ["/storage", ["text/html", "<!doctype html><main>storage fixture</main>"]],
   ["/frame", ["text/html", "<!doctype html><p>frame document</p>"]],
   ["/style.css", ["text/css", "main { padding-left: 17px; }"]],
   ["/page.js", ["text/javascript", script]],

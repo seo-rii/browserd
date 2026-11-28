@@ -2,24 +2,9 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 
-// Keep the socket on loopback; all navigations use named in-process fixture destinations.
-export async function qualify(port, runId, onExit) {
-  const origin = `http://127.0.0.1:${port}`;
-  const stop = new AbortController();
-  onExit.then(() => stop.abort(new Error("local Wrangler stopped")), (error) => stop.abort(error));
-  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(90_000)]);
-  for (;;) {
-    signal.throwIfAborted();
-    try {
-      const ready = await fetch(origin + "/fixture-ready", { signal });
-      if (await ready.text() === runId) break;
-    } catch (error) {
-      if (signal.aborted) throw error;
-    }
-    await delay(250, undefined, { signal });
-  }
+async function connect(port, ticket, signal) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/browser`, {
-    headers: { Authorization: "Bearer a" },
+    headers: { Authorization: `Bearer ${ticket}` },
   });
   const events = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
   const disconnect = new AbortController();
@@ -43,11 +28,105 @@ export async function qualify(port, runId, onExit) {
 
   try {
     await once(socket, "open", { signal: live });
-    const { targetId } = await cdp("Target.createTarget", { url: "about:blank" });
-    assert.equal(typeof targetId, "string");
-    const { sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true });
-    assert.equal(typeof sessionId, "string");
-    await cdp("Page.enable", {}, sessionId);
+    return { cdp, socket, live };
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
+}
+
+async function createPage(cdp) {
+  const { targetId } = await cdp("Target.createTarget", { url: "about:blank" });
+  assert.equal(typeof targetId, "string");
+  const { sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true });
+  assert.equal(typeof sessionId, "string");
+  await cdp("Page.enable", {}, sessionId);
+  return { targetId, sessionId };
+}
+
+async function storageFixture(cdp, sessionId, url, signal) {
+  await cdp("Page.navigate", { url }, sessionId);
+  const evaluate = async expression => {
+    const reply = await cdp("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+    assert.ok(!reply.exceptionDetails, "storage fixture evaluation failed");
+    return reply.result?.value;
+  };
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (await evaluate("document.querySelector('main')?.textContent") === "storage fixture") {
+      return evaluate;
+    }
+    await delay(100, undefined, { signal });
+  }
+  throw new Error("storage fixture document did not load");
+}
+
+async function verifyStorage(port, signal, firstCdp, firstSession, origin, url) {
+  const read = `(() => {
+    const cookie = document.cookie.split(";").map(v => v.trim()).find(v => v.startsWith("browserd_fixture="));
+    return { cookie: cookie?.slice("browserd_fixture=".length) ?? null, storage: localStorage.getItem("browserd_fixture") };
+  })()`;
+  const store = marker => `(() => {
+    document.cookie = "browserd_fixture=" + ${JSON.stringify(marker)} + "; Path=/";
+    localStorage.setItem("browserd_fixture", ${JSON.stringify(marker)});
+  })()`;
+  const first = await storageFixture(firstCdp, firstSession, url, signal);
+  const firstBefore = await first(read);
+  await first(store("first"));
+  const firstAfter = await first(read);
+  const secondClient = await connect(port, "b", signal);
+  try {
+    const { targetId, sessionId } = await createPage(secondClient.cdp);
+    const second = await storageFixture(secondClient.cdp, sessionId, url, secondClient.live);
+    const secondBefore = await second(read);
+    await second(store("second"));
+    const secondAfter = await second(read);
+    const firstAgain = await first(read);
+    const checks = {};
+    for (const key of ["cookie", "storage"]) {
+      checks[key] = {
+        firstInitiallyEmpty: firstBefore[key] === null, firstWriteVisible: firstAfter[key] === "first",
+        secondInitiallyEmpty: secondBefore[key] === null, secondWriteVisible: secondAfter[key] === "second",
+        firstStillOwnsValue: firstAgain[key] === "first",
+      };
+    }
+    const receipts = await (await fetch(origin + "/fixture-observations", { signal })).json();
+    const storageReceipts = Object.fromEntries(["a", "b"].map(id => {
+      const count = entries => entries.filter(([lease, target]) => lease === id && target === url).length;
+      return [id, { forwarded: count(receipts.forwarded), visits: count(receipts.visits) }];
+    }));
+    console.log(JSON.stringify({ sameOriginStorage: checks, storageReceipts }));
+    assert.equal(receipts.overflow, false);
+    for (const [id, { forwarded, visits }] of Object.entries(storageReceipts)) {
+      assert.ok(forwarded > 0 && visits === forwarded, "missing paired storage document receipts for " + id);
+    }
+    for (const [key, result] of Object.entries(checks)) {
+      for (const [step, passed] of Object.entries(result)) assert.equal(passed, true, key + " " + step);
+    }
+    assert.equal((await secondClient.cdp("Target.closeTarget", { targetId })).success, true);
+  } finally {
+    secondClient.socket.close();
+  }
+}
+
+// Keep the socket on loopback; all navigations use named in-process fixture destinations.
+export async function qualify(port, runId, onExit) {
+  const origin = `http://127.0.0.1:${port}`;
+  const stop = new AbortController();
+  onExit.then(() => stop.abort(new Error("local Wrangler stopped")), (error) => stop.abort(error));
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(90_000)]);
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      const ready = await fetch(origin + "/fixture-ready", { signal });
+      if (await ready.text() === runId) break;
+    } catch (error) {
+      if (signal.aborted) throw error;
+    }
+    await delay(250, undefined, { signal });
+  }
+  const { cdp, socket, live } = await connect(port, "a", signal);
+  try {
+    const { targetId, sessionId } = await createPage(cdp);
     const fixture = "https://fixture.browserd.test";
     await cdp("Page.navigate", { url: fixture + "/read" }, sessionId);
     const expected = {
@@ -104,6 +183,7 @@ export async function qualify(port, runId, onExit) {
     assert.ok(evidence.visits.every(([id, url]) => id === "a" && new URL(url).origin === fixture));
     const sorted = list => list.map(entry => JSON.stringify(entry)).sort();
     assert.deepEqual(sorted(evidence.visits), sorted(evidence.forwarded), "unpaired policy/destination receipts");
+    await verifyStorage(port, live, cdp, sessionId, origin, fixture + "/storage");
     assert.equal((await cdp("Target.closeTarget", { targetId })).success, true);
   } finally {
     socket.close();
