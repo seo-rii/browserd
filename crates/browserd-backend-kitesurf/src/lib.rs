@@ -47,6 +47,8 @@ pub struct FixtureReadGuard {
     pub profile: String,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default, rename = "frameId")]
+    pub frame_id: Option<String>,
     #[serde(default, rename = "viewportWidth")]
     pub viewport_width: Option<u32>,
     #[serde(default, rename = "viewportHeight")]
@@ -116,7 +118,40 @@ pub struct KitesurfPage {
     navigation_loader: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum SessionDomCommand {
+    Snapshot,
+    Inspect,
+    Read,
+    Act,
+}
+
 impl KitesurfPage {
+    #[must_use]
+    pub fn attached_session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub async fn document_command(
+        &mut self,
+        guard: &FixtureReadGuard,
+        command: SessionDomCommand,
+        mut params: Value,
+    ) -> Result<Value, ObservationError> {
+        if guard.profile != SESSION_PROFILE {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        let method = match command {
+            SessionDomCommand::Snapshot => "Kitesurf.snapshotBrowserdPage",
+            SessionDomCommand::Inspect => "Kitesurf.inspectBrowserdNode",
+            SessionDomCommand::Read => "Kitesurf.readBrowserdNode",
+            SessionDomCommand::Act => "Kitesurf.actBrowserdPage",
+        };
+        params["targetId"] = json!(self.target_id);
+        params["token"] = json!(guard.token);
+        self.command(method, params, Route::Page).await
+    }
+
     /// Opens a fresh target and navigates it once. The caller supplies a fixture it controls.
     /// The optional ticket is sent on the loopback WebSocket upgrade only.
     pub async fn open_fixture(
