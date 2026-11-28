@@ -57,6 +57,7 @@ impl GatewayWorkerClient for Worker {
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         self.creates.fetch_add(1, Ordering::SeqCst);
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session.clone(),
@@ -95,6 +96,7 @@ impl GatewayWorkerClient for Worker {
             fence.session_incarnation += 1;
         }
         let session = WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence,
             lifecycle: *self.lifecycle.lock().unwrap(),
             primary_page_id: self.page.clone(),

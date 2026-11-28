@@ -976,7 +976,10 @@ where
         fence: &OwnershipFence,
         options: &WorkerSessionOptionsV1,
     ) -> Result<ProvisionedSessionShard, DependencyError> {
-        if !options.is_valid()
+        if options
+            .backend
+            .is_some_and(|backend| !backend.is_chromium())
+            || !options.is_valid()
             || options.network_policy_id.as_str() != self.config.egress_policy.profile()
             || options.network_class != "public"
             || options.checkpoint_ref.is_some()

@@ -211,6 +211,7 @@ impl GatewayWorkerClient for ActionWorker {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),

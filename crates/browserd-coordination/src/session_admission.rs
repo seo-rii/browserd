@@ -1004,6 +1004,11 @@ impl GatewaySessionWorkerReservationProof {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewaySessionWorkerReadyProof {
+    #[serde(
+        default,
+        skip_serializing_if = "browserd_core::SessionBackend::is_chromium"
+    )]
+    pub backend: browserd_core::SessionBackend,
     pub reservation: GatewaySessionReservation,
     pub entry: DirectoryEntry,
     pub primary_page_id: PageId,
@@ -1033,7 +1038,8 @@ impl GatewaySessionWorkerReadyProof {
         Ok(())
     }
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
-        self.reservation == other.reservation
+        self.backend == other.backend
+            && self.reservation == other.reservation
             && self.entry == other.entry
             && self.primary_page_id == other.primary_page_id
             && self.effective_isolation == other.effective_isolation

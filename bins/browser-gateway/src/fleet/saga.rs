@@ -181,8 +181,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             return Err(mismatched());
         }
         let body: SessionCreateRequest =
-            serde_json::from_value(operation.intent().canonical_request().clone())
-                .map_err(|_| unavailable())?;
+            SessionCreateRequest::from_admitted_intent(operation.intent())?;
         let request = worker_create_request(
             reservation.key().operation_id().clone(),
             reservation.key().tenant_id().clone(),
@@ -485,7 +484,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let created = receipt.session.as_ref().ok_or_else(unavailable)?;
         let worker_request = &receipt.token.request.request;
         let fence = reservation.directory_fence();
-        if created.operation_id != *admission.request().key().operation_id()
+        if created.backend != worker_request.options.backend.unwrap_or_default()
+            || created.operation_id != *admission.request().key().operation_id()
             || created.tenant_id != *admission.request().key().tenant_id()
             || created.worker_epoch != fence.worker_epoch()
             || created.placement_version != fence.placement_version()
@@ -515,6 +515,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .ok_or_else(unavailable)?;
         self.observe_capacity(peer, &receipt.capacity)?;
         let proof = GatewaySessionWorkerReadyProof {
+            backend: created.backend,
             reservation: reservation.clone(),
             entry: DirectoryEntry::new(
                 DirectoryKey::new(created.tenant_id.clone(), created.session_id.clone()),
@@ -683,6 +684,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     ) -> Result<SessionResource, ApiError> {
         let placement = admission.placement().ok_or_else(unavailable)?;
         let proof = admission.ready_proof().ok_or_else(unavailable)?;
+        if proof.backend != body.backend.unwrap_or_default() {
+            return Err(mismatched());
+        }
         let mut metadata = body.metadata.clone();
         metadata.remove("restored_from_checkpoint");
         metadata.remove("recovered_from_session");
@@ -697,6 +701,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             );
         }
         let resource = SessionResource {
+            backend: proof.backend,
             id: placement.entry().key().session_id().clone(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: placement.entry().fence().session_incarnation(),
@@ -719,7 +724,10 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let key = (fence.tenant_id.clone(), fence.session_id.clone());
         let mut sessions = self.sessions.lock().map_err(|_| unavailable())?;
         if let Some(existing) = sessions.get(&key) {
-            if existing.fence != fence || existing.action_placement != action_placement {
+            if existing.fence != fence
+                || existing.action_placement != action_placement
+                || existing.resource.backend != resource.backend
+            {
                 return Err(mismatched());
             }
         } else {
@@ -794,8 +802,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
         let body: SessionCreateRequest =
-            serde_json::from_value(operation.intent().canonical_request().clone())
-                .map_err(|_| unavailable())?;
+            SessionCreateRequest::from_admitted_intent(operation.intent())?;
         let d = authority.entry().fence();
         let fence = WorkerSessionFence {
             tenant_id: tenant.clone(),
@@ -813,7 +820,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let WorkerRpcResponse::Session(receipt) = response else {
             return Err(unavailable());
         };
-        if receipt.fence != fence {
+        if receipt.fence != fence || receipt.backend != body.backend.unwrap_or_default() {
             return Err(mismatched());
         }
         if receipt.lifecycle == WorkerSessionLifecycle::Ready {
@@ -1131,8 +1138,9 @@ pub(super) fn worker_create_request(
             IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
             IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
         },
-        options_version: WORKER_SESSION_OPTIONS_VERSION,
+        options_version: WorkerSessionOptionsV1::wire_version(request.backend),
         options: WorkerSessionOptionsV1 {
+            backend: request.backend,
             workload_class_hint: request.workload_class_hint.clone(),
             viewport: WorkerViewport {
                 width: request.viewport.width,

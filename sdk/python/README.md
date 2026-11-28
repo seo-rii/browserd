@@ -121,3 +121,7 @@ client.create_action(session_id, {
 # After polling the action and reading its checkpoint_ref:
 client.create_session({**session_options, "checkpoint_ref": checkpoint_ref})
 ```
+
+Session creation accepts an optional `backend` field in the request body. Use
+`"chromium"` for explicit selection. Omit it to replay a legacy request with
+the same idempotency key. Kitesurf is currently unqualified for new sessions.

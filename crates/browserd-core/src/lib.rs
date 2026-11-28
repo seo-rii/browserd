@@ -1,5 +1,33 @@
 //! Domain types, state machines, policy primitives, and invariants for browserd.
 
+/// Engine requested by a client or pinned to an admitted session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionBackend {
+    #[default]
+    Chromium,
+    Kitesurf,
+}
+
+impl SessionBackend {
+    pub fn deserialize_request<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        // An absent field uses the historical request format. A present field must name an engine.
+        <Self as serde::Deserialize>::deserialize(deserializer).map(Some)
+    }
+
+    pub const fn is_chromium(&self) -> bool {
+        matches!(self, Self::Chromium)
+    }
+
+    /// Qualification for production session creation. Kitesurf is probe-only at this revision.
+    #[must_use]
+    pub const fn admits_new_sessions(self) -> bool {
+        matches!(self, Self::Chromium)
+    }
+}
+
 mod error;
 mod identifiers;
 mod isolation;

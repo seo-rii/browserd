@@ -586,6 +586,15 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             let token = existing.token.clone();
             return self.reservation_receipt_locked(&mut worker, &token, ready);
         }
+        if !request
+            .request
+            .options
+            .backend
+            .unwrap_or_default()
+            .admits_new_sessions()
+        {
+            return Err(WorkerError::InvalidConfiguration);
+        }
         if !ready || worker.draining || worker.stopped {
             return Err(WorkerError::NotReady);
         }
@@ -743,6 +752,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         r.transferred = false;
         if let Ok(outcome) = result {
             r.session = Some(WorkerCreateSessionReceipt {
+                backend: outcome.backend,
                 operation_id: request.operation_id.clone(),
                 tenant_id: request.tenant_id.clone(),
                 session_id: outcome.session_id,
@@ -876,6 +886,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             expected_lease_revision,
             granted_ttl_millis: requested_ttl_millis,
             session: WorkerSessionReceipt {
+                backend: receipt.backend,
                 fence: WorkerSessionFence {
                     tenant_id: receipt.tenant_id,
                     session_id: receipt.session_id,

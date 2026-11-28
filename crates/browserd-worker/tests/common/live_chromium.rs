@@ -371,6 +371,7 @@ fn native_fixture_preserves_read_only_source_catalog() {
         .expect("read-only source catalog");
     let private = tempfile::tempdir().expect("private fixture");
     let options = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: browserd_worker::WorkerViewport {
             width: 1440,
@@ -443,6 +444,7 @@ impl LiveChromium {
     pub async fn start_shared_with_proxy(proxy_address: SocketAddr) -> Self {
         assert!(proxy_address.ip().is_loopback() && proxy_address.port() != 0);
         let options = WorkerSessionOptionsV1 {
+            backend: None,
             workload_class_hint: "interactive".to_owned(),
             viewport: browserd_worker::WorkerViewport {
                 width: 800,
@@ -994,6 +996,7 @@ mod configured_artifact_tests {
 
     fn options() -> WorkerSessionOptionsV1 {
         WorkerSessionOptionsV1 {
+            backend: None,
             workload_class_hint: "interactive".to_owned(),
             viewport: browserd_worker::WorkerViewport {
                 width: 1440,

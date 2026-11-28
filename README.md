@@ -6,6 +6,20 @@ paths, and raw browser handles behind server-side capability boundaries.
 
 The authoritative product and architecture contract is [SPEC.md](SPEC.md).
 
+## Session backend selection
+
+New sessions accept an optional `backend` field. Only Chromium is qualified.
+An explicit Chromium request commits to v2 session options. Keep the field
+omitted when retrying an existing legacy create with its idempotency key.
+Kitesurf requests return a failed creation operation before a browser session
+or fleet reservation is allocated.
+
+Roll out readers and workers before gateways start accepting explicit backend
+requests. Drain older workers before sending v2 options to that pool.
+During rollback, stop issuing explicit requests and retain v2-capable gateways
+and workers for the lifetime of their stored operations and retry window.
+The selected backend is fixed by the original admission.
+
 ## Safety status
 
 This repository starts fail-closed. A build is not production-ready merely

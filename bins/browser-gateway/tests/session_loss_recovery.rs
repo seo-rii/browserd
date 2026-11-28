@@ -92,6 +92,7 @@ impl Worker {
                 "not retained",
             ))),
             ReadMode::Lifecycle(lifecycle) => Ok(WorkerSessionReceipt {
+                backend: browserd_core::SessionBackend::Chromium,
                 fence,
                 lifecycle,
                 primary_page_id: self.page.clone(),
@@ -107,6 +108,7 @@ impl GatewayWorkerClient for Worker {
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         *self.created.lock().expect("created") = Some(request.clone());
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session.clone(),

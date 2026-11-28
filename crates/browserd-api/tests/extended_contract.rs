@@ -740,6 +740,7 @@ fn session_catalog_pagination_is_deterministic_tenant_scoped_and_filter_bound()
     let tenant_a = TenantId::new();
     let tenant_b = TenantId::new();
     let session_resource = |metadata| SessionResource {
+        backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
         incarnation: 1,
@@ -852,6 +853,7 @@ fn session_catalog_reclaims_terminal_entries_after_retention() -> Result<(), Box
     let catalog = SessionCatalog::default();
     let tenant = TenantId::new();
     let session = |lifecycle| SessionResource {
+        backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle,
         incarnation: 1,
@@ -915,6 +917,7 @@ fn session_catalog_gc_is_bounded_and_advances_across_an_active_prefix() -> Resul
         catalog.upsert(
             tenant.clone(),
             SessionResource {
+                backend: browserd_core::SessionBackend::Chromium,
                 id: SessionId::from_uuid(Uuid::from_u128(
                     0x0000_0000_0000_7000_8000_0000_0000_0000 | (index + 1),
                 ))?,
@@ -966,6 +969,7 @@ fn session_catalog_terminal_polling_does_not_extend_retention() -> Result<(), Bo
     let tenant = TenantId::new();
     let t0 = Utc.timestamp_opt(1_700_000_000, 0).single().expect("t0");
     let session = SessionResource {
+        backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Closed,
         incarnation: 1,
@@ -996,6 +1000,7 @@ fn session_catalog_sparse_pages_have_bounded_progress_and_tenant_scoped_cursors(
     let other_tenant = TenantId::new();
     for index in 1..=800 {
         let session = SessionResource {
+            backend: browserd_core::SessionBackend::Chromium,
             id: SessionId::from_uuid(Uuid::from_u128(
                 0x0000_0000_0000_7000_8000_0000_0000_0000 | index,
             ))?,
