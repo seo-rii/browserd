@@ -47,6 +47,32 @@ fn main() -> ExitCode {
     }
 }
 
+fn open_kitesurf_runtime() -> Result<Option<browser_worker::KitesurfRuntime>, String> {
+    match (
+        env::var_os("BROWSERD_KITESURF_WORKERD"),
+        env::var_os("BROWSERD_KITESURF_CONFIG"),
+        env::var_os("BROWSERD_KITESURF_BROKER"),
+        env::var_os("BROWSERD_KITESURF_TOKEN_FILE"),
+    ) {
+        (None, None, None, None) => Ok(None),
+        (Some(workerd), Some(config), Some(broker), Some(token)) => {
+            let broker = broker
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid Kitesurf broker address")?;
+            browser_worker::KitesurfRuntime::new(
+                Path::new(&workerd),
+                Path::new(&config),
+                broker,
+                Path::new(&token),
+            )
+            .map(Some)
+            .map_err(|e| format!("Kitesurf runtime configuration unavailable ({e})"))
+        }
+        _ => Err("Kitesurf requires WORKERD, CONFIG, BROKER and TOKEN_FILE settings".into()),
+    }
+}
+
 fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     let worker_id = env::var("BROWSERD_WORKER_ID")
         .map_err(|_| "BROWSERD_WORKER_ID is required".to_owned())
@@ -379,11 +405,14 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
             .with_shared_context_policy(policy)
             .map_err(|_| "shared context policy does not match the Chromium artifact".to_owned())?;
     }
-    let factory = Arc::new(
+    let mut factory =
         ProductionSessionShardFactory::new(shard_config, sandbox, runtime.handle().clone())
             .map_err(|_| "production shard runtime is unsupported".to_owned())?
-            .with_runtime_safety(Arc::clone(&safety_cache)),
-    );
+            .with_runtime_safety(Arc::clone(&safety_cache));
+    if let Some(kitesurf) = open_kitesurf_runtime()? {
+        factory = factory.with_kitesurf(kitesurf);
+    }
+    let factory = Arc::new(factory);
     let router = Arc::new(
         SessionShardRouter::new(
             worker_id,

@@ -222,6 +222,7 @@ pub struct ProductionSessionShardFactory<B> {
     qualification: Arc<QualificationFlight>,
     pool: Arc<SharedShardPool<B>>,
     runtime_safety: Option<Arc<browserd_core::RuntimeSafetyCache>>,
+    kitesurf: Option<Arc<crate::KitesurfRuntime>>,
 }
 
 struct QualificationFlight {
@@ -245,6 +246,7 @@ impl<B> Clone for ProductionSessionShardFactory<B> {
             qualification: Arc::clone(&self.qualification),
             pool: Arc::clone(&self.pool),
             runtime_safety: self.runtime_safety.clone(),
+            kitesurf: self.kitesurf.clone(),
         }
     }
 }
@@ -264,11 +266,18 @@ impl<B> ProductionSessionShardFactory<B> {
             runtime,
             pool: Arc::new(SharedShardPool::default()),
             runtime_safety: None,
+            kitesurf: None,
             qualification: Arc::new(QualificationFlight {
                 phase: Mutex::new(QualificationPhase::Unstarted),
                 changed: Condvar::new(),
             }),
         })
+    }
+
+    #[must_use]
+    pub fn with_kitesurf(mut self, kitesurf: crate::KitesurfRuntime) -> Self {
+        self.kitesurf = Some(Arc::new(kitesurf));
+        self
     }
 
     #[must_use]
@@ -1022,6 +1031,45 @@ where
         options: Option<&WorkerSessionOptionsV1>,
         requested: WorkerIsolationProfile,
     ) -> Result<ProvisionedSessionShard, DependencyError> {
+        if let Some(options) =
+            options.filter(|o| o.backend == Some(browserd_core::SessionBackend::Kitesurf))
+        {
+            if fence.worker_id() != &self.config.worker_id
+                || fence.worker_epoch() != self.config.worker_epoch
+                || self.config.worker_tenant_assignment.is_some()
+                || !requested.satisfied_by(WorkerIsolationProfile::DedicatedProcess)
+            {
+                return Err(DependencyError::Rejected);
+            }
+            if let Some(policy) = &self.config.shared_context_policy {
+                if !policy
+                    .effective_isolation(tenant_id, requested)?
+                    .satisfied_by(WorkerIsolationProfile::DedicatedProcess)
+                {
+                    return Err(DependencyError::Rejected);
+                }
+            }
+            if let Some(safety) = self.runtime_snapshot(&options.network_class)? {
+                if safety.effective_isolation(IsolationProfile::DedicatedProcess)
+                    == IsolationProfile::DedicatedWorker
+                {
+                    return Err(DependencyError::Rejected);
+                }
+            }
+            return self
+                .kitesurf
+                .as_ref()
+                .ok_or(DependencyError::Unavailable)?
+                .create(
+                    tenant_id,
+                    session_id,
+                    fence,
+                    &self.config.egress_policy,
+                    self.config.owner_lease_ttl,
+                    options,
+                    &self.runtime,
+                );
+        }
         if let Some(assignment) = &self.config.worker_tenant_assignment {
             if assignment.tenant_id() != tenant_id {
                 return Err(DependencyError::Rejected);
