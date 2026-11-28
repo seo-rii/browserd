@@ -13,14 +13,14 @@ pnpm --dir "$KITESURF_SOURCE" run build
 node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"
 ```
 
-Copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. Set the following variables on `browser-worker` using absolute paths readable by its service account.
+Copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The default install directory is `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
 
 | Variable | Value |
 | --- | --- |
-| `BROWSERD_KITESURF_WORKERD` | `$KITESURF_OUTPUT/workerd` |
-| `BROWSERD_KITESURF_CONFIG` | `$KITESURF_OUTPUT/host/runtime.capnp` |
-| `BROWSERD_KITESURF_BROKER` | Loopback address and port of the browser-egressd control listener |
-| `BROWSERD_KITESURF_TOKEN_FILE` | Worker bearer accepted by that listener, in a mode-0600 file outside the host bundle |
+| `BROWSERD_KITESURF_WORKERD` | Workerd executable, default `/opt/browserd/kitesurf/workerd` |
+| `BROWSERD_KITESURF_CONFIG` | Workerd config, default `/opt/browserd/kitesurf/host/runtime.capnp` |
+| `BROWSERD_KITESURF_BROKER` | Loopback address and port of browser-egressd. Defaults to the configured egress control listener or `127.0.0.1:9081` |
+| `BROWSERD_KITESURF_TOKEN_FILE` | Optional mode-0600 credential file outside the host bundle. Defaults to the existing `BROWSERD_EGRESS_WORKER_TOKEN` credential |
 
 Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
 

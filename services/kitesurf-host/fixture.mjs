@@ -29,7 +29,7 @@ const destination = output ? await realpath(output) : undefined;
 const staging = await mkdtemp(join(engine, ".browserd-host-"));
 try {
   const session = mode === "bundle-session";
-  const files = ["hooks.mjs", "egress.mjs", "read-fixture.mjs", ...(session ? ["session.mjs", "session-page.mjs"] : ["index.mjs"])];
+  const files = ["hooks.mjs", "egress.mjs", "read-fixture.mjs", ...(session ? ["session.mjs", "session-page.mjs", "session-dom.mjs"] : ["index.mjs"])];
   for (const file of files) {
     await copyFile(join(import.meta.dirname, file), join(staging, file));
   }
