@@ -2999,19 +2999,7 @@ fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
     );
     let url = setting("BROWSERD_KITESURF_TEST_URL");
     let title = setting("BROWSERD_KITESURF_TEST_EXPECTED_TITLE");
-    for (command, expected) in [
-        (WorkerActionCommand::GetUrl, json!({"url":"about:blank"})),
-        (
-            WorkerActionCommand::Navigate {
-                url: url.clone(),
-                wait_until: WorkerNavigateWaitUntil::Load,
-            },
-            json!({"ok":true}),
-        ),
-        (WorkerActionCommand::Reload, json!({"ok":true})),
-        (WorkerActionCommand::GetUrl, json!({"url":url})),
-        (WorkerActionCommand::GetTitle, json!({"title":title})),
-    ] {
+    let run = |command: WorkerActionCommand| -> Value {
         let deadline = Instant::now() + Duration::from_secs(15);
         let binding = router
             .inspect_typed_approval_until(
@@ -3034,13 +3022,80 @@ fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
             .expect("dispatch");
         assert!(approved);
         let ActionExecutionResult::Succeeded(bytes) = result else {
-            panic!("action failed: {command:?}")
+            panic!("Kitesurf did not confirm {command:?}")
         };
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).expect("result"),
-            expected
-        );
+        serde_json::from_slice(&bytes).expect("result")
+    };
+    for (command, expected) in [
+        (WorkerActionCommand::GetUrl, json!({"url":"about:blank"})),
+        (
+            WorkerActionCommand::Navigate {
+                url: url.clone(),
+                wait_until: WorkerNavigateWaitUntil::Load,
+            },
+            json!({"ok":true}),
+        ),
+        (WorkerActionCommand::Reload, json!({"ok":true})),
+        (WorkerActionCommand::GetUrl, json!({"url":url})),
+        (WorkerActionCommand::GetTitle, json!({"title":title})),
+    ] {
+        assert_eq!(run(command), expected);
     }
+
+    let snapshot = run(WorkerActionCommand::Snapshot);
+    let handle = |role: &str, name: &str| {
+        snapshot["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["role"] == role && n["name"] == name)
+            .and_then(|n| n["node_ref"].as_str())
+            .expect("named snapshot node")
+            .to_owned()
+    };
+    let input = handle("textbox", "Query");
+    let button = handle("button", "Submit fixture");
+    assert_eq!(
+        run(WorkerActionCommand::GetAttribute {
+            node_ref: input.clone(),
+            name: "id".into()
+        }),
+        json!({"value":"query"})
+    );
+    assert_eq!(
+        run(WorkerActionCommand::GetText {
+            node_ref: button.clone()
+        }),
+        json!({"text":"Submit fixture"})
+    );
+    assert_eq!(
+        run(WorkerActionCommand::Fill {
+            node_ref: input.clone(),
+            value: "browserd".into()
+        }),
+        json!({"ok":true})
+    );
+    assert_eq!(
+        run(WorkerActionCommand::Click { node_ref: button }),
+        json!({"ok":true})
+    );
+    assert_eq!(
+        run(WorkerActionCommand::GetTitle),
+        json!({"title":"Submitted browserd"})
+    );
+    assert_eq!(run(WorkerActionCommand::Reload), json!({"ok":true}));
+    assert!(
+        router
+            .inspect_typed_approval_until(
+                &tenant,
+                &session,
+                Some(&context.primary_page_id),
+                &fence,
+                &WorkerActionCommand::GetText { node_ref: input },
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err()
+    );
     router
         .close_context_fenced(&session, &fence)
         .expect("dedicated process reaped and native route revoked");
