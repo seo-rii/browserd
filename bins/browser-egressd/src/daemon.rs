@@ -280,6 +280,7 @@ struct PreparedPlan {
     binding: Option<RouteBinding>,
     active: Option<ActiveInstallResponse>,
     last_renewal: Option<CommittedRenewal>,
+    read_grant_issued: bool,
     admission_released: bool,
 }
 
@@ -435,10 +436,60 @@ impl EgressDaemon {
                 binding: None,
                 active: None,
                 last_renewal: None,
+                read_grant_issued: false,
                 admission_released: false,
             },
         );
         Ok(response)
+    }
+
+    /// Issue a read capability only for the exact receipt committed by this daemon.
+    /// The caller is the trusted control plane, which selects the allowed origin.
+    pub fn kitesurf_read_grant(
+        &self,
+        active: &ActiveInstallResponse,
+        tenant: &browserd_core::TenantId,
+        origin: browserd_egress::CanonicalUrl,
+    ) -> Result<browserd_egress::KitesurfReadGrant, DaemonControlError> {
+        self.ensure_epoch(active.daemon_epoch())?;
+        let expected = self
+            .lock_plans()
+            .get(active.egress_fence())
+            .filter(|plan| !plan.read_grant_issued)
+            .and_then(|plan| plan.active.clone());
+        if expected.as_ref() != Some(active) {
+            return Err(DaemonControlError::InstallMetadataMismatch);
+        }
+        let AttachmentStatus::Active(receipt) = self
+            .manager
+            .status(self.daemon_epoch, active.egress_fence())
+            .map_err(DaemonControlError::Manager)?
+        else {
+            return Err(DaemonControlError::InstallMetadataMismatch);
+        };
+        if receipt.attachment_id().get() != active.attachment_id()
+            || receipt.activation_revision() != active.activation_revision()
+        {
+            return Err(DaemonControlError::InstallMetadataMismatch);
+        }
+        let grant = self
+            .manager
+            .kitesurf_read_grant(&receipt, tenant, origin)
+            .map_err(|error| match error {
+                browserd_egress::KitesurfReadError::Request => {
+                    DaemonControlError::UnsupportedPolicy
+                }
+                _ => DaemonControlError::InstallMetadataMismatch,
+            })?;
+        // Only the winner may export the capability. Keep platform trust-store
+        // initialization above and outside this critical section.
+        let mut plans = self.lock_plans();
+        let plan = plans
+            .get_mut(active.egress_fence())
+            .filter(|plan| !plan.read_grant_issued && plan.active.as_ref() == Some(active))
+            .ok_or(DaemonControlError::InstallMetadataMismatch)?;
+        plan.read_grant_issued = true;
+        Ok(grant)
     }
 
     pub fn status(

@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 #[cfg(test)]
 use crate::RouteClaim;
-use crate::ingress::AcceptedRouteIngress;
+use crate::ingress::{AcceptedRouteIngress, ReadHopFence};
 use crate::route::{RouteIngressGuard, RoutePermit};
 use crate::{
     DnsResolution, InspectedSocketAddr, MonotonicMillis, ProxyProtocolError, ProxyProtocolLimits,
@@ -224,7 +224,8 @@ where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let ingress = self.registry.begin_ingress(&source.claim, now)?;
-        self.serve_attributed_connection(ingress, client, now).await
+        self.serve_attributed_connection(ingress, client, now, None)
+            .await
     }
 
     pub async fn serve_accepted_connection(
@@ -232,8 +233,16 @@ where
         accepted: AcceptedRouteIngress,
     ) -> Result<(), DataPlaneError> {
         let (client, ingress, accepted_at) = accepted.into_parts();
-        self.serve_attributed_connection(ingress, client, accepted_at)
-            .await
+        match client {
+            crate::ingress::RouteIngressStream::Tcp(stream) => {
+                self.serve_attributed_connection(ingress, stream, accepted_at, None)
+                    .await
+            }
+            crate::ingress::RouteIngressStream::InProcess(stream, read_fence) => {
+                self.serve_attributed_connection(ingress, stream, accepted_at, Some(&read_fence))
+                    .await
+            }
+        }
     }
 
     async fn serve_attributed_connection<S>(
@@ -241,20 +250,21 @@ where
         ingress: RouteIngressGuard,
         client: S,
         now: MonotonicMillis,
+        read_fence: Option<&ReadHopFence>,
     ) -> Result<(), DataPlaneError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let Some(cache) = ingress.runtime_safety() else {
             return self
-                .serve_attributed_connection_inner(ingress, client, now)
+                .serve_attributed_connection_inner(ingress, client, now, read_fence)
                 .await;
         };
         let mut generation = cache
             .generation()
             .map_err(|_| DataPlaneError::Route(RouteError::RuntimeSafetyUnavailable))?;
         let cancellation = generation.cancellation_token();
-        let work = self.serve_attributed_connection_inner(ingress, client, now);
+        let work = self.serve_attributed_connection_inner(ingress, client, now, read_fence);
         tokio::pin!(work);
         loop {
             tokio::select! {
@@ -285,6 +295,7 @@ where
         ingress: RouteIngressGuard,
         mut client: S,
         now: MonotonicMillis,
+        read_fence: Option<&ReadHopFence>,
     ) -> Result<(), DataPlaneError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -340,6 +351,9 @@ where
                 connection_upgrade && websocket_upgrade
             };
 
+        if let Some(fence) = read_fence {
+            fence.check()?;
+        }
         let pre_dns = ingress.authorize_dns(
             request.url(),
             MonotonicMillis::new(now.value().saturating_add(
@@ -362,6 +376,9 @@ where
         )?;
         let target = permit.plan().inspected_socket_addr();
         permit.authorize_connect()?;
+        if let Some(fence) = read_fence {
+            fence.check()?;
+        }
         let cancellation = permit.cancellation_token();
         let mut upstream = tokio::select! {
             biased;
@@ -371,6 +388,9 @@ where
             }
         };
 
+        if let Some(fence) = read_fence {
+            fence.check()?;
+        }
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(DataPlaneError::RouteRevoked),

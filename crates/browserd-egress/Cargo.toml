@@ -9,7 +9,15 @@ publish.workspace = true
 async-trait.workspace = true
 browserd-core = { path = "../browserd-core" }
 browserd-local-ipc = { path = "../browserd-local-ipc" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nix.workspace = true
+rustls-platform-verifier.workspace = true
+thiserror.workspace = true
+tokio-rustls.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
