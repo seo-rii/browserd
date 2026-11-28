@@ -4,7 +4,59 @@ const allowedOrigin = "https://fixture.browserd.test";
 const spent = new Set();
 const leases = new Set();
 const visits = [];
+const forwarded = [];
 const denied = [];
+let overflow = false;
+
+function record(log, id, url) {
+  if (log.length >= 128) {
+    overflow = true;
+    throw new Error("fixture receipt limit reached");
+  }
+  log.push([id, url]);
+}
+
+const page = `<!doctype html>
+<link rel="stylesheet" href="/style.css">
+<main>browserd fixture receipt</main>
+<iframe src="/frame"></iframe>
+<output id="script"></output><output id="fetch"></output><output id="xhr"></output>
+<output id="offline"></output><output id="worker"></output>
+<script src="/page.js"></script>`;
+
+const script = `
+const show = (name, text) => { document.getElementById(name).textContent = text; };
+show("script", "script executed");
+fetch("/fetch.txt").then(r => r.text()).then(text => show("fetch", text));
+const xhr = new XMLHttpRequest();
+xhr.open("GET", "/xhr.txt");
+xhr.onload = () => show("xhr", xhr.responseText);
+xhr.send();
+fetch("/policy-offline").then(r => show("offline", r.ok ? "unexpected success" : "failed"),
+                              () => show("offline", "failed"));
+if (typeof Worker === "function") {
+  const worker = new Worker("/worker.js");
+  worker.onmessage = event => { show("worker", event.data); worker.terminate(); };
+  worker.onerror = () => { show("worker", "error"); worker.terminate(); };
+  worker.postMessage("read");
+} else {
+  show("worker", "unavailable");
+}`;
+
+const routes = new Map([
+  ["/read", ["text/html", page]],
+  ["/frame", ["text/html", "<!doctype html><p>frame document</p>"]],
+  ["/style.css", ["text/css", "main { padding-left: 17px; }"]],
+  ["/page.js", ["text/javascript", script]],
+  ["/fetch.txt", ["text/plain", "page fetch response"]],
+  ["/xhr.txt", ["text/plain", "page XHR response"]],
+  ["/worker.js", ["text/javascript", `
+    self.onmessage = async () => {
+      const r = await fetch("/worker.txt");
+      self.postMessage(await r.text());
+    };`]],
+  ["/worker.txt", ["text/plain", "worker fetch response"]],
+]);
 
 // These fixed tickets and in-memory leases exist only inside the workerd test.
 export class Policy extends WorkerEntrypoint {
@@ -25,9 +77,10 @@ export class Policy extends WorkerEntrypoint {
     if (id === "slow") await scheduler.wait(400);
     if (!leases.has(id) || !Number.isSafeInteger(deadline) || Date.now() >= deadline || new URL(request.url).origin !== allowedOrigin ||
         request.url.endsWith("/policy-offline") || request.redirect !== "manual") {
-      denied.push([id, request.url]);
+      record(denied, id, request.url);
       throw new Error("fixture policy denied");
     }
+    record(forwarded, id, request.url);
     return this.ctx.exports.Destination.receive(id, request);
   }
 
@@ -38,13 +91,14 @@ export class Policy extends WorkerEntrypoint {
 
 export class Destination extends WorkerEntrypoint {
   receive(id, request) {
-    visits.push([id, request.url]);
+    record(visits, id, request.url);
     if (request.url.endsWith("/redirect")) {
       return Response.redirect("https://outside.browserd.test/", 302);
     }
-    return new Response("<!doctype html><main>browserd fixture receipt</main>", {
-      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
-    });
+    const resource = routes.get(new URL(request.url).pathname);
+    if (!resource) return new Response(null, { status: 404 });
+    const [type, body] = resource;
+    return new Response(body, { headers: { "content-type": type + "; charset=utf-8", "cache-control": "no-store" } });
   }
 
   visits() {
@@ -60,7 +114,7 @@ export default {
       return new Response(env.FIXTURE_RUN_ID);
     }
     if (request.method === "GET" && path === "/fixture-observations") {
-      return Response.json({ visits: await ctx.exports.Destination.visits(), denied });
+      return Response.json({ visits: await ctx.exports.Destination.visits(), forwarded, denied, overflow });
     }
     return env.CDP.fetch(request);
   },

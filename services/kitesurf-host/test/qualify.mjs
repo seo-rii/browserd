@@ -48,34 +48,62 @@ export async function qualify(port, runId, onExit) {
     const { sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true });
     assert.equal(typeof sessionId, "string");
     await cdp("Page.enable", {}, sessionId);
-    const read = "https://fixture.browserd.test/read";
-    await cdp("Page.navigate", { url: read }, sessionId);
-    for (;;) {
-      live.throwIfAborted();
-      const evaluated = await cdp("Runtime.evaluate", {
-        expression: "document.querySelector('main')?.textContent", returnByValue: true,
-      }, sessionId);
-      if (evaluated.result?.value === "browserd fixture receipt") break;
+    const fixture = "https://fixture.browserd.test";
+    await cdp("Page.navigate", { url: fixture + "/read" }, sessionId);
+    const expected = {
+      document: "browserd fixture receipt", script: "script executed", style: "17px",
+      frame: "frame document", pageFetch: "page fetch response", xhr: "page XHR response",
+      offline: "failed",
+    };
+    const expression = `(() => {
+      const text = id => document.getElementById(id)?.textContent;
+      const main = document.querySelector("main");
+      return {
+        document: main?.textContent, script: text("script"),
+        style: main && getComputedStyle(main).paddingLeft,
+        frame: document.querySelector("iframe")?.contentDocument?.querySelector("p")?.textContent,
+        pageFetch: text("fetch"), xhr: text("xhr"), offline: text("offline"), worker: text("worker"),
+      };
+    })()`;
+    let observed = {};
+    // A page can start its worker after the main document loads. Bound the observation window.
+    const until = Date.now() + 12_000;
+    for (let attempt = 0; attempt < 80 && Date.now() < until; attempt++) {
+      const reply = await cdp("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+      observed = reply.result?.value ?? {};
+      if (Object.entries(expected).every(([name, value]) => observed[name] === value) && observed.worker) break;
+      await delay(150, undefined, { signal: live });
+    }
+
+    await cdp("Page.navigate", { url: fixture + "/redirect" }, sessionId).catch(() => {});
+    const outside = "https://outside.browserd.test/";
+    const has = (log, url) => log.some(([id, target]) => id === "a" && target === url);
+    let evidence;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      evidence = await (await fetch(origin + "/fixture-observations", { signal: live })).json();
+      if (has(evidence.denied, outside)) break;
       await delay(100, undefined, { signal: live });
     }
 
-    const redirect = "https://fixture.browserd.test/redirect";
-    // A denied navigation may report either a CDP error or a network error result.
-    await cdp("Page.navigate", { url: redirect }, sessionId).catch(() => {});
-    const outside = "https://outside.browserd.test/";
-    for (;;) {
-      live.throwIfAborted();
-      const evidence = await (await fetch(origin + "/fixture-observations", { signal: live })).json();
-      if (evidence.denied.some(([id, url]) => id === "a" && url === outside)) {
-        for (const expected of [read, redirect]) {
-          assert.ok(evidence.visits.some(([id, url]) => id === "a" && url === expected));
-        }
-        assert.ok(evidence.visits.every(([id, url]) => id === "a" && new URL(url).origin === new URL(read).origin));
-        console.log(JSON.stringify({ observedText: "browserd fixture receipt", ...evidence }));
-        break;
-      }
-      await delay(100, undefined, { signal: live });
+    const reached = path => has(evidence.forwarded, fixture + path) && has(evidence.visits, fixture + path);
+    const worker = observed.worker === "worker fetch response" && reached("/worker.js") && reached("/worker.txt")
+      ? "observed" : "unverified";
+    console.log(JSON.stringify({ observed, dedicatedWorker: worker, ...evidence }));
+    assert.equal(evidence.overflow, false, "receipt limit reached");
+    if (observed.worker === "worker fetch response") {
+      assert.equal(worker, "observed", "worker result has no matching script and fetch receipts");
     }
+    for (const [name, value] of Object.entries(expected)) assert.equal(observed[name], value, name);
+    for (const path of ["/read", "/frame", "/style.css", "/page.js", "/fetch.txt", "/xhr.txt", "/redirect"]) {
+      assert.ok(reached(path), "missing policy or destination receipt for " + path);
+    }
+    for (const denied of [outside, fixture + "/policy-offline"]) {
+      assert.ok(has(evidence.denied, denied), "missing denial for " + denied);
+      assert.ok(!has(evidence.visits, denied), "denied request reached destination");
+    }
+    assert.ok(evidence.visits.every(([id, url]) => id === "a" && new URL(url).origin === fixture));
+    const sorted = list => list.map(entry => JSON.stringify(entry)).sort();
+    assert.deepEqual(sorted(evidence.visits), sorted(evidence.forwarded), "unpaired policy/destination receipts");
     assert.equal((await cdp("Target.closeTarget", { targetId })).success, true);
   } finally {
     socket.close();
