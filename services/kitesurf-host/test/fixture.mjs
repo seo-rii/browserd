@@ -73,38 +73,42 @@ export class Policy extends WorkerEntrypoint {
     if (!["a", "b", "slow", "reader"].includes(ticket)) return null;
     if (spent.has(ticket)) return null;
     spent.add(ticket);
-    const id = ticket === "reader" ? "worker-reader-lease" : ticket;
-    const grant = { id, generation: String(nextGeneration++), expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
-    if (ticket === "reader") grant.instanceId = "70b082bb-5f1a-4f38-a6e9-93829343a730";
+    const id = ticket === "reader" ? "fixture-private-egress-capability" : ticket;
+    const grant = { id, leaseId: ticket, generation: String(nextGeneration++), expiresAt: Date.now() + (ticket === "slow" ? 250 : 60_000) };
+    if (ticket === "reader") {
+      grant.leaseId = "worker-reader-lease";
+      grant.instanceId = "70b082bb-5f1a-4f38-a6e9-93829343a730";
+    }
     leases.set(id, { grant, active: true });
     return grant;
   }
 
   fixtureReadActive(id, instance, generation) {
     const entry = leases.get(id);
-    return id === "worker-reader-lease" && entry?.active === true && entry.grant.instanceId === instance &&
+    return entry?.active === true && entry.grant.leaseId === "worker-reader-lease" && entry.grant.instanceId === instance &&
       entry.grant.generation === generation && Date.now() < entry.grant.expiresAt;
   }
 
   async forward(id, generation, request, deadline) {
     if (id === "slow") await scheduler.wait(400);
     const recordForLease = leases.get(id);
+    const receiptId = recordForLease?.grant.leaseId ?? "unassigned";
     if (!recordForLease?.active || generation !== recordForLease.grant.generation ||
         !Number.isSafeInteger(deadline) || Date.now() >= deadline || Date.now() >= recordForLease.grant.expiresAt ||
         new URL(request.url).origin !== allowedOrigin ||
         request.url.endsWith("/policy-offline") || request.redirect !== "manual") {
-      record(denied, id, request.url);
+      record(denied, receiptId, request.url);
       throw new Error("fixture policy denied");
     }
-    record(forwarded, id, request.url);
-    return this.ctx.exports.Destination.receive(id, request);
+    record(forwarded, receiptId, request.url);
+    return this.ctx.exports.Destination.receive(receiptId, request);
   }
 
   endConnection(id, generation, connectionId) {
     const recordForLease = leases.get(id);
     if (!recordForLease || recordForLease.grant.generation !== generation || !recordForLease.active) return;
     recordForLease.active = false;
-    record(ended, id, connectionId);
+    record(ended, recordForLease.grant.leaseId, connectionId);
   }
 
   observations() {

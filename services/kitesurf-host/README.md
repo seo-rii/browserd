@@ -41,6 +41,17 @@ The host gives the engine a loopback `SessionEgress` service binding through `En
 
 The included policy service is an in-memory, loopback fixture. Production requires the browserd lease and egress bridge, verified isolation and cleanup evidence. The fixture exercises host boundaries and cannot establish Chromium parity, client-disconnect cleanup or safe production DNS handling. Browserd routing and capabilities require separate qualification.
 
+## Worker read qualification
+
+The local `KitesurfReadFixtureFactory` accepts one preassigned tenant, session, ownership fence and host lease. It opens the operator fixture at `https://fixture.browserd.test/worker-read` during preparation. After the worker's typed approval callback, the host reads URL, title or bounded document-element HTML from the pinned main document. Navigation, a different attached session, lease expiry or a retired pin rejects the read. The inspection response carries the public resource identifier `leaseId`. The host keeps the private `id` credential inside its policy binding and redacts status-service errors. The worker's tenant admission gate still rejects Kitesurf.
+
+Run the host guard tests with `node --test services/kitesurf-host/test/read-fixture.test.mjs`. To exercise the worker router against the pinned engine, start a fresh fixture with the existing `serve` command, then run the following on the same machine. The fixture grants its local `reader` ticket once per process.
+
+```sh
+BROWSERD_KITESURF_READ_ENDPOINT=127.0.0.1:8787 \
+  cargo test --locked -p browser-worker --test kitesurf_read_fixture -- --ignored
+```
+
 ## Production lifecycle gate
 
 The host forwards the public embed `session_end` event to the private policy service as
@@ -57,14 +68,3 @@ factory. A production host must identify the exact lease and generation and prov
 reclamation, or keep the tenant's capacity charged while cleanup is unresolved.
 Exercise close-response loss and delayed retirement with the same lease before
 allowing a read-only tenant session. [Kitesurf session disposal](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/connection.ts#L408-L470), [isolate retirement](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/packages/engine/src/cdp/page-script-generation.ts#L53-L66), [browserd route closure](https://github.com/seo-rii/browserd/blob/91543171528958136617a7f0814342b9963bd9fe/bins/browser-worker/src/session_shard_router.rs).
-
-### Worker read qualification
-
-The local `KitesurfReadFixtureFactory` accepts one preassigned tenant, session, ownership fence and host lease. It opens the operator fixture at `https://fixture.browserd.test/worker-read` during preparation. After the worker's typed approval callback, the host reads URL, title or bounded document-element HTML from the pinned main document. Navigation, a different attached session, lease expiry or a retired pin rejects the read. The worker's tenant admission gate still rejects Kitesurf.
-
-Run the host guard tests with `node --test services/kitesurf-host/test/read-fixture.test.mjs`. To exercise the worker router against the pinned engine, start a fresh fixture with the existing `serve` command, then run the following on the same machine. The fixture grants its local `reader` ticket once per process.
-
-```sh
-BROWSERD_KITESURF_READ_ENDPOINT=127.0.0.1:8787 \
-  cargo test --locked -p browser-worker --test kitesurf_read_fixture -- --ignored
-```

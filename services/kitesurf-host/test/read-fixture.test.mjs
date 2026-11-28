@@ -3,13 +3,13 @@ import test from "node:test";
 import { fixtureReader, READ_FIXTURE } from "../read-fixture.mjs";
 
 function setup() {
-  const lease = { id: "private-lease", generation: "9", instanceId: "host", expiresAt: Date.now() + 60_000 };
+  const lease = { id: "private-egress-credential", leaseId: "unprivileged-lease-id", generation: "9", instanceId: "host", expiresAt: Date.now() + 60_000 };
   const target = { type: "page", sessions: new Set(["attached"]), loaderId: "initial", url: READ_FIXTURE,
     navigateGeneration: 7, nextNavigationHistoryId: 4, navigationHistoryIndex: 2 };
   const page = { isLive: () => true, call: { getPageState: async () => ({ href: READ_FIXTURE, title: "fixture" }) } };
   const ctx = { browser: { targets: new Map([["target", target]]) } };
   let active = true;
-  const reader = fixtureReader(() => ({ isLive: () => true, pin: () => page }), () => lease, "engine", "profile", async () => active);
+  const reader = fixtureReader(() => ({ isLive: () => true, pin: () => page }), () => lease, "engine", "profile", async scope => { if (!active) throw new Error(scope.id); return true; });
   const request = (method, params = {}, sessionId = "attached") => reader(ctx, {
     method: "Kitesurf." + method + "BrowserdFixture", sessionId, params: { targetId: "target", loaderId: "initial", ...params },
   });
@@ -59,5 +59,22 @@ test("document HTML is bounded and short streams produce no result", async () =>
       return { byteLength: size, outerHTMLUtf8: new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array([1])); controller.close(); } }) };
     };
     await assert.rejects(s.request("read", { token, field: "html" }));
+  }
+});
+
+
+test("CDP exposes only the public resource id and redacts status-service failures", async () => {
+  const s = setup();
+  const inspected = await s.request("inspect");
+  assert.equal(inspected.result.leaseId, s.lease.leaseId);
+  assert.ok(!JSON.stringify(inspected).includes(s.lease.id));
+  const read = await s.request("read", { token: inspected.result.token, field: "title" });
+  assert.ok(!JSON.stringify(read).includes(s.lease.id));
+  s.revoke();
+  await assert.rejects(s.request("inspect"), e => !e.message.includes(s.lease.id));
+  for (const publicId of [undefined, s.lease.id, "", "invalid/identifier"]) {
+    const bad = setup();
+    bad.lease.leaseId = publicId;
+    await assert.rejects(bad.request("inspect"), e => !e.message.includes(bad.lease.id));
   }
 });

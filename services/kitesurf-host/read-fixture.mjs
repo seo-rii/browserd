@@ -1,4 +1,6 @@
 // Only the single operator-owned document can acquire a read capability on this connection.
+import { validGeneration } from "./hooks.mjs";
+
 export const READ_FIXTURE = "https://fixture.browserd.test/worker-read";
 
 async function documentHtml(page) {
@@ -34,10 +36,20 @@ export function fixtureReader(sessionOf, lease, revision, profile, active) {
     const inspect = req.method === "Kitesurf.inspectBrowserdFixture";
     if (!inspect && req.method !== "Kitesurf.readBrowserdFixture") return { handled: false };
     const scope = lease();
-    if (!scope || Date.now() >= scope.expiresAt || typeof scope.generation !== "string" || typeof scope.instanceId !== "string") {
+    if (!scope || Date.now() >= scope.expiresAt || !validGeneration(scope.generation) ||
+        typeof scope.leaseId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(scope.leaseId) ||
+        scope.leaseId === scope.id || typeof scope.instanceId !== "string") {
       throw new Error("fixture lease unavailable");
     }
-    if (await active(scope) !== true) throw new Error("fixture lease revoked");
+    // The status binding alone receives the network capability. Never relay its errors
+    // to the CDP caller; a dependency may include private request context in an error.
+    async function requireActive() {
+      try {
+        if (await active(scope) === true) return;
+      } catch {}
+      throw new Error("fixture lease revoked or unavailable");
+    }
+    await requireActive();
     const { targetId, loaderId, token, field } = req.params ?? {};
     const target = ctx.browser.targets.get(targetId);
     const current = () => ctx.browser.targets.get(targetId) === target && target?.type === "page" &&
@@ -61,13 +73,14 @@ export function fixtureReader(sessionOf, lease, revision, profile, active) {
       binding.revision === target.nextNavigationHistoryId && binding.index === target.navigationHistoryIndex &&
       binding.page.isLive();
     if (!valid()) throw new Error("fixture document replaced");
-    if (inspect) return { handled: true, result: { token: binding.token, lease: scope.id,
+    if (inspect) return { handled: true, result: { token: binding.token, leaseId: scope.leaseId,
       generation: scope.generation, instance: scope.instanceId, engine: revision, profile, epoch: binding.epoch, revision: binding.revision } };
     if (token !== binding.token || !["url", "title", "html"].includes(field)) throw new Error("invalid fixture read");
     const state = await binding.page.call.getPageState({});
     if (!valid() || state.href !== READ_FIXTURE) throw new Error("fixture URL changed");
     const value = field === "html" ? await documentHtml(binding.page) : field === "url" ? state.href : state.title;
-    if (await active(scope) !== true || !valid() || typeof value !== "string" || value.length > 65536) throw new Error("invalid fixture result");
+    await requireActive();
+    if (!valid() || typeof value !== "string" || value.length > 65536) throw new Error("invalid fixture result");
     return { handled: true, result: { [field]: value } };
   };
 }
