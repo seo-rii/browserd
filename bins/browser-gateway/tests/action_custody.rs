@@ -92,6 +92,7 @@ impl GatewayWorkerClient for CustodyWorker {
             .expect("custody recovery never creates a browser session");
         self.calls.lock().unwrap().push("create");
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: session,
@@ -122,6 +123,7 @@ impl GatewayWorkerClient for CustodyWorker {
                     WorkerSessionOwnershipReceipt {
                         worker_id: self.id.clone(),
                         session: WorkerSessionReceipt {
+                            backend: browserd_core::SessionBackend::Chromium,
                             fence,
                             lifecycle: WorkerSessionLifecycle::Ready,
                             primary_page_id: PageId::new(),

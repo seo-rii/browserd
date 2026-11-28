@@ -242,6 +242,17 @@ impl ProvisionedSessionShard {
         }
     }
 
+    fn receipt(&self) -> CreatedSessionContext {
+        CreatedSessionContext {
+            backend: match self.engine_instance {
+                Some(EngineInstance::Kitesurf { .. }) => browserd_core::SessionBackend::Kitesurf,
+                Some(EngineInstance::Chromium(_)) | None => browserd_core::SessionBackend::Chromium,
+            },
+            primary_page_id: self.primary_page_id.clone(),
+            effective_isolation: self.effective_isolation,
+        }
+    }
+
     pub(crate) fn lifecycle(&self) -> Arc<dyn SessionShardLifecycle> {
         Arc::clone(&self.lifecycle)
     }
@@ -606,10 +617,7 @@ where
                         .map_err(|_| DependencyError::Unavailable)?;
                 }
                 EntryState::Active { shard, .. } => {
-                    return Ok(CreatedSessionContext {
-                        primary_page_id: shard.primary_page_id.clone(),
-                        effective_isolation: shard.effective_isolation,
-                    });
+                    return Ok(shard.receipt());
                 }
                 EntryState::CreateFailed(error) | EntryState::CloseFailed { error, .. } => {
                     return Err(*error);
@@ -625,10 +633,7 @@ where
         entry: &Arc<SessionEntry>,
         shard: ProvisionedSessionShard,
     ) -> Result<CreatedSessionContext, DependencyError> {
-        let receipt = CreatedSessionContext {
-            primary_page_id: shard.primary_page_id.clone(),
-            effective_isolation: shard.effective_isolation,
-        };
+        let receipt = shard.receipt();
         let mut state = entry
             .state
             .lock()

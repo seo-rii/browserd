@@ -42,6 +42,7 @@ impl ChromiumDriver for AdmissionDriver {
             return Err(DependencyError::OutcomeUncertain);
         }
         Ok(CreatedSessionContext {
+            backend: browserd_core::SessionBackend::Chromium,
             primary_page_id: self.inner.create_context_owned_with_options(
                 tenant,
                 session,

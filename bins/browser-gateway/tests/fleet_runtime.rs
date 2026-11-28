@@ -135,6 +135,7 @@ impl Peer {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence: fence.clone(),
             lifecycle: WorkerSessionLifecycle::Ready,
             primary_page_id: created.primary_page_id.clone(),
@@ -235,6 +236,7 @@ impl GatewayWorkerClient for Peer {
                     self.commits.fetch_add(1, Ordering::SeqCst);
                     let r = &token.request.request;
                     row.session = Some(WorkerCreateSessionReceipt {
+                        backend: browserd_core::SessionBackend::Chromium,
                         operation_id: r.operation_id.clone(),
                         tenant_id: r.tenant_id.clone(),
                         session_id: SessionId::new(),

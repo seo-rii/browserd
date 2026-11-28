@@ -187,6 +187,7 @@ impl RuntimeApiBackend for RecordingRuntime {
         assert_ne!(dispatch.downstream_dedupe_key().as_bytes(), [0; 32]);
         assert_ne!(dispatch.canonical_request_hash(), &[0; 32]);
         RuntimeCreateResult::Succeeded(SessionResource {
+            backend: browserd_core::SessionBackend::Chromium,
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: 1,
@@ -205,6 +206,7 @@ impl RuntimeApiBackend for RecordingRuntime {
         match request {
             ApiRequest::GetSession(session_id) => {
                 Ok(ApiResponse::Session(ApiEnvelope::new(SessionResource {
+                    backend: browserd_core::SessionBackend::Chromium,
                     id: session_id,
                     lifecycle: SessionLifecycle::Ready,
                     incarnation: 1,
@@ -385,6 +387,7 @@ fn an_inflight_create_does_not_block_or_redispatch_an_identical_retry() -> Resul
                     ApiError::new(ErrorCode::Internal, "test create release failed")
                 })?;
                 Ok(SessionResource {
+                    backend: browserd_core::SessionBackend::Chromium,
                     id: SessionId::new(),
                     lifecycle: SessionLifecycle::Ready,
                     incarnation: 1,

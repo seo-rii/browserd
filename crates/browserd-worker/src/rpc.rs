@@ -504,6 +504,12 @@ pub struct WorkerViewport {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSessionOptionsV1 {
+    #[serde(
+        default,
+        deserialize_with = "browserd_core::SessionBackend::deserialize_request",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backend: Option<browserd_core::SessionBackend>,
     pub workload_class_hint: String,
     pub viewport: WorkerViewport,
     pub locale: String,
@@ -520,6 +526,15 @@ pub struct WorkerSessionOptionsV1 {
 }
 
 impl WorkerSessionOptionsV1 {
+    #[must_use]
+    pub const fn wire_version(backend: Option<browserd_core::SessionBackend>) -> u16 {
+        if backend.is_some() {
+            2
+        } else {
+            WORKER_SESSION_OPTIONS_VERSION
+        }
+    }
+
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let metadata_bytes = self
@@ -584,23 +599,9 @@ impl WorkerSessionOptionsV1 {
 
     #[must_use]
     pub fn canonical_request_hash(&self, requested_isolation: WorkerIsolationProfile) -> [u8; 32] {
-        let request = serde_json::json!({
-            "isolation": requested_isolation,
-            "workload_class_hint": self.workload_class_hint,
-            "viewport": self.viewport,
-            "locale": self.locale,
-            "timezone": self.timezone,
-            "user_agent": self.user_agent,
-            "network_policy_id": self.network_policy_id,
-            "network_class": self.network_class,
-            "checkpoint_ref": self.checkpoint_ref,
-            "dialog_policy": self.dialog_policy,
-            "feature_profile": self.feature_profile,
-            "ttl_seconds": self.ttl_seconds,
-            "idle_timeout_seconds": self.idle_timeout_seconds,
-            "metadata": self.metadata,
-        });
-        *CreateCanonicalRequestHash::from_json(&request).as_bytes()
+        let mut request = serde_json::json!(self);
+        request["isolation"] = serde_json::json!(requested_isolation);
+        *CreateCanonicalRequestHash::from_session_create(&request).as_bytes()
     }
 }
 
@@ -647,7 +648,7 @@ impl WorkerCreateSessionRequest {
             && self.expected_worker_epoch != 0
             && self.placement_version != 0
             && self.session_incarnation != 0
-            && self.options_version == WORKER_SESSION_OPTIONS_VERSION
+            && self.options_version == WorkerSessionOptionsV1::wire_version(self.options.backend)
             && self.options.is_valid()
             && self.canonical_request_hash
                 == self
@@ -659,6 +660,11 @@ impl WorkerCreateSessionRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerCreateSessionReceipt {
+    #[serde(
+        default,
+        skip_serializing_if = "browserd_core::SessionBackend::is_chromium"
+    )]
+    pub backend: browserd_core::SessionBackend,
     pub operation_id: OperationId,
     pub tenant_id: TenantId,
     pub session_id: SessionId,
@@ -700,6 +706,11 @@ pub enum WorkerSessionLifecycle {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSessionReceipt {
+    #[serde(
+        default,
+        skip_serializing_if = "browserd_core::SessionBackend::is_chromium"
+    )]
+    pub backend: browserd_core::SessionBackend,
     pub fence: WorkerSessionFence,
     pub lifecycle: WorkerSessionLifecycle,
     pub primary_page_id: PageId,
@@ -1870,6 +1881,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
             ));
         }
         Ok(WorkerSessionReceipt {
+            backend: session.backend,
             fence: fence.clone(),
             lifecycle: session_lifecycle(lifecycle),
             primary_page_id: session.primary_page_id.clone(),
@@ -1911,6 +1923,17 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                     "create operation binding conflicts with an existing request",
                 ))
             };
+        }
+        if !request
+            .options
+            .backend
+            .unwrap_or_default()
+            .admits_new_sessions()
+        {
+            return Err(WorkerRpcFailure::new(
+                WorkerRpcFailureCode::InvalidRequest,
+                "requested session backend is unqualified",
+            ));
         }
         if bindings.len() >= self.operation_binding_capacity {
             return Err(WorkerRpcFailure::new(
@@ -2302,6 +2325,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                     ));
                 }
                 let receipt = WorkerCreateSessionReceipt {
+                    backend: outcome.backend,
                     operation_id: request.operation_id,
                     tenant_id,
                     session_id: outcome.session_id,

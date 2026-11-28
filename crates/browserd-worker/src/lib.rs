@@ -212,6 +212,7 @@ pub enum DependencyError {
 /// The actual placement returned by the trusted context factory, fixed for this session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreatedSessionContext {
+    pub backend: browserd_core::SessionBackend,
     pub primary_page_id: PageId,
     pub effective_isolation: WorkerIsolationProfile,
 }
@@ -614,6 +615,7 @@ pub trait BrowserDriver: Send + Sync + 'static {
             None => self.create_context_owned(tenant_id, session_id, fence)?,
         };
         Ok(CreatedSessionContext {
+            backend: browserd_core::SessionBackend::Chromium,
             primary_page_id,
             effective_isolation,
         })
@@ -1125,6 +1127,7 @@ pub struct CreateSessionCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateSessionOutcome {
+    pub backend: browserd_core::SessionBackend,
     pub operation_id: OperationId,
     pub session_id: SessionId,
     pub primary_page_id: PageId,
@@ -1823,6 +1826,7 @@ type ActionIdempotencyRecord = (
 );
 
 struct SessionState {
+    backend: browserd_core::SessionBackend,
     tenant_id: TenantId,
     effective_isolation: WorkerIsolationProfile,
     /// Effective feature profile fixed at session creation from the trusted create options.
@@ -2422,6 +2426,13 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             }
 
             let operation_id = claim.operation_id().clone();
+            if options.is_some_and(|opts| !opts.backend.unwrap_or_default().admits_new_sessions()) {
+                worker.create_operations.insert(
+                    operation_id,
+                    CreateOperationResult::Failed(WorkerError::InvalidConfiguration),
+                );
+                return Err(WorkerError::InvalidConfiguration);
+            }
             // One scan tallies both the global occupied slots and this tenant's retained sessions
             // (any lifecycle, so terminal-not-yet-reclaimed entries count toward its bound).
             let mut tenant_retained = 0usize;
@@ -2648,7 +2659,11 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                     };
                 }
             };
-            if !requested.satisfied_by(context.effective_isolation)
+            if options
+                .and_then(|options| options.backend)
+                .unwrap_or_default()
+                != context.backend
+                || !requested.satisfied_by(context.effective_isolation)
                 || self
                     .runtime_verify_create(&command.tenant_id, options, context.effective_isolation)
                     .is_err()
@@ -2752,6 +2767,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             let executor = Arc::new(SessionExecutor {
                 viewer: Mutex::new(None),
                 state: Mutex::new(SessionState {
+                    backend: context.backend,
                     tenant_id: command.tenant_id,
                     effective_isolation,
                     feature_profile,
@@ -2783,6 +2799,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             });
             Ok((
                 CreateSessionOutcome {
+                    backend: context.backend,
                     operation_id: operation_id.clone(),
                     session_id,
                     primary_page_id,

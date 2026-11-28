@@ -39,6 +39,7 @@ impl GatewayWorkerClient for ViewerWorker {
         request: WorkerCreateSessionRequest,
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: SessionId::new(),
@@ -65,6 +66,7 @@ impl GatewayWorkerClient for ViewerWorker {
             WorkerRpcRequest::GetSession { fence } => {
                 return Ok(WorkerRpcResponse::Session(
                     browserd_worker::WorkerSessionReceipt {
+                        backend: browserd_core::SessionBackend::Chromium,
                         fence,
                         lifecycle: browserd_worker::WorkerSessionLifecycle::Ready,
                         primary_page_id: self.page_id.clone(),

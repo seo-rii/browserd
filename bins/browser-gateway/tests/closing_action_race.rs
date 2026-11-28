@@ -113,6 +113,7 @@ impl GatewayWorkerClient for BlockingCloseWorker {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),
@@ -143,6 +144,7 @@ impl GatewayWorkerClient for BlockingCloseWorker {
                 WorkerSessionOwnershipReceipt {
                     worker_id,
                     session: WorkerSessionReceipt {
+                        backend: browserd_core::SessionBackend::Chromium,
                         fence,
                         lifecycle: if self.closed.load(Ordering::Acquire) {
                             WorkerSessionLifecycle::Closed
@@ -160,6 +162,7 @@ impl GatewayWorkerClient for BlockingCloseWorker {
         self.close_gate.wait()?;
         self.closed.store(true, Ordering::Release);
         Ok(WorkerRpcResponse::SessionClosed(WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence,
             lifecycle: WorkerSessionLifecycle::Closed,
             primary_page_id: self.page_id.clone(),

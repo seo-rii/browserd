@@ -70,14 +70,13 @@ use browserd_core::{
 };
 use browserd_http::{AuthenticationError, Authenticator, Readiness};
 use browserd_worker::{
-    PendingWorkerRpc, WORKER_SESSION_OPTIONS_VERSION, WorkerActionCommand,
-    WorkerActionExecutionTimeout, WorkerActionReceipt, WorkerApprovalDecision,
-    WorkerApprovalReceipt, WorkerApprovalState, WorkerArtifactReceipt, WorkerArtifactSource,
-    WorkerArtifactState, WorkerCreateSessionReceipt, WorkerCreateSessionRequest,
-    WorkerIsolationProfile, WorkerNavigateWaitUntil, WorkerPageReceipt, WorkerRpcBlockingClient,
-    WorkerRpcCompletionError, WorkerRpcEnqueueError, WorkerRpcError, WorkerRpcFailureCode,
-    WorkerRpcRequest, WorkerRpcResponse, WorkerSessionFence, WorkerSessionLifecycle,
-    WorkerSessionOptionsV1, WorkerViewport, WorkerWaitCondition,
+    PendingWorkerRpc, WorkerActionCommand, WorkerActionExecutionTimeout, WorkerActionReceipt,
+    WorkerApprovalDecision, WorkerApprovalReceipt, WorkerApprovalState, WorkerArtifactReceipt,
+    WorkerArtifactSource, WorkerArtifactState, WorkerCreateSessionReceipt,
+    WorkerCreateSessionRequest, WorkerIsolationProfile, WorkerNavigateWaitUntil, WorkerPageReceipt,
+    WorkerRpcBlockingClient, WorkerRpcCompletionError, WorkerRpcEnqueueError, WorkerRpcError,
+    WorkerRpcFailureCode, WorkerRpcRequest, WorkerRpcResponse, WorkerSessionFence,
+    WorkerSessionLifecycle, WorkerSessionOptionsV1, WorkerViewport, WorkerWaitCondition,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jsonwebtoken::Algorithm;
@@ -2657,8 +2656,9 @@ where
                 IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
                 IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
             },
-            options_version: WORKER_SESSION_OPTIONS_VERSION,
+            options_version: WorkerSessionOptionsV1::wire_version(request.backend),
             options: WorkerSessionOptionsV1 {
+                backend: request.backend,
                 workload_class_hint: request.workload_class_hint.clone(),
                 viewport: WorkerViewport {
                     width: request.viewport.width,
@@ -2704,7 +2704,8 @@ where
                 };
             }
         };
-        if receipt.operation_id != *dispatch.operation_id()
+        if receipt.backend != request.backend.unwrap_or_default()
+            || receipt.operation_id != *dispatch.operation_id()
             || receipt.tenant_id != *authority.tenant_id()
             || receipt.worker_epoch != self.placement.worker_epoch
             || receipt.placement_version != self.placement.placement_version
@@ -2737,6 +2738,7 @@ where
             );
         }
         let mut resource = SessionResource {
+            backend: receipt.backend,
             id: receipt.session_id.clone(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: receipt.session_incarnation,
@@ -2904,7 +2906,7 @@ where
                         ));
                     }
                 };
-                if receipt.fence != record.fence {
+                if receipt.fence != record.fence || receipt.backend != record.resource.backend {
                     return Err(ApiError::new(
                         ErrorCode::PlacementMismatch,
                         "worker returned a mismatched session fence",
@@ -3044,7 +3046,7 @@ where
                         ));
                     }
                 };
-                if receipt.fence != record.fence {
+                if receipt.fence != record.fence || receipt.backend != record.resource.backend {
                     return Err(ApiError::new(
                         ErrorCode::PlacementMismatch,
                         "worker returned a mismatched close fence",

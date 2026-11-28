@@ -67,7 +67,8 @@ class ClientTests(unittest.TestCase):
         responses = [response(200, wire(name)) for name in ["operation_queued", "operation_queued", "operation_queued", "sessions", "session", "session", "ownership", "ownership", "pages", "page", "page_deleted", "page", "action_queued", "action_queued", "action_queued", "action_queued", "event_page", "viewer_ticket", "artifact", "artifact", "artifact_download", "approvals", "approval", "approval"]]
         transport = ScriptedTransport(responses)
         client = BrowserdClient("https://api.example/", token="secret", transport=transport)
-        client.create_session({}, idempotency_key="idem-session", wait_ms=500)
+        client.create_session({"backend": "chromium"}, idempotency_key="idem-session", wait_ms=500)
+        self.assertEqual(json.loads(transport.calls[-1][3]), {"backend": "chromium"})
         client.get_operation("op/a")
         client.cancel_operation("op/a")
         client.list_sessions(lifecycle="ready", limit=50, page_token="next token")
