@@ -96,13 +96,33 @@ fn open_kitesurf_runtime() -> Result<browser_worker::KitesurfRuntime, String> {
             browser_worker::KitesurfCredential::Bearer(&secret)
         }
     };
-    browser_worker::KitesurfRuntime::new(&workerd, &config, broker, credential).map_err(|err| {
-        format!(
-            "Kitesurf runtime unavailable (workerd {}, bundle {}): {err}",
-            workerd.display(),
-            config.display()
-        )
-    })
+    let runtime = browser_worker::KitesurfRuntime::new(&workerd, &config, broker, credential)
+        .map_err(|err| {
+            format!(
+                "Kitesurf runtime unavailable (workerd {}, bundle {}): {err}",
+                workerd.display(),
+                config.display()
+            )
+        })?;
+    let cgroup=env::var_os("BROWSERD_KITESURF_CGROUP_ROOT").map(PathBuf::from)
+        .ok_or("provide a delegated BROWSERD_KITESURF_CGROUP_ROOT or start the browser-worker systemd unit")?;
+    fn limit<T: std::str::FromStr>(name: &str) -> Result<T, String> {
+        env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("invalid or missing {name}"))
+    }
+    let limits = browserd_sandbox::CgroupLimits::new(
+        limit("BROWSERD_SANDBOX_MEMORY_MAX_BYTES")?,
+        limit("BROWSERD_SANDBOX_MEMORY_HIGH_BYTES")?,
+        limit("BROWSERD_SANDBOX_PIDS_MAX")?,
+        limit("BROWSERD_SANDBOX_CPU_QUOTA")?,
+        limit("BROWSERD_SANDBOX_CPU_PERIOD")?,
+    )
+    .map_err(|_| "invalid Kitesurf process resource limits")?;
+    runtime
+        .with_resource_limits(&cgroup, limits)
+        .map_err(|e| format!("Kitesurf cgroup delegation unavailable: {e}"))
 }
 
 fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {

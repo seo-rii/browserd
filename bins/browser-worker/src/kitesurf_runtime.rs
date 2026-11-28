@@ -14,6 +14,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+mod cgroup;
+use cgroup::{Cgroups, Group};
+
 use browserd_backend_kitesurf::KitesurfPage;
 use browserd_core::{
     EgressFence, EngineInstance, LaunchGeneration, OwnerFence, RouteGeneration, SessionId,
@@ -42,6 +45,7 @@ pub enum KitesurfCredential<'a> {
 #[derive(Clone)]
 pub struct KitesurfRuntime {
     launcher: mpsc::SyncSender<Launch>,
+    cgroups: Option<Arc<Cgroups>>,
     broker: SocketAddr,
     client: reqwest::Client,
     bearer: String,
@@ -121,16 +125,27 @@ impl KitesurfRuntime {
                         &config,
                         request.directory,
                         request.relay,
+                        request.group,
                     );
                     let _ = request.reply.send(result);
                 }
             })?;
         Ok(Self {
             launcher,
+            cgroups: None,
             broker,
             client,
             bearer,
         })
+    }
+
+    pub fn with_resource_limits(
+        mut self,
+        root: &Path,
+        limits: browserd_sandbox::CgroupLimits,
+    ) -> io::Result<Self> {
+        self.cgroups = Some(Cgroups::open(root, limits)?);
+        Ok(self)
     }
 
     async fn post(&self, suffix: &str, body: &Value) -> Result<reqwest::Response, DependencyError> {
@@ -214,6 +229,12 @@ impl KitesurfRuntime {
             .tempdir()
             .map_err(|_| DependencyError::Unavailable)?;
         let socket = directory.path().join("engine.sock");
+        let group = self
+            .cgroups
+            .as_ref()
+            .map(|root| root.create(lease.scope.instance_id))
+            .transpose()
+            .map_err(|_| DependencyError::Unavailable)?;
         let relay = runtime
             .block_on(start_relay(&directory, self.broker))
             .map_err(|_| DependencyError::Unavailable)?;
@@ -222,6 +243,7 @@ impl KitesurfRuntime {
             directory,
             relay,
             reply,
+            group,
         }) {
             let request = match error {
                 mpsc::TrySendError::Full(r) | mpsc::TrySendError::Disconnected(r) => r,
@@ -330,12 +352,14 @@ async fn start_relay(
 }
 
 struct Launch {
+    group: Option<Group>,
     directory: tempfile::TempDir,
     relay: JoinHandle<()>,
     reply: mpsc::SyncSender<io::Result<EngineProcess>>,
 }
 
 struct EngineProcess {
+    group: Option<Group>,
     launcher: Child,
     engine: OwnedFd,
     relay: JoinHandle<()>,
@@ -348,10 +372,12 @@ impl EngineProcess {
         config: &Path,
         directory: tempfile::TempDir,
         relay: JoinHandle<()>,
+        group: Option<Group>,
     ) -> io::Result<Self> {
-        let result = Self::launch(executable, config, &directory);
+        let result = Self::launch(executable, config, &directory, group.as_ref());
         match result {
             Ok((launcher, engine)) => Ok(Self {
+                group,
                 launcher,
                 engine,
                 relay,
@@ -368,6 +394,7 @@ impl EngineProcess {
         executable: &Path,
         config: &Path,
         directory: &tempfile::TempDir,
+        group: Option<&Group>,
     ) -> io::Result<(Child, OwnedFd)> {
         let (info, writer) = StdUnixStream::pair()?;
         info.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -377,7 +404,20 @@ impl EngineProcess {
         let file = config
             .file_name()
             .ok_or_else(|| io::Error::other("missing bundle config"))?;
-        let mut command = Command::new("/usr/bin/bwrap");
+        // The trusted child moves *itself* while alive, before it forks or runs workerd.
+        // This avoids assigning a recycled numeric PID or charging the worker's cgroup.
+        let mut command = if let Some(group) = group {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-ec",
+                r#"printf '%s\n' "$$" > "$1/cgroup.procs"; shift; exec /usr/bin/bwrap "$@""#,
+                "browserd-kitesurf",
+            ])
+            .arg(group.path());
+            cmd
+        } else {
+            Command::new("/usr/bin/bwrap")
+        };
         command.env_clear().args([
             "--unshare-all",
             "--unshare-user",
@@ -484,6 +524,9 @@ impl EngineProcess {
 
     fn stop(&mut self) -> io::Result<()> {
         self.relay.abort();
+        if let Some(group) = &self.group {
+            group.retire()?;
+        }
         match pidfd_send_signal(&self.engine, Signal::KILL) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => {}
             Err(err) => return Err(err.into()),
@@ -623,6 +666,15 @@ impl SessionShardLifecycle for SessionLease {
     ) -> Result<Option<KitesurfReclamationReceipt>, DependencyError> {
         if !self.reaped()? {
             return Ok(None);
+        }
+        if let Some(group) = self
+            .process
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?
+            .as_ref()
+            .and_then(|p| p.group.as_ref())
+        {
+            group.retire().map_err(|_| DependencyError::Unavailable)?;
         }
         self.revoke()?;
         Ok(Some(self.scope.clone()))
