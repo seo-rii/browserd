@@ -29,9 +29,9 @@ pub use placement::{
     LeaseConfig, LeaseConfigError, Placement, PlacementFence, PlacementFenceError,
 };
 pub use prepared::{
-    EgressFence, LaunchGeneration, OwnerFence, PreparedShardLifecycle, PreparedShardState,
-    PreparedShardTransition, PreparedShardTransitionError, RouteGeneration, SessionIncarnation,
-    ShardFence, TransitionOutcome, WorkerEpoch,
+    EgressFence, EngineInstance, LaunchGeneration, OwnerFence, PreparedShardLifecycle,
+    PreparedShardState, PreparedShardTransition, PreparedShardTransitionError, RouteGeneration,
+    SessionIncarnation, ShardFence, TransitionOutcome, WorkerEpoch,
 };
 pub use resources::{
     ActionLimits, ActionResourceClass, ArtifactLimits, MemoryLimits, MemoryThreshold,

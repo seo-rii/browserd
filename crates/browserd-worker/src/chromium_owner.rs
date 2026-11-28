@@ -2198,6 +2198,7 @@ struct ChromiumOwnerActor<D> {
     admission_clock: Instant,
     next_target_incarnation: u64,
     next_snapshot_id: u64,
+    node_engine: Arc<browserd_core::EngineInstance>,
     node_store: NodeHandleStore,
     frames: frames::FrameRegistry,
     active_frame_guard: Option<frames::FrameGuard>,
@@ -2244,6 +2245,9 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             driver,
             ingress: context.ingress,
             mailbox: context.mailbox,
+            node_engine: Arc::new(browserd_core::EngineInstance::Chromium(
+                context.shard_fence.clone(),
+            )),
             shard_fence: context.shard_fence,
             process_profile: context.process_profile,
             egress_proxy_binding: context.egress_proxy_binding,
