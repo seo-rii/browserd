@@ -2250,7 +2250,6 @@ mod tests {
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use browserd_core::{LaunchGeneration, OwnerFence, ShardId, WorkerEpoch, WorkerId};
@@ -2385,26 +2384,18 @@ mod tests {
             journal.records(),
             Err(PreparedShardJournalError::StorageUncertain)
         ));
-        // A concurrent fork can retain the locked open file description until exec.
-        // Keep a duplicate in a child blocked on an empty pipe to exercise that interval.
-        let mut child = Command::new("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(
-                journal
-                    ._writer_lock
-                    .try_clone()
-                    .expect("duplicate writer lock"),
-            )
-            .spawn()
-            .expect("start child holding the writer lock");
+        // A fork can retain the same locked open file description until exec.
+        // Model that lifetime without inheriting other libtests' descriptors.
+        let inherited_lock = journal
+            ._writer_lock
+            .try_clone()
+            .expect("duplicate writer lock");
         drop(journal);
-        let while_child_holds_lock = FilePreparedShardJournal::open(directory.path());
-        // wait closes the child's stdin, so cat writes no bytes and exits.
-        assert!(child.wait().expect("reap lock holder").success());
         assert!(matches!(
-            while_child_holds_lock,
+            FilePreparedShardJournal::open(directory.path()),
             Err(PreparedShardJournalError::WriterAlreadyActive)
         ));
+        drop(inherited_lock);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let reopened = loop {
