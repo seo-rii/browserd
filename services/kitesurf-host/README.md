@@ -20,7 +20,7 @@ Copy the whole output directory to the worker host. It contains the pinned worke
 | `BROWSERD_KITESURF_WORKERD` | `$KITESURF_OUTPUT/workerd` |
 | `BROWSERD_KITESURF_CONFIG` | `$KITESURF_OUTPUT/host/runtime.capnp` |
 | `BROWSERD_KITESURF_BROKER` | Loopback address and port of the browser-egressd control listener |
-| `BROWSERD_KITESURF_TOKEN_FILE` | Private file containing the worker bearer accepted by that listener |
+| `BROWSERD_KITESURF_TOKEN_FILE` | Worker bearer accepted by that listener, in a mode-0600 file outside the host bundle |
 
 Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
 
