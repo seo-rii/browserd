@@ -22,7 +22,7 @@ Copy the whole output directory to the worker host. It contains the pinned worke
 | `BROWSERD_KITESURF_BROKER` | Loopback address and port of browser-egressd. Defaults to the configured egress control listener or `127.0.0.1:9081` |
 | `BROWSERD_KITESURF_TOKEN_FILE` | Optional mode-0600 credential file outside the host bundle. Defaults to the existing `BROWSERD_EGRESS_WORKER_TOKEN` credential |
 
-Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
+Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. The browser-worker systemd unit delegates the cgroup v2 CPU, memory and PID controllers. With another service manager, set `BROWSERD_KITESURF_CGROUP_ROOT` to a writable subtree with those controllers delegated. The worker applies the configured browserd sandbox limits to each session process. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
 
 ## Local fixtures
 
