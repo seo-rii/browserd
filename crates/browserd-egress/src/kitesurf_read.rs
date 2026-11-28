@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Body;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -24,6 +24,7 @@ use crate::{
 const MAX_HOP: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_HEADERS: usize = 96;
+const MAX_REQUEST_BODY: usize = 1024 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -149,10 +150,36 @@ impl KitesurfReadGrant {
         headers: HeaderMap,
         deadline: Instant,
     ) -> Result<Response<Bytes>, KitesurfReadError> {
+        self.forward_with_body(method, url, headers, Bytes::new(), deadline)
+            .await
+    }
+
+    pub async fn forward_with_body(
+        &self,
+        method: Method,
+        url: &str,
+        headers: HeaderMap,
+        body: Bytes,
+        deadline: Instant,
+    ) -> Result<Response<Bytes>, KitesurfReadError> {
         if self.revoked.is_cancelled() {
             return Err(KitesurfReadError::Grant);
         }
-        if url.len() > 8192 || !matches!(method, Method::GET | Method::HEAD) {
+        let readonly = matches!(method, Method::GET | Method::HEAD);
+        if url.len() > 8192
+            || body.len() > MAX_REQUEST_BODY
+            || readonly && !body.is_empty()
+            || !readonly
+                && (self.fixed.is_some()
+                    || !matches!(
+                        method,
+                        Method::POST
+                            | Method::PUT
+                            | Method::PATCH
+                            | Method::DELETE
+                            | Method::OPTIONS
+                    ))
+        {
             return Err(KitesurfReadError::Request);
         }
         let url = CanonicalUrl::parse(url).map_err(|_| KitesurfReadError::Request)?;
@@ -165,14 +192,20 @@ impl KitesurfReadGrant {
             || headers.contains_key(header::UPGRADE)
             || !bounded_headers(&headers)
             || headers.contains_key(header::TRANSFER_ENCODING)
-            || headers
-                .get_all(header::CONTENT_LENGTH)
-                .iter()
-                .any(|v| v != "0")
+            || headers.get_all(header::CONTENT_LENGTH).iter().count() > 1
+            || headers.get(header::CONTENT_LENGTH).is_some_and(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|len| len.parse::<usize>().ok())
+                    != Some(body.len())
+            })
         {
             return Err(KitesurfReadError::Request);
         }
-        let headers = end_to_end(headers).ok_or(KitesurfReadError::Request)?;
+        let mut headers = end_to_end(headers).ok_or(KitesurfReadError::Request)?;
+        // Hyper frames the request from the exact body authorized on this hop.
+        headers.remove(header::CONTENT_LENGTH);
         let start = Instant::now();
         let (guard, now) = self
             .registry
@@ -194,7 +227,7 @@ impl KitesurfReadGrant {
             now,
         );
         let transfer = self.handler.handle(ingress);
-        let request = self.exchange(client, method, &url, headers);
+        let request = self.exchange(client, method, &url, headers, body);
         tokio::pin!(request);
         let work = async {
             tokio::select! {
@@ -221,6 +254,7 @@ impl KitesurfReadGrant {
         method: Method,
         url: &CanonicalUrl,
         mut headers: HeaderMap,
+        body: Bytes,
     ) -> Result<Response<Bytes>, KitesurfReadError> {
         let host = if url.host().contains(':') {
             format!("[{}]", url.host())
@@ -274,7 +308,7 @@ impl KitesurfReadGrant {
         let mut req = Request::builder()
             .method(method)
             .uri(target)
-            .body(Empty::<Bytes>::new())
+            .body(Full::new(body))
             .map_err(|_| KitesurfReadError::Request)?;
         *req.headers_mut() = headers;
         let (mut send, driver) = http1::Builder::new()

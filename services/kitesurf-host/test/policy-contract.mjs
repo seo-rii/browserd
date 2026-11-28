@@ -32,6 +32,10 @@ export class Native extends WorkerEntrypoint {
     if (ended || new URL(payload.url).origin !== approved) return new Response(null, { status: 403 });
     const headers = new Headers(payload.headers);
     check(headers.get("cookie") === "sid=site" && !headers.has("authorization"));
+    if (payload.url.endsWith("/submit")) {
+      check(payload.method === "POST" && payload.body === "c3VibWl0");
+      return Response.json({ status: 201, headers: [], body: "" });
+    }
     if (payload.url.endsWith("/redirect")) return Response.json({
       status: 302, headers: [["location", "https://other.test/"]], body: "",
     });
@@ -60,6 +64,9 @@ export default {
     await rejects(() => read(approved + "/invalid"));
     await rejects(() => read(approved + "/", "GET", Date.now() - 1));
     await rejects(() => read(approved + "/", "POST"));
+    const posted = await env.POLICY.forwardSession(lease, generation,
+      new Request(approved + "/submit", { method: "POST", redirect: "manual", headers: { cookie: "sid=site" }, body: "submit" }), Date.now() + 10000);
+    check(posted.status === 201);
     await env.POLICY.endConnection(lease, generation, "socket-1");
     await rejects(() => read(approved + "/"));
   },

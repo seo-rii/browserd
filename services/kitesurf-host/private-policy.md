@@ -16,7 +16,7 @@ The production host uses `browserd-session-read-v1`. The fixture host uses
 | Fixture worker | `POST /v1/kitesurf/issue` | Existing worker bearer, exact active install receipt and tenant, session connection generation, approved origin and TTL. Returns a single-use ticket. |
 | Host admission | `POST /v1/kitesurf/claim` | Ticket bearer, engine revision and profile. Returns a private network capability, separate provider lease and instance IDs, decimal generation, and expiry. |
 | Fixture read guard | `POST /v1/kitesurf/read-active` | Private network capability, exact instance and generation. Checks the current route and safety observation before a local typed read. |
-| Session egress | `POST /v1/kitesurf/forward` | Network capability bearer, generation, absolute dispatch deadline, and one GET or HEAD. Each request reaches the native browserd egress data plane. |
+| Session egress | `POST /v1/kitesurf/forward` | Network capability bearer, generation, deadline and one HTTP hop. Session grants support GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS with bodies up to 1 MiB. Origin-pinned fixture grants support GET and HEAD. |
 | Host session end | `POST /v1/kitesurf/end` | Network capability bearer, generation and engine connection ID. Revokes the capability and its in-flight reads. |
 
 For the origin-pinned fixture a trusted worker supplies `tenant_id`, `active`, stable `lease_id`, `instance_id`, `connection_generation`
