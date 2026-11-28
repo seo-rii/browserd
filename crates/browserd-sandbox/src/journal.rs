@@ -2247,6 +2247,7 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use browserd_core::{LaunchGeneration, OwnerFence, ShardId, WorkerEpoch, WorkerId};
@@ -2255,6 +2256,13 @@ mod tests {
         FilePreparedShardJournal, PreparedShardJournalError, PreparedShardRecoveryLocators,
         ShardFence, read_record_bytes,
     };
+
+    fn journal_directory() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create private journal directory")
+    }
 
     #[test]
     fn record_read_stops_after_the_maximum_frame_plus_one() {
@@ -2270,7 +2278,7 @@ mod tests {
 
     #[test]
     fn exact_read_only_inspection_works_under_live_writer_and_rejects_foreign_key_corruption() {
-        let directory = tempfile::tempdir().expect("journal directory");
+        let directory = journal_directory();
         let fence = ShardFence::new(
             OwnerFence::new(
                 WorkerId::new("probe-inspection").expect("worker"),
@@ -2344,7 +2352,7 @@ mod tests {
 
     #[test]
     fn rename_without_parent_fsync_poisons_the_open_writer_until_reopen() {
-        let directory = tempfile::tempdir().expect("journal directory must be created");
+        let directory = journal_directory();
         let fence = ShardFence::new(
             OwnerFence::new(
                 WorkerId::new("worker-storage-uncertain").expect("worker identity must be valid"),
