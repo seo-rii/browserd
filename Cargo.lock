@@ -353,6 +353,7 @@ dependencies = [
  "browserd-policy",
  "browserd-sandbox",
  "browserd-session",
+ "browserd-targets",
  "browserd-viewer",
  "browserd-worker",
  "bytes",

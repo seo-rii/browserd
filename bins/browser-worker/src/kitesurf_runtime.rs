@@ -524,13 +524,14 @@ impl EngineProcess {
 
     fn stop(&mut self) -> io::Result<()> {
         self.relay.abort();
-        if let Some(group) = &self.group {
-            group.retire()?;
-        }
-        match pidfd_send_signal(&self.engine, Signal::KILL) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-            Err(err) => return Err(err.into()),
-        }
+        let signal = match pidfd_send_signal(&self.engine, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(err) => Err(io::Error::from(err)),
+        };
+        // Both controls refer to this resource. Losing either authority must
+        // not suppress termination through the other.
+        let group = self.group.as_ref().map_or(Ok(()), Group::retire);
+        signal.and(group)?;
         // The launcher may have died first. Its exit by itself does not prove
         // that Linux has completed termination of the isolated namespace init.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -651,15 +652,18 @@ impl SessionShardLifecycle for SessionLease {
         if fence != &self.scope.fence {
             return Err(DependencyError::Rejected);
         }
-        if let Some(process) = self
+        let stopped = self
             .process
             .lock()
-            .map_err(|_| DependencyError::Unavailable)?
-            .as_mut()
-        {
-            process.stop().map_err(|_| DependencyError::Unavailable)?;
-        }
-        self.revoke()
+            .map_err(|_| DependencyError::Unavailable)
+            .and_then(|mut process| {
+                process
+                    .as_mut()
+                    .map_or(Ok(()), EngineProcess::stop)
+                    .map_err(|_| DependencyError::Unavailable)
+            });
+        // Always attempt native route revocation, including a failed cgroup cleanup.
+        stopped.and(self.revoke())
     }
     fn observe_kitesurf_reclamation(
         &self,

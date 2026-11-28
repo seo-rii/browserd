@@ -1,4 +1,5 @@
 import { ENGINE_REVISION, SESSION_PROFILE, validGeneration } from "./hooks.mjs";
+import { documentCommand, documentMethods } from "./session-dom.mjs";
 import { documentHtml } from "./read-fixture.mjs";
 
 function allowedPage(raw) {
@@ -12,12 +13,12 @@ function allowedPage(raw) {
 
 // Each native worker owns one CDP connection and one target. Re-observation of the
 // same document must return the same token so the approval callback can recheck it.
-export function sessionPage(sessionOf, handlePage, lease, active) {
+export function sessionPage(sessionOf, handlePage, lease, active, buildTree, handleInput) {
   let observed;
   let owner;
   let dispatching = false;
   return async (ctx, req) => {
-    if (!["Kitesurf.inspectBrowserdPage", "Kitesurf.readBrowserdPage",
+    if (!documentMethods.has(req.method) && !["Kitesurf.inspectBrowserdPage", "Kitesurf.readBrowserdPage",
       "Kitesurf.navigateBrowserdPage", "Kitesurf.reloadBrowserdPage"].includes(req.method)) {
       return { handled: false };
     }
@@ -63,12 +64,19 @@ export function sessionPage(sessionOf, handlePage, lease, active) {
       if (bound !== observed || !valid(bound)) throw new Error("browserd document changed");
       return { handled: true, result: { token: observed.token, url: observed.url, leaseId: scope.leaseId,
         generation: scope.generation, instance: scope.instanceId, engine: ENGINE_REVISION,
-        profile: SESSION_PROFILE, viewportWidth: target.viewportWidth, viewportHeight: target.viewportHeight,
+        profile: SESSION_PROFILE, frameId: target.frameId, viewportWidth: target.viewportWidth, viewportHeight: target.viewportHeight,
         epoch: observed.epoch, revision: observed.revision } };
     }
 
     const pin = observed;
     if (!valid(pin) || pin.token !== token) throw new Error("stale browserd document");
+    if (documentMethods.has(req.method)) {
+      const live = () => observed === pin && valid(pin);
+      const result = await documentCommand(ctx, req, pin, live, buildTree, handleInput);
+      await requireActive();
+      if (!live()) throw new Error("browserd document changed during command");
+      return { handled: true, result };
+    }
     if (req.method === "Kitesurf.readBrowserdPage") {
       if (!["url", "title", "html"].includes(field)) throw new Error("invalid browserd read");
       const state = await pin.page.call.getPageState({});

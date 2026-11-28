@@ -1,6 +1,6 @@
 [package]
 name = "browserd-backend-kitesurf"
-description = "Read-only Kitesurf observations for trusted local qualification fixtures"
+description = "Document-bound CDP client for browserd Kitesurf sessions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

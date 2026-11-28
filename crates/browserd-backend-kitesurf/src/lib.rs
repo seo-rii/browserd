@@ -1,9 +1,10 @@
-//! Read-only qualification client for a dedicated local Kitesurf and trusted fixture content.
-//! Each call observes one page on one connection. Document fields come from one evaluation.
-//! A screenshot is an independent observation. Neither result carries a live DOM reference.
-//! Tenant admission, mandatory egress and proof of resource reclamation belong to the host.
+//! CDP client for one owned Kitesurf session and target. Production commands carry the
+//! host's document pin so a navigation invalidates earlier observations and node actions.
+//! The loopback fixture constructor is retained for standalone observations.
 
 #![forbid(unsafe_code)]
+
+mod node;
 
 use std::{io::Cursor, net::SocketAddr, path::Path, time::Duration};
 
@@ -47,6 +48,8 @@ pub struct FixtureReadGuard {
     pub profile: String,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default, rename = "frameId")]
+    pub frame_id: Option<String>,
     #[serde(default, rename = "viewportWidth")]
     pub viewport_width: Option<u32>,
     #[serde(default, rename = "viewportHeight")]
@@ -116,7 +119,43 @@ pub struct KitesurfPage {
     navigation_loader: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum SessionDomCommand {
+    Snapshot,
+    Inspect,
+    Read,
+    Act,
+}
+
 impl KitesurfPage {
+    #[must_use]
+    pub fn attached_session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub async fn document_command(
+        &mut self,
+        guard: &FixtureReadGuard,
+        command: SessionDomCommand,
+        mut params: Value,
+    ) -> Result<Value, ObservationError> {
+        if guard.profile != SESSION_PROFILE {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        if let Some(reply) = self.dispatch_node_command(guard, command, &params).await? {
+            return Ok(reply);
+        }
+        let method = match command {
+            SessionDomCommand::Snapshot => "Kitesurf.snapshotBrowserdPage",
+            SessionDomCommand::Inspect => "Kitesurf.inspectBrowserdNode",
+            SessionDomCommand::Read => "Kitesurf.readBrowserdNode",
+            SessionDomCommand::Act => "Kitesurf.actBrowserdPage",
+        };
+        params["targetId"] = json!(self.target_id);
+        params["token"] = json!(guard.token);
+        self.command(method, params, Route::Page).await
+    }
+
     /// Opens a fresh target and navigates it once. The caller supplies a fixture it controls.
     /// The optional ticket is sent on the loopback WebSocket upgrade only.
     pub async fn open_fixture(
@@ -394,14 +433,56 @@ impl KitesurfPage {
         if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
             return Err(ObservationError::InvalidConfiguration);
         }
-        let result = self
-            .command(
-                "Page.captureScreenshot",
-                json!({
-                    "format":"png","clip":{"x":0,"y":0,"width":width,"height":height,"scale":1}
-                }),
-                Route::Page,
+        let params =
+            json!({"format":"png","clip":{"x":0,"y":0,"width":width,"height":height,"scale":1}});
+        self.capture_png(params, width, height, MAX_MESSAGE).await
+    }
+
+    /// Capture the attached viewport or document-coordinate clip while its owner and document remain current.
+    pub async fn session_screenshot(
+        &mut self,
+        guard: &FixtureReadGuard,
+        clip: Option<(u32, u32, u32, u32)>,
+    ) -> Result<Vec<u8>, ObservationError> {
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        let mut params = json!({"format":"png", "fromSurface":true, "captureBeyondViewport":false});
+        let (width, height) = if let Some((x, y, width, height)) = clip {
+            params["clip"] = json!({"x":x,"y":y,"width":width,"height":height,"scale":1});
+            (width, height)
+        } else {
+            (
+                guard
+                    .viewport_width
+                    .ok_or(ObservationError::InvalidResult)?,
+                guard
+                    .viewport_height
+                    .ok_or(ObservationError::InvalidResult)?,
             )
+        };
+        let pixels = u64::from(width) * u64::from(height);
+        if width == 0 || height == 0 || width > 2560 || height > 2560 || pixels > 2560 * 1440 {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        let png = self
+            .capture_png(params, width, height, 4 * 2560 * 1440)
+            .await?;
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        Ok(png)
+    }
+
+    async fn capture_png(
+        &mut self,
+        params: Value,
+        width: u32,
+        height: u32,
+        max_decoded: usize,
+    ) -> Result<Vec<u8>, ObservationError> {
+        let result = self
+            .command("Page.captureScreenshot", params, Route::Page)
             .await?;
         let encoded = result["data"]
             .as_str()
@@ -410,7 +491,7 @@ impl KitesurfPage {
             .decode(encoded)
             .map_err(|_| ObservationError::InvalidResult)?;
         let mut decoder = png::Decoder::new(Cursor::new(&png));
-        decoder.set_limits(png::Limits { bytes: MAX_MESSAGE });
+        decoder.set_limits(png::Limits { bytes: max_decoded });
         let mut reader = decoder
             .read_info()
             .map_err(|_| ObservationError::InvalidResult)?;
@@ -419,7 +500,7 @@ impl KitesurfPage {
         }
         let size = reader
             .output_buffer_size()
-            .filter(|s| *s <= MAX_MESSAGE)
+            .filter(|s| *s <= max_decoded)
             .ok_or(ObservationError::InvalidResult)?;
         reader
             .next_frame(&mut vec![0; size])

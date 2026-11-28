@@ -24,6 +24,7 @@ pub mod evaluate_policy;
 mod file_attachments;
 #[cfg(test)]
 mod file_attachments_tests;
+pub mod generated_capture;
 mod notifications;
 mod production_sandbox;
 mod rpc;

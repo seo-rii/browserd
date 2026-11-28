@@ -1,5 +1,8 @@
-//! Qualification factory for one preassigned workerd fixture. The worker binary never
-//! selects it for tenant admission. CDP connections and document pins are never recreated.
+//! Typed driver for an owned Kitesurf connection, shared with the fixed-document fixture.
+
+mod capture;
+mod document;
+use document::{DocumentNodes, DocumentOperation};
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -161,6 +164,8 @@ pub(crate) fn page_driver(
         lease,
         instance_id,
         connection_generation,
+        cdp_session: page.attached_session_id().to_owned(),
+        nodes: Arc::new(Mutex::new(DocumentNodes::new())),
         reader: Arc::new(tokio::sync::Mutex::new(page)),
         runtime: Handle::current(),
         isolation,
@@ -176,6 +181,7 @@ pub(crate) fn page_driver(
 #[derive(Clone)]
 enum Operation {
     Read(FixtureField),
+    Document(DocumentOperation),
     Navigate(String, &'static str),
     Reload,
 }
@@ -188,6 +194,8 @@ struct KitesurfDriver {
     lease: String,
     instance_id: uuid::Uuid,
     connection_generation: NonZeroU64,
+    cdp_session: String,
+    nodes: Arc<Mutex<DocumentNodes>>,
     reader: Arc<tokio::sync::Mutex<KitesurfPage>>,
     runtime: Handle,
     isolation: WorkerIsolationProfile,
@@ -225,6 +233,11 @@ impl KitesurfDriver {
                 if self.isolation == WorkerIsolationProfile::DedicatedProcess =>
             {
                 Ok(Operation::Reload)
+            }
+            action if self.isolation == WorkerIsolationProfile::DedicatedProcess => {
+                DocumentOperation::from_action(action)
+                    .map(Operation::Document)
+                    .ok_or(ApprovedActionError::DispatchRevoked)
             }
             _ => Err(ApprovedActionError::DispatchRevoked),
         }
@@ -352,8 +365,36 @@ impl BrowserDriver for KitesurfDriver {
         {
             return Err(ApprovedActionError::DispatchRevoked);
         }
-        self.operation(action)?;
-        self.inspect(deadline).map(|(_, observation)| observation)
+        if let WorkerActionCommand::Screenshot { options } = action {
+            let (guard, observation) = self.inspect(deadline)?;
+            self.screenshot_geometry(&guard, options)?;
+            return Ok(observation);
+        }
+        let operation = self.operation(action)?;
+        let (guard, mut observation) = self.inspect(deadline)?;
+        self.inspect_document_action(&operation, &guard, &mut observation, deadline)?;
+        Ok(observation)
+    }
+
+    fn execute_typed_capture_until(
+        &self,
+        expected: &TypedApprovalObservation,
+        command: browserd_features::CaptureCommand,
+        request: browserd_worker::GeneratedArtifactRequest,
+        store: Arc<dyn browserd_worker::SandboxClient>,
+        deadline: Instant,
+        authorize_and_commit: &mut dyn FnMut(
+            &TypedApprovalObservation,
+        ) -> Result<(), ApprovedActionError>,
+    ) -> Result<browserd_worker::GeneratedCaptureResult, ApprovedActionError> {
+        self.capture_screenshot(
+            expected,
+            command,
+            request,
+            store,
+            deadline,
+            authorize_and_commit,
+        )
     }
 
     fn execute_typed_browser_until(
@@ -376,7 +417,13 @@ impl BrowserDriver for KitesurfDriver {
         let command =
             serde_json::from_slice(payload).map_err(|_| ApprovedActionError::DispatchRevoked)?;
         let operation = self.operation(&command)?;
-        let (guard, now) = self.inspect(deadline)?;
+        let (guard, mut now) = self.inspect(deadline)?;
+        let node_id = self.inspect_document_action(&operation, &guard, &mut now, deadline)?;
+        let frame = if matches!(&operation, Operation::Document(_)) {
+            Some(self.frame_scope(&guard)?)
+        } else {
+            None
+        };
         if let Some(reason) = expected.live.stale_reason(&now.live) {
             return Err(ApprovedActionError::ApprovalStale(reason));
         }
@@ -388,6 +435,8 @@ impl BrowserDriver for KitesurfDriver {
         if Instant::now() >= deadline {
             return Err(ApprovedActionError::DeadlineBeforeDispatch);
         }
+        let snapshot = matches!(&operation, Operation::Document(op) if op.is_snapshot());
+        let nodes = Arc::clone(&self.nodes);
         authorize_and_commit(&now)?;
         let reader = Arc::clone(&self.reader);
         let result = self.wait(deadline, async move {
@@ -396,6 +445,16 @@ impl BrowserDriver for KitesurfDriver {
                 return Err(ApprovedActionError::DeadlineBeforeDispatch);
             }
             match operation {
+                Operation::Document(op) => {
+                    op.execute(
+                        &mut owner,
+                        &guard,
+                        node_id,
+                        frame.as_ref().ok_or(ApprovedActionError::DispatchRevoked)?,
+                        &nodes,
+                    )
+                    .await
+                }
                 Operation::Read(field) => owner.read_fixture_field(&guard, field).await,
                 Operation::Navigate(url, wait) => {
                     owner.navigate_session(&guard, Some((&url, wait))).await
@@ -408,7 +467,19 @@ impl BrowserDriver for KitesurfDriver {
             match result
                 .and_then(|v| serde_json::to_vec(&v).map_err(|_| ApprovedActionError::Unavailable))
             {
-                Ok(bytes) if bytes.len() <= 65536 => ActionExecutionResult::Succeeded(bytes),
+                Ok(bytes)
+                    if bytes.len()
+                        <= if snapshot {
+                            browserd_core::SnapshotLimits::default().max_result_bytes as usize
+                        } else {
+                            65536
+                        } =>
+                {
+                    ActionExecutionResult::Succeeded(bytes)
+                }
+                Ok(_) if snapshot => {
+                    ActionExecutionResult::FailedKnown("snapshot_too_large".into())
+                }
                 _ => ActionExecutionResult::OutcomeUnknown,
             },
         )

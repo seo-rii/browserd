@@ -389,3 +389,62 @@ async fn read_hop_keeps_http1_request_stream_open_until_the_origin_replies() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn session_post_forwards_the_exact_bounded_body_once() {
+    use tokio::io::AsyncReadExt;
+    let (manager, _, pinned, destination, connections) = fixture(PUBLIC).await;
+    let body = bytes::Bytes::from_static(b"form=value");
+    assert!(
+        pinned
+            .forward_with_body(
+                Method::POST,
+                HTTP_URL,
+                HeaderMap::new(),
+                body.clone(),
+                deadline()
+            )
+            .await
+            .is_err()
+    );
+    let fence = fence(82);
+    let binding = binding(&manager, &fence, Duration::from_secs(30));
+    let session = manager
+        .kitesurf_session_grant(fence, binding)
+        .expect("session");
+    let server = tokio::spawn(async move {
+        let (stream, _) = destination.accept().await.expect("origin accept");
+        let mut input = BufReader::new(stream);
+        let mut line = String::new();
+        input.read_line(&mut line).await.expect("request line");
+        assert!(line.starts_with("POST "));
+        let mut length = None;
+        loop {
+            line.clear();
+            input.read_line(&mut line).await.expect("header");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().expect("body length"));
+            }
+        }
+        assert_eq!(length, Some(10));
+        let mut bytes = [0; 10];
+        input.read_exact(&mut bytes).await.expect("read body");
+        assert_eq!(&bytes, b"form=value");
+        input
+            .get_mut()
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("reply");
+    });
+    let response = session
+        .forward_with_body(Method::POST, HTTP_URL, HeaderMap::new(), body, deadline())
+        .await
+        .expect("form response");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    server.await.expect("origin");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert!(session.finish_session());
+}
