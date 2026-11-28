@@ -24,8 +24,8 @@ pub use production_shard_factory::{
     ProductionSessionShardFactory,
 };
 pub use session_shard_router::{
-    ProvisionedSessionShard, RoutedArtifactStore, SessionShardFactory, SessionShardLifecycle,
-    SessionShardRouter,
+    KitesurfReclamationReceipt, ProvisionedSessionShard, RoutedArtifactStore, SessionShardFactory,
+    SessionShardLifecycle, SessionShardRouter,
 };
 mod artifact_store;
 pub use artifact_scanner::{
