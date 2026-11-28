@@ -1,0 +1,87 @@
+// Prepare a clean, pinned upstream checkout with pnpm install and pnpm run build first.
+import { createServer } from "node:net";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { qualify } from "./test/qualify.mjs";
+import { execFileSync, spawn } from "node:child_process";
+import { access, copyFile, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { ENGINE_REVISION } from "./hooks.mjs";
+
+const [source, mode, output] = process.argv.slice(2);
+if (!source || !(["serve", "qualify"].includes(mode) && !output || mode === "bundle" && output)) {
+  throw new Error("usage: node fixture.mjs <prepared-kitesurf-checkout> serve | qualify | bundle <existing-output-directory>");
+}
+
+const checkout = await realpath(source);
+const git = (...args) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
+if (git("rev-parse", "HEAD") !== ENGINE_REVISION || git("status", "--porcelain", "--untracked-files=no")) {
+  throw new Error("the host requires a clean tracked checkout of Kitesurf " + ENGINE_REVISION);
+}
+const engine = join(checkout, "packages", "engine");
+const wrangler = join(engine, "node_modules/.bin/wrangler");
+await access(wrangler);
+await access(join(engine, "public/rbi/scene_host.wasm"));
+const destination = output ? await realpath(output) : undefined;
+
+// Inside the engine package, @kitesurf/engine/embed resolves via its own package.json exports.
+const staging = await mkdtemp(join(engine, ".browserd-host-"));
+try {
+  for (const file of ["index.mjs", "hooks.mjs", "egress.mjs"]) {
+    await copyFile(join(import.meta.dirname, file), join(staging, file));
+  }
+  await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
+  const compatibility_date = "2026-09-11";
+  const host = {
+    name: "browserd-kitesurf-fixture",
+    main: "./index.mjs",
+    base_dir: engine,
+    compatibility_date,
+    compatibility_flags: ["global_fetch_strictly_public"],
+    workers_dev: false,
+    preview_urls: false,
+    vars: { KITESURF_ENV: "local", KITESURF_VERSION: ENGINE_REVISION },
+    worker_loaders: [{ binding: "LOADER" }],
+    rules: [{ type: "Text", globs: ["**/*.glue.js", "**/*.css", "**/*.dat"], fallthrough: true }],
+    assets: { directory: join(engine, "public"), binding: "FONT_ASSETS", run_worker_first: true },
+    services: [{ binding: "BROWSERD_POLICY", service: "browserd-fixture-policy", entrypoint: "Policy" }],
+  };
+  const runId = randomUUID();
+  const policy = {
+    name: "browserd-fixture-policy", main: "./policy.mjs", compatibility_date,
+    workers_dev: false, preview_urls: false,
+    vars: { FIXTURE_RUN_ID: runId },
+    services: [{ binding: "CDP", service: host.name }],
+  };
+  await writeFile(join(staging, "host.json"), JSON.stringify(host));
+  await writeFile(join(staging, "policy.json"), JSON.stringify(policy));
+  let port = 8787;
+  if (mode === "qualify") {
+    const listener = createServer();
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    port = listener.address().port;
+    await new Promise((resolve) => listener.close(resolve));
+  }
+  const args = mode === "bundle"
+    ? ["deploy", "--dry-run", "--outdir", destination, "-c", "host.json"]
+    : ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "-c", "policy.json", "-c", "host.json"];
+  const child = spawn(wrangler, args, { cwd: staging, stdio: "inherit", env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
+  const exited = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 130 : 1)));
+  });
+  if (mode === "qualify") {
+    try {
+      await qualify(port, runId, exited);
+    } finally {
+      child.kill("SIGTERM");
+      await exited;
+    }
+  } else {
+    process.exitCode = await exited;
+  }
+} finally {
+  await rm(staging, { recursive: true, force: true });
+}

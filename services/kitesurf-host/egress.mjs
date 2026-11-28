@@ -1,0 +1,30 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+
+// Workerd can carry this loopback service binding in the page isolate's outbound props.
+export class SessionEgress extends WorkerEntrypoint {
+  async fetch(request) {
+    const { id, expiresAt } = this.ctx.props;
+    if (!id || !(Date.now() < expiresAt)) throw new Error("browserd egress lease expired");
+    const url = new URL(request.url);
+    if (!["http:", "https:"].includes(url.protocol) || !["GET", "HEAD"].includes(request.method) ||
+        request.headers.has("upgrade") || url.username || url.password) {
+      throw new Error("request outside browserd fixture profile");
+    }
+
+    // Keep the grant out of origin headers. The bridge must authorize the actual hop.
+    // An exception ends this call, including when the binding has disappeared.
+    const deadline = Math.min(Date.now() + 10_000, expiresAt);
+    const hop = new Request(url, { method: request.method, headers: request.headers, redirect: "manual" });
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("egress deadline")), deadline - Date.now());
+      });
+      return await Promise.race([this.env.BROWSERD_POLICY.forward(id, hop, deadline), timeout]);
+    } catch {
+      throw new Error("browserd egress unavailable");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
