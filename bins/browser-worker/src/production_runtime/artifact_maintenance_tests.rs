@@ -210,7 +210,7 @@ struct Driver {
     download_polls: AtomicUsize,
     creates: AtomicUsize,
 }
-impl ChromiumDriver for Driver {
+impl BrowserDriver for Driver {
     fn qualify(&self) -> Result<(), DependencyError> {
         Ok(())
     }

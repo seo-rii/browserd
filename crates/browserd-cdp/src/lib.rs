@@ -76,6 +76,44 @@ pub enum CdpIncoming {
     },
 }
 
+impl CdpIncoming {
+    /// Parses one complete CDP JSON message after the transport has bounded its size.
+    pub fn from_json(frame: &[u8]) -> Result<Self, CdpError> {
+        let envelope: Value = serde_json::from_slice(frame).map_err(|_| CdpError::InvalidJson)?;
+
+        let session_id = envelope
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(id) = envelope.get("id").and_then(Value::as_u64) {
+            if let Some(error) = envelope.get("error") {
+                let error =
+                    serde_json::from_value(error.clone()).map_err(|_| CdpError::InvalidEnvelope)?;
+                return Ok(Self::ProtocolError {
+                    id,
+                    error,
+                    session_id,
+                });
+            }
+            return Ok(Self::Response {
+                id,
+                result: envelope.get("result").cloned().unwrap_or(Value::Null),
+                session_id,
+            });
+        }
+
+        if let Some(method) = envelope.get("method").and_then(Value::as_str) {
+            return Ok(Self::Event {
+                method: method.to_owned(),
+                params: envelope.get("params").cloned().unwrap_or(Value::Null),
+                session_id,
+            });
+        }
+
+        Err(CdpError::InvalidEnvelope)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CdpFrameCodec {
     max_frame_bytes: usize,
@@ -130,44 +168,9 @@ impl Decoder for CdpFrameCodec {
 
         let mut frame = source.split_to(delimiter + 1);
         frame.truncate(delimiter);
-        let envelope: Value = serde_json::from_slice(&frame).map_err(|_| {
+        CdpIncoming::from_json(&frame).map(Some).inspect_err(|_| {
             self.desynchronized = true;
-            CdpError::InvalidJson
-        })?;
-
-        let session_id = envelope
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        if let Some(id) = envelope.get("id").and_then(Value::as_u64) {
-            if let Some(error) = envelope.get("error") {
-                let error = serde_json::from_value(error.clone()).map_err(|_| {
-                    self.desynchronized = true;
-                    CdpError::InvalidEnvelope
-                })?;
-                return Ok(Some(CdpIncoming::ProtocolError {
-                    id,
-                    error,
-                    session_id,
-                }));
-            }
-            return Ok(Some(CdpIncoming::Response {
-                id,
-                result: envelope.get("result").cloned().unwrap_or(Value::Null),
-                session_id,
-            }));
-        }
-
-        if let Some(method) = envelope.get("method").and_then(Value::as_str) {
-            return Ok(Some(CdpIncoming::Event {
-                method: method.to_owned(),
-                params: envelope.get("params").cloned().unwrap_or(Value::Null),
-                session_id,
-            }));
-        }
-
-        self.desynchronized = true;
-        Err(CdpError::InvalidEnvelope)
+        })
     }
 }
 

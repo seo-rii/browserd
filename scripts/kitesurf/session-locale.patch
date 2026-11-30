@@ -1,0 +1,37 @@
+diff --git a/packages/dom-shim/src/window.ts b/packages/dom-shim/src/window.ts
+index 8877cafe6c15aa1086ebacac223c2485f1cc33bd..bbd149c3c79d0dd0d079af989c7d4c2a6b4753db 100644
+--- a/packages/dom-shim/src/window.ts
++++ b/packages/dom-shim/src/window.ts
+@@ -483,13 +483,14 @@ function buildWindow(document: DocumentImpl) {
+     },
+   };
+
++  const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+   const navigator = {
+     userAgent: (opts && typeof opts.userAgent === "string" && opts.userAgent) || "Kitesurf/0.0.1",
+     appName: "Kitesurf",
+     appVersion: "0.0.1",
+     platform: "Cloudflare Workers",
+-    language: "en-US",
+-    languages: ["en-US", "en"],
++    language: locale,
++    languages: [locale, locale.split("-")[0]],
+     onLine: true,
+     cookieEnabled: false,
+     sendBeacon(url: string, _data?: string | object | null) {
+diff --git a/packages/engine/src/eval/outbound.ts b/packages/engine/src/eval/outbound.ts
+index 0de4f18b3091a07e32b7171e4f684810cd52e07b..ab7ef768c92a6576922456adb2a6a053bd0ece02 100644
+--- a/packages/engine/src/eval/outbound.ts
++++ b/packages/engine/src/eval/outbound.ts
+@@ -1791,7 +1791,10 @@ export function buildForwardRequest({
+     const referer = carrier ?? determineReferrer(source, original.url, policy);
+     if (referer) headers.set("referer", referer);
+   }
+-  if (!headers.has("accept-language")) headers.set("accept-language", "en-US,en;q=0.9");
++  if (!headers.has("accept-language")) {
++    const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
++    headers.set("accept-language", `${locale},${locale.split("-")[0]};q=0.9`);
++  }
+   let sameOrigin = false;
+   if (pageOrigin) {
+     try {

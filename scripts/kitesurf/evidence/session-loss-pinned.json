@@ -1,0 +1,24 @@
+{
+  "cdp_version": {
+    "product": "Chrome/145.0.0.0",
+    "protocolVersion": "1.3",
+    "revision": "@kitesurf"
+  },
+  "checks": {
+    "fresh_scope": "passed",
+    "single_observed_effect": "passed"
+  },
+  "distinct_connection": true,
+  "distinct_page_session": true,
+  "distinct_target": true,
+  "effect_commands_sent": 1,
+  "fixture_receipts_after_reconnect": 1,
+  "fixture_receipts_before_disconnect": 1,
+  "fixture_sha256": "ad8d5566d84ea568ad05c87de149dbd506d2427b44a0ff722d20e3cef3f2374a",
+  "new_input_empty": true,
+  "old_target_absent": true,
+  "operator_source_revision": "615b974a367b8a1751893c2e569330a447c84f97",
+  "post_reconnect_observation_ms": 500,
+  "raw_cdp_stale_handle_rejection": "not_established",
+  "status": "passed"
+}

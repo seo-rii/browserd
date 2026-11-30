@@ -153,6 +153,7 @@ impl WorkerRpcHandler for KeyedCreateHandler {
             }
         }
         WorkerRpcResponse::SessionCreated(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: SessionId::new(),
@@ -214,6 +215,7 @@ fn create_request(operation_id: OperationId) -> WorkerCreateSessionRequest {
         requested_isolation: WorkerIsolationProfile::SharedContext,
         options_version: 1,
         options: WorkerSessionOptionsV1 {
+            backend: None,
             workload_class_hint: "interactive".to_owned(),
             viewport: WorkerViewport {
                 width: 1280,
@@ -604,6 +606,7 @@ async fn accepted_create_survives_caller_disconnect_and_retry_returns_the_same_r
     };
     let operation_id = OperationId::new();
     let receipt = WorkerCreateSessionReceipt {
+        backend: browserd_core::SessionBackend::Chromium,
         operation_id: operation_id.clone(),
         tenant_id: TenantId::new(),
         session_id: SessionId::new(),

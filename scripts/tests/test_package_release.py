@@ -5,6 +5,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -232,7 +234,7 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(release.PackageError):
             release.normalized_wheel(wheel, 1700000000)
 
-    def test_payload_staging_includes_only_declared_assets(self):
+    def payload_inputs(self):
         repo = self.root / "repo"
         binaries = self.root / "binaries"
         for path in [binaries, repo / "sdk/typescript/dist", repo / "sdk/python/browserd", repo / "viewer-web/src", repo / "deploy"]:
@@ -252,23 +254,142 @@ class PackageTests(unittest.TestCase):
             archive.writestr("browserd_client-0.1.0.dist-info/METADATA", "Name: browserd-client\nVersion: 0.1.0\n")
             archive.writestr("browserd_client-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\n")
             archive.writestr("browserd_client-0.1.0.dist-info/RECORD", "")
+        return repo, binaries, wheel, artifact
+
+    def kitesurf_runtime(self, repo):
+        bundle = self.root / "engine"
+        pin = {"commit": "f" * 40, "source_build": {
+            "linux_x86_64_workerd_sha256": hashlib.sha256(b"workerd").hexdigest()}}
+        (repo / "scripts/kitesurf").mkdir(parents=True)
+        (repo / "scripts/kitesurf/runtime.json").write_text(json.dumps(pin))
+        (repo / "services/kitesurf-host").mkdir(parents=True)
+        files = {"workerd": b"workerd", "NOTICE": b"notice", "LICENSE": b"license",
+                 "host/modules/session.js": b"worker", "host/modules/render.wasm": b"wasm",
+                 "host/public/fonts/example.woff2": b"font",
+                 "host/engine-modules.capnp": (
+                     f'const revision :Text = "{pin["commit"]}";\n'
+                     'const modules :List(Workerd.Worker.Module) = [\n'
+                     '(name = "session.js", esModule = embed "modules/session.js"),\n'
+                     '(name = "render.wasm", wasm = embed "modules/render.wasm")];\n').encode()}
+        for name in ("policy-service.mjs", "runtime.capnp"):
+            data = (SCRIPT.parents[1] / "services/kitesurf-host" / name).read_bytes()
+            files["host/" + name] = data
+            (repo / "services/kitesurf-host" / name).write_bytes(data)
+        for name, data in files.items():
+            path = bundle / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return bundle, pin
+
+    def test_kitesurf_bundle_refuses_a_missing_module_and_a_changed_executable(self):
+        repo = self.root / "repo"
+        bundle, pin = self.kitesurf_runtime(repo)
+        with patch.object(release, "ROOT", repo):
+            (bundle / "workerd").write_bytes(b"another workerd")
+            with self.assertRaisesRegex(release.PackageError, "workerd"):
+                release.kitesurf_entries(bundle, pin)
+            (bundle / "workerd").write_bytes(b"workerd")
+            (bundle / "host/modules/render.wasm").unlink()
+            with self.assertRaisesRegex(release.PackageError, "render.wasm"):
+                release.kitesurf_entries(bundle, pin)
+
+    def test_payload_staging_includes_only_declared_assets(self):
+        repo, binaries, wheel, artifact = self.payload_inputs()
         with patch.object(release, "ROOT", repo):
             entries, _ = release.collect_payload(binaries, wheel, artifact, 1700000000)
         self.assertIn("bin/browser-sandboxd", entries)
         self.assertIn("sdk/python/client.whl", entries)
         self.assertIn("viewer/src/app.mjs", entries)
         self.assertFalse(any(b"must-not-bundle" in data for data, _mode in entries.values()))
+        bundle, pin = self.kitesurf_runtime(repo)
         output = self.root / "development.tar.gz"
         with patch.object(release, "ROOT", repo), \
              patch.object(release.validation, "source_identity", return_value={"source_revision": "a" * 40, "source_dirty": True}), \
              patch.object(release.subprocess, "check_output", return_value="1700000000\n"):
             code = release.main(["--binary-dir", str(binaries), "--python-wheel", str(wheel),
-                                 "--chromium-artifact-root", str(artifact), "--dev-dirty", "--output", str(output)])
+                                 "--chromium-artifact-root", str(artifact), "--kitesurf-runtime", str(bundle),
+                                 "--dev-dirty", "--output", str(output)])
         self.assertEqual(code, 0)
         with tarfile.open(output) as archive:
             manifest = json.load(archive.extractfile("manifest.json"))
+            self.assertEqual(manifest["kitesurf_revision"], pin["commit"])
+            inventory = {entry["path"]: entry["sha256"] for entry in manifest["files"]}
+            for path in sorted(bundle.rglob("*")):
+                if path.is_file():
+                    name = "kitesurf/" + path.relative_to(bundle).as_posix()
+                    self.assertEqual(archive.extractfile(name).read(), path.read_bytes())
+                    self.assertEqual(archive.getmember(name).mode, 0o555 if name.endswith("/workerd") else 0o444)
+                    self.assertEqual(inventory[name], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertFalse(manifest["deployment"]["qualified"])
         self.assertEqual(manifest["candidate"], "development-unqualified")
+
+    def test_build_archives_the_executables_reported_by_cargo(self):
+        repo, binaries, wheel, artifact = self.payload_inputs()
+        bundle, _ = self.kitesurf_runtime(repo)
+        stale = repo / "target/release"
+        stale.mkdir(parents=True)
+        for name in release.BINARIES:
+            (stale / name).write_bytes(b"stale")
+            (stale / name).chmod(0o755)
+
+        def build(_tier, commands, _log_root, _env):
+            self.assertIn("--message-format=json-render-diagnostics", commands[0].argv)
+            wheel_args = commands[-1].argv
+            shutil.copy(wheel, Path(wheel_args[wheel_args.index("--wheel-dir") + 1]) / wheel.name)
+            log = self.root / "rust-release.log"
+            log.write_text("Compiling dependencies\n" + "\n".join(json.dumps({
+                "reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+                "executable": str(binaries / name),
+            }) for name in release.BINARIES))
+            return self.root, {"status": "passed", "commands": [{"name": "rust-release", "log": str(log)}]}
+
+        output = self.root / "release.tar.gz"
+        with patch.object(release, "ROOT", repo), \
+             patch.object(release.validation, "execute", side_effect=build), \
+             patch.object(release.validation, "source_identity", return_value={"source_revision": "a" * 40, "source_dirty": False}), \
+             patch.object(release.subprocess, "check_output", return_value="1700000000\n"):
+            code = release.main(["--build", "--chromium-artifact-root", str(artifact),
+                                 "--kitesurf-runtime", str(bundle), "--output", str(output)])
+        self.assertEqual(code, 0)
+        with tarfile.open(output) as archive:
+            for name in release.BINARIES:
+                self.assertEqual(archive.extractfile("bin/" + name).read(), (binaries / name).read_bytes())
+
+    def test_payload_packages_the_current_deploy_tree_for_the_runbook(self):
+        repo, binaries, wheel, artifact = self.payload_inputs()
+        shutil.rmtree(repo / "deploy")
+        shutil.copytree(SCRIPT.parents[1] / "deploy", repo / "deploy",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # Running the deploy and lab tests leaves ignored bytecode caches in a clean checkout.
+        for cache in ("deploy/__pycache__/next_epochs.cpython-311.pyc",
+                      "deploy/tests/__pycache__/test_wait_ready.cpython-311.pyc"):
+            (repo / cache).parent.mkdir(exist_ok=True)
+            (repo / cache).write_bytes(b"bytecode")
+        with patch.object(release, "ROOT", repo):
+            entries, _ = release.collect_payload(binaries, wheel, artifact, 1700000000)
+        units = sorted((repo / "deploy/systemd").glob("*.service"))
+        self.assertEqual({name for name in entries if name.startswith("deploy/")},
+                         {"deploy/" + name for name in release.DEPLOY_RUNTIME}
+                         | {"deploy/systemd/" + unit.name for unit in units}
+                         | {"deploy/systemd/kitesurf-only/browser-worker.service"})
+        runbook = (SCRIPT.parents[1] / "README.md").read_text()
+        runbook = runbook.split("## Single-host operating procedure", 1)[1].split("\n## ", 1)[0]
+        required = set(re.findall(r"\bdeploy/[\w.-]+(?:/[\w.-]+)*", runbook))
+        # Release paths that units, the sandbox launcher and the environment example execute.
+        release_path = r"(?:\$\{BROWSERD_RELEASE_ROOT\}|\$BROWSERD_RELEASE_ROOT|/opt/browserd/releases/REPLACE_RELEASE_ID)/((?:bin|deploy)/[\w./-]+)"
+        for name, (data, _mode) in entries.items():
+            if name.startswith("deploy/"):
+                required |= set(re.findall(release_path, data.decode()))
+        self.assertLessEqual({"deploy/wait_ready.py", "deploy/run-sandbox.sh", "bin/browser-sandboxd",
+                              "bin/browserd-launch-gate"}, required)
+        for name in sorted(required):
+            with self.subTest(path=name):
+                self.assertIn(name, entries)
+        self.assertEqual(entries["deploy/run-sandbox.sh"][1], 0o555)
+        self.assertEqual(entries["deploy/run-worker.sh"][1], 0o555)
+        (repo / "deploy/unclassified.conf").write_text("setting")
+        with patch.object(release, "ROOT", repo), self.assertRaises(release.PackageError):
+            release.collect_payload(binaries, wheel, artifact, 1700000000)
 
     def test_epoch_helper_reads_both_actual_formats_without_mutating_state(self):
         helper_spec = importlib.util.spec_from_file_location("next_epochs", SCRIPT.parent.parent / "deploy/next_epochs.py")
