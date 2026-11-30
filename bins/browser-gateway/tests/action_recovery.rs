@@ -152,6 +152,7 @@ impl GatewayWorkerClient for RecoveryWorker {
                             self.id.clone()
                         },
                         session: WorkerSessionReceipt {
+                            backend: browserd_core::SessionBackend::Chromium,
                             fence,
                             lifecycle: *self.lifecycle.lock().expect("lifecycle"),
                             primary_page_id: PageId::new(),

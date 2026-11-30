@@ -1839,7 +1839,7 @@ fn reserve(
     })
 }
 
-fn run<F, T>(runtime: &Handle, future: F) -> Result<T, DependencyError>
+pub(crate) fn run<F, T>(runtime: &Handle, future: F) -> Result<T, DependencyError>
 where
     F: Future<Output = T> + Send,
     T: Send,

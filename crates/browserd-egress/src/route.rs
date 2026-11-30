@@ -362,10 +362,16 @@ impl RouteRegistry {
     }
 
     pub fn prepare_shard(&self, fence: &ShardFence) -> Result<(), RouteError> {
+        self.prepare_shard_locked(&mut self.lock_state(), fence)
+    }
+    fn prepare_shard_locked(
+        &self,
+        state: &mut RouteState,
+        fence: &ShardFence,
+    ) -> Result<(), RouteError> {
         if self.max_lease_millis.is_none() || !self.limits.is_valid() {
             return Err(RouteError::InvalidRegistryConfig);
         }
-        let mut state = self.lock_state();
         let worker_id = fence.owner().worker_id();
         let worker_epoch = fence.owner().worker_epoch().get();
         let high_watermark = state.worker_epoch_high_watermarks.get(worker_id).copied();
@@ -455,6 +461,32 @@ impl RouteRegistry {
         binding: RouteBinding,
         now: MonotonicMillis,
     ) -> Result<RouteIdentity, RouteError> {
+        self.bind_locked(&mut self.lock_state(), claim, binding, now)
+    }
+    pub(crate) fn bind_session_route(
+        &self,
+        claim: &RouteClaim,
+        binding: RouteBinding,
+        now: MonotonicMillis,
+    ) -> Result<RouteIdentity, RouteError> {
+        let mut state = self.lock_state();
+        if state.shards.contains_key(claim.source_shard()) {
+            return Err(RouteError::ShardFenceMismatch);
+        }
+        self.prepare_shard_locked(&mut state, claim.fence().shard())?;
+        let result = self.bind_locked(&mut state, claim, binding, now);
+        if result.is_err() {
+            state.shards.remove(claim.source_shard());
+        }
+        result
+    }
+    fn bind_locked(
+        &self,
+        state: &mut RouteState,
+        claim: &RouteClaim,
+        binding: RouteBinding,
+        now: MonotonicMillis,
+    ) -> Result<RouteIdentity, RouteError> {
         if claim.source_shard() != &binding.shard_id {
             return Err(RouteError::SourceShardMismatch);
         }
@@ -471,14 +503,13 @@ impl RouteRegistry {
             return Err(RouteError::InvalidRegistryConfig);
         }
         self.validate_expiry(now, binding.expires_at)?;
-        let mut state = self.lock_state();
         let fence = claim.fence().clone();
         if state
             .active
             .get(&fence)
             .is_some_and(|entry| entry.binding.expires_at <= now)
         {
-            Self::retire_route(&mut state, &fence);
+            Self::retire_route(state, &fence);
         }
         if let Some(retired) = state.retired.get(&fence) {
             Self::validate_claim(&retired.claim, claim)?;
@@ -585,6 +616,25 @@ impl RouteRegistry {
         }
         retired.released = true;
         Ok(())
+    }
+
+    /// Retire a dedicated programmatic ingress without cancelling another route in the shard.
+    pub(crate) fn finish_session_route(&self, claim: &RouteClaim) -> bool {
+        if self.revoke(claim).is_err() || self.release_route(claim).is_err() {
+            return false;
+        }
+        let mut state = self.lock_state();
+        let Some(shard) = state.shards.get_mut(claim.source_shard()) else {
+            return true;
+        };
+        if &shard.fence == claim.fence().shard()
+            && shard.routes.is_empty()
+            && shard.active_connections == 0
+        {
+            shard.cancellation.cancel();
+            shard.lifecycle = ShardRouteLifecycle::Released;
+        }
+        true
     }
 
     pub fn revoke_shard(&self, fence: &ShardFence) -> Result<usize, RouteError> {

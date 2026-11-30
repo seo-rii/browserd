@@ -484,7 +484,10 @@ impl<B: ProductionSandboxControl> ProductionSessionShardFactory<B> {
         options: &WorkerSessionOptionsV1,
         isolation: WorkerIsolationProfile,
     ) -> Result<ProvisionedSessionShard, DependencyError> {
-        if !options.is_valid()
+        if options
+            .backend
+            .is_some_and(|backend| !backend.is_chromium())
+            || !options.is_valid()
             || options.network_policy_id != self.config.egress_policy.profile()
             || self.config.egress_policy.profile() != "public-web-default"
             || options.network_class != "public"

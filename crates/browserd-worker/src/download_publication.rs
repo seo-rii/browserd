@@ -3,7 +3,7 @@ use std::io::Read;
 use crate::{
     Artifact, ArtifactContentMetadata, ArtifactContentSource, ArtifactEvent, ArtifactId,
     ArtifactRecord, ArtifactScanVerdict, ArtifactState, ArtifactStoreRequest, AuthenticatedPeer,
-    BrowserDownloadCompletion, ChromiumDriver, OwnershipFence, PendingDownloadRollback,
+    BrowserDownloadCompletion, BrowserDriver, OwnershipFence, PendingDownloadRollback,
     SandboxClient, SessionId, SessionLifecycle, WorkerArtifactSnapshot, WorkerControlPlane,
     WorkerError, validate_fence,
 };
@@ -11,7 +11,7 @@ use crate::{
 const MAX_COMPLETIONS_PER_PASS: usize = 4;
 const MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024;
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     /// Maintenance publishes bounded completed downloads independently of client polling.
     /// One rejected download does not prevent other sessions from being reconciled.
     pub fn reconcile_browser_downloads_due(

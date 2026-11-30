@@ -12,6 +12,7 @@ mod ingress;
 #[cfg(test)]
 mod ingress_tests;
 mod ip_policy;
+mod kitesurf_read;
 mod manager;
 #[cfg(test)]
 mod manager_tests;
@@ -39,6 +40,7 @@ pub use data_plane::{
 };
 pub use ingress::{AcceptedRouteIngress, RouteIngressError, RouteIngressListener};
 pub use ip_policy::{IpDenyReason, IpPolicy};
+pub use kitesurf_read::{KitesurfReadError, KitesurfReadGrant};
 pub use manager::{
     AcceptedIngressHandler, AttachmentManager, AttachmentManagerError, IngressHandlerError,
 };

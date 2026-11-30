@@ -104,6 +104,18 @@ impl CgroupLimits {
             cpu_period,
         })
     }
+    /// Controller settings shared by dedicated Chromium and Kitesurf processes.
+    pub fn controller_values(self) -> [(&'static str, String); 7] {
+        [
+            ("memory.max", self.memory_max.to_string()),
+            ("memory.high", self.memory_high.to_string()),
+            ("memory.swap.max", "0".into()),
+            ("memory.oom.group", "1".into()),
+            ("pids.max", self.pids_max.to_string()),
+            ("cpu.max", format!("{} {}", self.cpu_quota, self.cpu_period)),
+            ("cpu.weight", "100".into()),
+        ]
+    }
 }
 
 #[derive(Debug)]
@@ -4429,31 +4441,10 @@ where
                     "created cgroup path resolved through a symlink".into(),
                 ));
             }
-            self.filesystem.write_file(
-                &cgroup_path.join("memory.max"),
-                &self.config.limits.memory_max.to_string(),
-            )?;
-            self.filesystem.write_file(
-                &cgroup_path.join("memory.high"),
-                &self.config.limits.memory_high.to_string(),
-            )?;
-            self.filesystem
-                .write_file(&cgroup_path.join("memory.swap.max"), "0")?;
-            self.filesystem
-                .write_file(&cgroup_path.join("memory.oom.group"), "1")?;
-            self.filesystem.write_file(
-                &cgroup_path.join("pids.max"),
-                &self.config.limits.pids_max.to_string(),
-            )?;
-            self.filesystem.write_file(
-                &cgroup_path.join("cpu.max"),
-                &format!(
-                    "{} {}",
-                    self.config.limits.cpu_quota, self.config.limits.cpu_period
-                ),
-            )?;
-            self.filesystem
-                .write_file(&cgroup_path.join("cpu.weight"), "100")?;
+            for (controller, value) in self.config.limits.controller_values() {
+                self.filesystem
+                    .write_file(&cgroup_path.join(controller), &value)?;
+            }
             self.filesystem.create_directory(&runtime_path)?;
             self.update_provision(spec.shard_id(), &backend_token, |provision| {
                 provision.runtime_created = true;
