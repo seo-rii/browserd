@@ -180,6 +180,7 @@ impl Harness {
                 )
             })?;
         Ok(WorkerSessionOptionsV1 {
+            backend: None,
             workload_class_hint: "production-kernel-probe".into(),
             viewport: browserd_worker::WorkerViewport {
                 width: 800,

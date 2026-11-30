@@ -93,6 +93,7 @@ impl GatewayWorkerClient for NoBrowser {
         };
         let receipt =
             WorkerCreateSessionReceipt {
+                backend: browserd_core::SessionBackend::Chromium,
                 operation_id: request.operation_id.clone(),
                 tenant_id: request.tenant_id.clone(),
                 session_id: SessionId::new(),

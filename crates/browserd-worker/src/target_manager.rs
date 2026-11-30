@@ -48,6 +48,7 @@ pub trait TargetManagerBackend: BootstrapBackend + Send + 'static {
 }
 
 pub trait TargetManagerDrain: Send + Sync + 'static {
+    /// Signal the start of draining. Cleanup must not wait here for the owner actor.
     fn begin_drain(&self);
 }
 
@@ -76,19 +77,23 @@ impl<D: TargetManagerDrain> TargetManagerIngress<D> {
         match self.sender.try_send(event) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                taint_and_drain(&self.state, &*self.drain);
+                self.taint_and_drain();
                 Err(TargetManagerIngressError::Overflow)
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                taint_and_drain(&self.state, &*self.drain);
+                self.taint_and_drain();
                 Err(TargetManagerIngressError::Closed)
             }
         }
     }
 
     pub(crate) fn fail_closed(&self, event: TargetManagerEvent) {
-        taint_and_drain(&self.state, &*self.drain);
+        self.taint_and_drain();
         let _ignored = self.sender.try_send(event);
+    }
+
+    pub(crate) fn taint_and_drain(&self) {
+        taint_and_drain(&self.state, &*self.drain);
     }
 }
 

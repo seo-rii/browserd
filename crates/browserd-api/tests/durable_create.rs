@@ -35,7 +35,7 @@ const CREATE_JSON: &str = r#"{
   "isolation":"shared_context",
   "workload_class_hint":"interactive",
   "viewport":{"width":1280,"height":720,"device_scale_factor":1},
-  "locale":"ko-KR",
+  "locale":"fr-FR",
   "timezone":"Asia/Seoul",
   "user_agent":null,
   "network_policy_id":"public-web-default",
@@ -80,6 +80,7 @@ impl RuntimeApiBackend for RecordingRuntime {
     ) -> RuntimeCreateResult {
         self.calls.fetch_add(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
+            backend: request.backend.unwrap_or_default(),
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: 1,
@@ -609,6 +610,7 @@ fn expired_dispatch_lease_has_one_recovery_owner_and_persists_the_terminal_resul
         CoordinationActorConfig::new(32, 8, Duration::from_secs(1), Duration::from_secs(1))?,
     )?;
     let recovered_session = SessionResource {
+        backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
         incarnation: 1,
@@ -727,6 +729,7 @@ fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
     let database = MemoryCoordinationDatabase::default();
     let coordination = actor(database.clone());
     let session = SessionResource {
+        backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
         incarnation: 1,
@@ -863,6 +866,7 @@ impl RuntimeApiBackend for SlowRuntime {
         thread::sleep(Duration::from_millis(500));
         self.active.fetch_sub(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
+            backend: browserd_core::SessionBackend::Chromium,
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: 1,
@@ -1037,6 +1041,7 @@ impl RuntimeApiBackend for DeferredManagedRuntime {
             };
         }
         RuntimeCreateResult::Succeeded(SessionResource {
+            backend: browserd_core::SessionBackend::Chromium,
             id: self.session.clone(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: 1,
@@ -1154,5 +1159,111 @@ fn managed_uncertain_reply_returns_accepted_operation_without_releasing_dispatch
     assert_eq!(records[0].2, records[1].2);
     assert_eq!(records[0].3, records[1].3);
     assert!(records[1].1 > records[0].1);
+    Ok(())
+}
+
+#[test]
+fn stored_backend_is_fixed_and_legacy_intents_recover_as_chromium()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+
+    let mut legacy: serde_json::Value = serde_json::from_str(CREATE_JSON)?;
+    legacy["locale"] = json!("ko-KR");
+    let mut explicit = legacy.clone();
+    explicit["backend"] = json!("chromium");
+    let now = Utc::now();
+    let recover = |body, policy| {
+        let intent = RecoverableCreateIntent::new(
+            &OperationId::new(),
+            body,
+            now,
+            now + chrono::Duration::seconds(30),
+            policy,
+        )?;
+        Ok::<_, Box<dyn std::error::Error>>(SessionCreateRequest::from_admitted_intent(&intent)?)
+    };
+    assert_eq!(recover(legacy.clone(), json!({}))?.backend, None);
+    assert_eq!(
+        recover(explicit.clone(), json!({"backend":"chromium"}))?.backend,
+        Some(browserd_core::SessionBackend::Chromium)
+    );
+    assert!(recover(explicit.clone(), json!({})).is_err());
+    assert!(recover(explicit, json!({"backend":"kitesurf"})).is_err());
+
+    let mut previously_admitted = legacy.clone();
+    previously_admitted["backend"] = json!("kitesurf");
+    assert_eq!(
+        recover(previously_admitted, json!({"backend":"kitesurf"}))?.backend,
+        Some(browserd_core::SessionBackend::Kitesurf)
+    );
+
+    for backend in [json!("unknown"), json!(null)] {
+        let mut body = legacy.clone();
+        body["backend"] = backend;
+        assert!(decode_session_create(&body.to_string()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn incompatible_explicit_backend_replays_its_rejection_without_worker_allocation()
+-> Result<(), Box<dyn Error>> {
+    let database = MemoryCoordinationDatabase::default();
+    let runtime = Arc::new(RecordingRuntime::new());
+    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
+    let key = Uuid::new_v4().to_string();
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.backend = Some(browserd_core::SessionBackend::Kitesurf);
+    let submit = || {
+        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
+        router
+            .execute(&principal, create_request(body.clone(), key.clone()))
+            .map(create_response)
+    };
+    let first = submit()?;
+    assert_eq!(first.state(), CreateOperationState::Failed);
+    assert_eq!(
+        first.failure().map(|failure| failure.code.as_str()),
+        Some("invalid_request")
+    );
+    assert_eq!(first.id(), submit()?.id());
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn compatible_implicit_session_pins_kitesurf_and_replays_without_a_second_dispatch()
+-> Result<(), Box<dyn Error>> {
+    let database = MemoryCoordinationDatabase::default();
+    let runtime = Arc::new(RecordingRuntime::new());
+    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
+    let key = Uuid::new_v4().to_string();
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.locale = "ko-KR".into();
+    let submit = || {
+        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
+        router
+            .execute(&principal, create_request(body.clone(), key.clone()))
+            .map(create_response)
+    };
+    let first = submit()?;
+    assert_eq!(first.state(), CreateOperationState::Succeeded);
+    let snapshot = actor(database.clone())
+        .get(principal.tenant_id(), first.id())?
+        .expect("intent");
+    assert!(
+        snapshot
+            .intent()
+            .canonical_request()
+            .get("backend")
+            .is_none()
+    );
+    assert_eq!(snapshot.intent().policy_context()["backend"], "kitesurf");
+    assert_eq!(
+        SessionCreateRequest::from_admitted_intent(snapshot.intent())?.backend,
+        Some(browserd_core::SessionBackend::Kitesurf)
+    );
+    assert_eq!(submit()?.id(), first.id());
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }

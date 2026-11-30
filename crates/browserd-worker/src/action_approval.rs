@@ -15,7 +15,7 @@ pub(crate) struct TypedActionAdmission {
     pub(crate) secret_grant: Option<SecretGrant>,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub(crate) fn expire_action_approvals(
         &self,
         session: &mut SessionState,

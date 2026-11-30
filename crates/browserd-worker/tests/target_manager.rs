@@ -197,6 +197,7 @@ async fn target_managed_runtime_preserves_owned_context_options_and_full_identit
     let session_id = SessionId::new();
     let ownership = OwnershipFence::new(WorkerId::new("target-worker").unwrap(), 9, 41, 7);
     let options = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1_280,

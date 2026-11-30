@@ -47,6 +47,8 @@ def array(value: Any, check: Callable[[Any], None]) -> None:
 def session(value: Any) -> None:
     value = obj(value)
     string(value.get("id"))
+    if "backend" in value:
+        state(value["backend"], {"chromium", "kitesurf"})
     state(value.get("state"), SESSION_STATES)
     state(value.get("lifecycle"), SESSION_STATES)
     require(value["state"] == value["lifecycle"])
