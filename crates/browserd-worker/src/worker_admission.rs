@@ -5,7 +5,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use browserd_core::{LeaseId, TenantId, WorkerId};
+use browserd_core::{LeaseId, SessionBackend, TenantId, WorkerId};
 pub use browserd_fleet::ResourceVector;
 pub use browserd_fleet::ResourceVector as FleetResourceVector;
 use browserd_session::{OwnershipFence, SessionLifecycle};
@@ -78,6 +78,7 @@ impl<'de> Deserialize<'de> for WorkerTenantAssignment {
 
 #[derive(Clone, Debug)]
 pub struct WorkerAdmissionPolicy {
+    only_backend: Option<SessionBackend>,
     compatibility_digest: [u8; 32],
     capacity: ResourceVector,
     budgets: Vec<WorkerAdmissionBudget>,
@@ -128,6 +129,7 @@ impl WorkerAdmissionPolicy {
             return Err(WorkerError::InvalidConfiguration);
         }
         Ok(Self {
+            only_backend: None,
             compatibility_digest,
             capacity,
             budgets,
@@ -135,6 +137,12 @@ impl WorkerAdmissionPolicy {
             exclusive,
         })
     }
+    #[must_use]
+    pub fn with_only_backend(mut self, backend: SessionBackend) -> Self {
+        self.only_backend = Some(backend);
+        self
+    }
+
     pub(crate) fn validate(
         &self,
         worker_id: &WorkerId,
@@ -202,6 +210,8 @@ impl WorkerReservationPhase {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerCapacityReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_backend: Option<SessionBackend>,
     pub worker_id: WorkerId,
     pub worker_epoch: u64,
     pub worker_boot_nonce: LeaseId,
@@ -474,6 +484,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             worker.admission.observed = Some(observation);
         }
         Ok(WorkerCapacityReceipt {
+            only_backend: policy.only_backend,
             worker_id: self.config.worker_id.clone(),
             worker_epoch: self.config.worker_epoch,
             worker_boot_nonce: worker.admission.boot_nonce.clone(),
@@ -558,6 +569,9 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         let selected_isolation = self.reserved_create_isolation(&request)?;
         if !request.request.is_valid()
             || request.request.expected_worker_epoch != self.config.worker_epoch
+            || policy.only_backend.is_some_and(|backend| {
+                backend != request.request.options.backend.unwrap_or_default()
+            })
             || request.compatibility_digest != policy.compatibility_digest
             || !(1..=300_000).contains(&request.ttl_millis)
             || policy

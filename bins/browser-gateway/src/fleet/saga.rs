@@ -158,7 +158,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 .transpose()
                 .map_err(action_coordination_api_error)?,
         )
-        .map_err(action_coordination_api_error)?;
+        .map_err(action_coordination_api_error)?
+        .with_only_backend(receipt.only_backend);
         self.actions
             .observe_fleet_worker(observation, OBSERVATION_TTL)
             .map_err(action_coordination_api_error)
@@ -319,9 +320,16 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 "heavy" => GatewaySessionWorkload::Heavy,
                 _ => return Err(ApiError::invalid_request("unsupported fleet workload")),
             };
-            let mut profiles = fleet.inventory.config.profiles().iter().filter(|profile| {
+            let backend = body.backend.unwrap_or_default();
+            let matching = fleet.inventory.config.profiles().iter().filter(|profile| {
                 profile.isolation() == requested && profile.workload() == workload
             });
+            // An engine-specific budget takes precedence over the shared budget.
+            let has_specific = matching
+                .clone()
+                .any(|profile| profile.backend() == Some(backend));
+            let mut profiles =
+                matching.filter(|profile| profile.backend() == has_specific.then_some(backend));
             let profile = profiles
                 .next()
                 .ok_or_else(|| ApiError::invalid_request("fleet profile is not configured"))?;
@@ -339,7 +347,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 dispatch.accepted_at(),
                 dispatch.admission_deadline(),
             )
-            .map_err(action_coordination_api_error)?;
+            .map_err(action_coordination_api_error)?
+            .with_backend(backend);
             self.actions
                 .enqueue_session_admission(request)
                 .map_err(action_coordination_api_error)?
