@@ -2919,6 +2919,16 @@ mod shared_context_pool;
 #[test]
 #[ignore = "requires a packaged Kitesurf runtime, native broker and controlled HTTP origin"]
 fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
+    run_dedicated_kitesurf_session("en-US", "UTC");
+}
+
+#[test]
+#[ignore = "requires a packaged Kitesurf runtime, native broker and controlled HTTP origin"]
+fn korean_kitesurf_session_navigates_reads_and_reaps() {
+    run_dedicated_kitesurf_session("ko-KR", "Asia/Seoul");
+}
+
+fn run_dedicated_kitesurf_session(locale: &str, timezone: &str) {
     use browserd_core::SessionBackend;
     use browserd_worker::{
         ActionExecutionResult, WorkerActionCommand, WorkerIsolationProfile, WorkerNavigateWaitUntil,
@@ -2987,8 +2997,8 @@ fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
         .expect("router");
     let mut options = native_session_options();
     options.backend = Some(SessionBackend::Kitesurf);
-    options.locale = "en-US".into();
-    options.timezone = "UTC".into();
+    options.locale = locale.into();
+    options.timezone = timezone.into();
     options.network_policy_id = "public-web-default".into();
     let context = router
         .create_context_owned_with_placement(
