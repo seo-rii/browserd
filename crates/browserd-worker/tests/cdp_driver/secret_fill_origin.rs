@@ -412,6 +412,17 @@ async fn legacy_secret_fill_refuses_a_navigation_after_inspection_without_failin
             !serde_json::to_string(&commands).unwrap().contains(SECRET),
             "{event}"
         );
+        let resolve = commands
+            .iter()
+            .rfind(|command| command["method"] == "DOM.resolveNode")
+            .unwrap();
+        assert!(
+            resolve["params"]["executionContextId"].is_number(),
+            "{event}"
+        );
+        let last = commands.last().unwrap();
+        assert_eq!(last["method"], "Runtime.releaseObject", "{event}");
+        assert_eq!(last["params"]["objectId"], "secret-input", "{event}");
         assert!(shard_intact(&mut page).await, "{event}");
     }
 }

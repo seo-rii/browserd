@@ -364,11 +364,11 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 url_revision: target.url_revision,
             },
         });
-        let backend = self.resolve_node_backend_id(&target_id, &target.node_ref)?;
+        let (frame, backend) = self.node_frame_guard(&target_id, &target.node_ref, true)?;
         let resolved = self
             .command_event_first(
                 "DOM.resolveNode",
-                json!({"backendNodeId":backend}),
+                json!({"backendNodeId":backend,"executionContextId":frame.realm.id}),
                 Some(route.session_id().to_owned()),
                 None,
                 None,
@@ -387,10 +387,25 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             .routes
             .get(&target_id)
             .ok_or(OwnerActorError::OutcomeUncertain)?;
-        if entry.target_incarnation != target.target_incarnation
+        if entry.route.ownership_fence() != &target.fence {
+            return Err(OwnerActorError::UnknownOwnership);
+        }
+        if self.validate_frame_guard(&frame).is_err()
+            || entry.target_incarnation != target.target_incarnation
             || entry.frame_document_epoch != target.frame_document_epoch
             || entry.url_revision != target.url_revision
         {
+            // A same-document navigation leaves its remote objects alive on this CDP session.
+            let _ = self
+                .command_event_first(
+                    "Runtime.releaseObject",
+                    json!({"objectId":object}),
+                    Some(route.session_id().to_owned()),
+                    None,
+                    None,
+                    Some(deadline),
+                )
+                .await;
             return Err(OwnerActorError::Rejected);
         }
 
