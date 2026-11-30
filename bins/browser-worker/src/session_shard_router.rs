@@ -301,7 +301,7 @@ impl ProvisionedSessionShard {
     }
 }
 
-pub struct SessionShardRouter<F, A> {
+pub struct SessionShardRouter<F: ?Sized, A> {
     worker_id: WorkerId,
     worker_epoch: u64,
     factory: Arc<F>,
@@ -385,7 +385,7 @@ impl Drop for ActiveCall {
 
 impl<F, A> SessionShardRouter<F, A>
 where
-    F: SessionShardFactory,
+    F: SessionShardFactory + ?Sized,
     A: RoutedArtifactStore,
 {
     pub fn new(
@@ -1035,7 +1035,7 @@ where
 
 impl<F, A> BrowserDriver for SessionShardRouter<F, A>
 where
-    F: SessionShardFactory,
+    F: SessionShardFactory + ?Sized,
     A: RoutedArtifactStore,
 {
     #[allow(clippy::too_many_arguments)]
@@ -1571,7 +1571,7 @@ where
 
 impl<F, A> SandboxClient for SessionShardRouter<F, A>
 where
-    F: SessionShardFactory,
+    F: SessionShardFactory + ?Sized,
     A: RoutedArtifactStore,
 {
     fn qualify(&self) -> Result<(), DependencyError> {

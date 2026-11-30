@@ -554,8 +554,13 @@ are present in this release.
 
 `scripts/package_release.py` produces a deterministic gzip/tar archive containing
 the five binaries, built TypeScript SDK, Python wheel, viewer assets, deployment
-templates, verified Chromium files, source identity and SHA-256 inventory. It
-refuses secret and runtime-state paths. A deployment-qualified package requires
+templates, verified Chromium files, the Kitesurf runtime, source identity and SHA-256 inventory. It
+refuses secret and runtime-state paths. The deployment templates are the systemd
+units, `deploy/.env.example` and the helpers that the units and runbook run. The
+kernel probe lab, asset preparer, seccomp generator, validation-host setup, their
+examples and the deploy tests need a repository checkout, so they stay out of the
+archive, as do Python bytecode caches. Packaging refuses any other `deploy/` file
+until it is classified. A deployment-qualified package requires
 clean committed source, a build performed by the packager and passed reports for
 all five tiers. Kernel and soak reports must match the bundled Chromium artifact
 and the same target kernel and machine.
@@ -563,6 +568,7 @@ and the same target kernel and machine.
 ```sh
 python3 scripts/package_release.py --build \
   --chromium-artifact-root /approved/chromium \
+  --kitesurf-runtime /build/kitesurf-runtime \
   --gate-report /evidence/fast/report.json \
   --gate-report /evidence/adapter/report.json \
   --gate-report /evidence/process/report.json \
@@ -570,6 +576,8 @@ python3 scripts/package_release.py --build \
   --gate-report /evidence/soak/report.json \
   --require-qualified --output /releases/browserd.tar.gz
 ```
+
+Supply the output of the [Kitesurf runtime builder](services/kitesurf-host/README.md#build-and-configure-the-self-hosted-runtime) to the packager. Extract the archive under the configured release root. The worker launcher opens its bundled `kitesurf/workerd` and `kitesurf/host/runtime.capnp`.
 
 The build uses locked, offline Cargo and cached SDK build dependencies. Download
 dependencies in the build environment beforehand. `--binary-dir` with

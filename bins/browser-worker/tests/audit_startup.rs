@@ -178,3 +178,25 @@ fn production_requires_control_journal_before_epoch_mutation() -> Result<(), Box
     assert!(!directory.path().join("worker.epoch").exists());
     Ok(())
 }
+
+#[test]
+fn kitesurf_only_reaches_egress_configuration_without_sandbox_or_chromium()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = startup(dir.path())
+        .env("BROWSERD_WORKER_BACKENDS", "kitesurf")
+        .env_remove("BROWSERD_SANDBOX_SOCKET")
+        .env_remove("BROWSERD_SANDBOX_EXPECTED_SERVER_UID")
+        .env_remove("BROWSERD_SANDBOXD_EPOCH")
+        .env("BROWSERD_AUDIT_WAL_FILE", dir.path().join("audit.wal"))
+        .env(
+            "BROWSERD_CONTROL_EVENT_JOURNAL_FILE",
+            dir.path().join("ctl.journal"),
+        )
+        .output()?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)?.contains("BROWSERD_EGRESS_POLICY_PROFILE is required")
+    );
+    Ok(())
+}

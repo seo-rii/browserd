@@ -2953,31 +2953,38 @@ fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
         claims: AtomicUsize::new(0),
         kills: AtomicUsize::new(0),
     });
-    let factory =
-        ProductionSessionShardFactory::new(config, chromium.clone(), runtime.handle().clone())
-            .expect("factory")
-            .with_kitesurf(
-                browser_worker::KitesurfRuntime::new(
-                    Path::new(&setting("BROWSERD_KITESURF_WORKERD")),
-                    Path::new(&setting("BROWSERD_KITESURF_CONFIG")),
-                    setting("BROWSERD_KITESURF_BROKER").parse().expect("broker"),
-                    browser_worker::KitesurfCredential::File(Path::new(&setting(
-                        "BROWSERD_KITESURF_TOKEN_FILE",
-                    ))),
-                )
-                .expect("runtime config"),
-            );
+    let engine = browser_worker::KitesurfRuntime::new(
+        Path::new(&setting("BROWSERD_KITESURF_WORKERD")),
+        Path::new(&setting("BROWSERD_KITESURF_CONFIG")),
+        setting("BROWSERD_KITESURF_BROKER").parse().expect("broker"),
+        browser_worker::KitesurfCredential::File(Path::new(&setting(
+            "BROWSERD_KITESURF_TOKEN_FILE",
+        ))),
+    )
+    .expect("runtime config");
+    let factory: Arc<dyn SessionShardFactory> = if env::var("BROWSERD_WORKER_BACKENDS").as_deref()
+        == Ok("kitesurf")
+    {
+        Arc::new(browser_worker::KitesurfSessionShardFactory::new(
+            worker.clone(),
+            epoch,
+            EgressPolicyBinding::new("public-web-default", digest).expect("policy"),
+            Duration::from_secs(30),
+            runtime.handle().clone(),
+            engine,
+        ))
+    } else {
+        Arc::new(
+            ProductionSessionShardFactory::new(config, chromium.clone(), runtime.handle().clone())
+                .expect("factory")
+                .with_kitesurf(engine),
+        )
+    };
     let tenant = TenantId::new();
     let session = SessionId::new();
     let fence = OwnershipFence::new(worker.clone(), epoch, 1, 1);
-    let router = SessionShardRouter::new(
-        worker,
-        epoch,
-        Arc::new(factory),
-        Arc::new(RejectArtifacts),
-        1,
-    )
-    .expect("router");
+    let router = SessionShardRouter::new(worker, epoch, factory, Arc::new(RejectArtifacts), 1)
+        .expect("router");
     let mut options = native_session_options();
     options.backend = Some(SessionBackend::Kitesurf);
     options.locale = "en-US".into();

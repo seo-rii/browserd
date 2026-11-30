@@ -4,17 +4,21 @@ The host accepts browserd CDP connections on `/devtools/browser`. Each connectio
 
 ## Build and configure the self-hosted runtime
 
-On Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a fresh checkout at browserd's pinned engine revision, apply the bundled locale patch and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
+The single-host release includes the engine and host assets under `$BROWSERD_RELEASE_ROOT/kitesurf`. The packaged worker launcher uses these paths automatically.
+
+To build the bundle for a release on Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a checkout at browserd's pinned engine revision, apply browserd's locale patch and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
 
 ```sh
 git -C "$KITESURF_SOURCE" checkout --detach 615b974a367b8a1751893c2e569330a447c84f97
-git -C "$KITESURF_SOURCE" apply "$PWD/scripts/kitesurf/session-locale.patch"
+locale_patch="$PWD/scripts/kitesurf/session-locale.patch"
+git -C "$KITESURF_SOURCE" apply --reverse --check "$locale_patch" 2>/dev/null ||
+  git -C "$KITESURF_SOURCE" apply "$locale_patch"
 pnpm --dir "$KITESURF_SOURCE" install --frozen-lockfile
 pnpm --dir "$KITESURF_SOURCE" run build
 node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"
 ```
 
-Copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The default install directory is `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
+Pass the output directory to `scripts/package_release.py --kitesurf-runtime "$KITESURF_OUTPUT"` when assembling the release archive. For a standalone installation, copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The standalone worker binary defaults to `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
 
 | Variable | Value |
 | --- | --- |
@@ -23,7 +27,17 @@ Copy the whole output directory to the worker host. It contains the pinned worke
 | `BROWSERD_KITESURF_BROKER` | Loopback address and port of browser-egressd. Defaults to the configured egress control listener or `127.0.0.1:9081` |
 | `BROWSERD_KITESURF_TOKEN_FILE` | Optional mode-0600 credential file outside the host bundle. Defaults to the existing `BROWSERD_EGRESS_WORKER_TOKEN` credential |
 
+Korean sessions use the host time zone database entry at `/usr/share/zoneinfo/Asia/Seoul` and the ICU data in the pinned workerd executable.
+
 Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. The browser-worker systemd unit delegates the cgroup v2 CPU, memory and PID controllers. With another service manager, set `BROWSERD_KITESURF_CGROUP_ROOT` to a writable subtree with those controllers delegated. The worker applies the configured browserd sandbox limits to each session process. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
+
+### Kitesurf-only workers
+
+Set `BROWSERD_WORKER_BACKENDS=kitesurf` in the worker environment. The default `mixed` mode serves both engines. For systemd, install `deploy/systemd/kitesurf-only/browser-worker.service` as `browser-worker.service` in place of the mixed unit. It uses the same state and socket paths and depends directly on `browser-egressd`. Keep the ordinary worker cgroup, journal, Redis safety and egress configuration. Chromium files, the Chromium shared-context policy and sandboxd are unnecessary on this host.
+
+To provision a host without Chromium files, verify the release archive in staging and copy its `kitesurf/`, `bin/browser-worker`, `bin/browser-egressd`, and worker/egress units and startup helpers to the same relative paths in the release root. Unset `BROWSERD_SHARED_CONTEXT_POLICY_FILE` when reusing a mixed worker's environment.
+
+In a fleet, set `version` to 2 in this worker's admission policy and use `{"backend":"kitesurf","engine_revision":"615b974a367b8a1751893c2e569330a447c84f97"}` for `artifact_identity`. Configure its egress digest, capacity and budgets as usual. Its capacity receipt advertises Kitesurf and its sessions use dedicated processes. A direct single-worker gateway must send only Kitesurf sessions to this worker. Use a mixed worker for Chromium requests.
 
 ## Local fixtures
 
