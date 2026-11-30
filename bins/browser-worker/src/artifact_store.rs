@@ -456,6 +456,7 @@ impl ProductionArtifactStore {
             .try_lock()
             .map_err(|_| DependencyError::Rejected)?;
         let mut ledger = open_ledger(&config.root, &root_owner)?;
+        retention::clear_temp(&root_owner, "publications.tmp")?;
         let mut publications =
             Publications::open(root_owner.clone(), config.max_retained_artifacts)?;
         let mut retention = retention::Retention::open(
@@ -464,7 +465,6 @@ impl ProductionArtifactStore {
             retention_config,
         )?;
         retention::clear_temp(&root_owner, "quota.tmp")?;
-        retention::clear_temp(&root_owner, "publications.tmp")?;
         let recovery_maximum = config
             .max_retained_artifacts
             .max(ledger.charges.len())

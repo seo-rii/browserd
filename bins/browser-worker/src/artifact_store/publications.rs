@@ -1,5 +1,6 @@
 //! Durable publication authority, separate from storage completion and live browser ownership.
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::os::fd::AsFd;
 
@@ -20,6 +21,40 @@ pub(super) const JOURNAL_NAME: &str = "publications.journal";
 const HEADER: &[u8] = b"browserd-artifact-publications-v1\n";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 32 * 1024;
+/// Withdraw and delete frames reserved for every retained artifact.
+const CLEANUP_FRAMES: usize = 2;
+const CAPACITY_PREFIX: &str = "browserd-artifact-publications-v2 ";
+const MAX_HEADER_BYTES: usize = 128;
+
+fn journal_byte_limit(entries: usize) -> Result<u64, DependencyError> {
+    (entries as u64)
+        .checked_mul(CLEANUP_FRAMES as u64 * (MAX_RECORD_BYTES as u64 + 1))
+        .and_then(|reserved| reserved.checked_add(MAX_BYTES))
+        .ok_or(DependencyError::Rejected)
+}
+
+fn capacity_header(entries: usize) -> Vec<u8> {
+    let capacity = format!("{CAPACITY_PREFIX}{entries}");
+    let digest = hex::encode(Sha256::digest(capacity.as_bytes()));
+    format!("{capacity} {digest}\n").into_bytes()
+}
+
+fn stored_capacity(header: &[u8]) -> Result<usize, DependencyError> {
+    if header == HEADER {
+        return Ok(0);
+    }
+    let entries = std::str::from_utf8(header)
+        .ok()
+        .and_then(|text| text.strip_prefix(CAPACITY_PREFIX))
+        .and_then(|text| text.split_once(' '))
+        .and_then(|(count, _)| count.parse::<usize>().ok())
+        .filter(|entries| *entries > 0)
+        .ok_or(DependencyError::Rejected)?;
+    if capacity_header(entries) != header {
+        return Err(DependencyError::Rejected);
+    }
+    Ok(entries)
+}
 type IndexKey = (TenantId, SessionId, ArtifactId);
 
 fn index_key(key: &ArtifactKey) -> IndexKey {
@@ -269,6 +304,9 @@ pub(super) struct Publications {
     file: File,
     root: Arc<File>,
     bytes: u64,
+    max_bytes: u64,
+    stored_entries: usize,
+    cleanup_entries: usize,
     sequence: u64,
     digest: [u8; 32],
     healthy: bool,
@@ -451,43 +489,63 @@ impl Publications {
             || metadata.mode() & 0o777 != 0o600
             || metadata.nlink() != 1
             || metadata.uid() != nix::unistd::Uid::effective().as_raw()
-            || metadata.len() > MAX_BYTES
         {
             return Err(DependencyError::Rejected);
         }
-        let mut bytes = Vec::with_capacity(
-            usize::try_from(metadata.len()).map_err(|_| DependencyError::Rejected)?,
-        );
         file.seek(SeekFrom::Start(0))
-            .and_then(|_| {
-                Read::by_ref(&mut file)
-                    .take(MAX_BYTES + 1)
-                    .read_to_end(&mut bytes)
-            })
             .map_err(|_| DependencyError::Unavailable)?;
-        if bytes.len() as u64 != metadata.len()
-            || !bytes.starts_with(HEADER)
-            || !bytes.ends_with(b"\n")
-        {
+        let mut reader =
+            BufReader::new(file.try_clone().map_err(|_| DependencyError::Unavailable)?);
+        let mut line = Vec::new();
+        Read::by_ref(&mut reader)
+            .take(MAX_HEADER_BYTES as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| DependencyError::Unavailable)?;
+        // Read only the bounded, checksummed header before allowing an enlarged journal.
+        // A previously granted capacity survives a lower quota and the retirement of its objects.
+        let stored_entries = stored_capacity(&line)?;
+        if metadata.len() > journal_byte_limit(stored_entries)? {
             return Err(DependencyError::Rejected);
         }
+        let cleanup_entries = maximum_entries.max(stored_entries);
+        let max_bytes = journal_byte_limit(cleanup_entries)?;
+        let mut consumed = line.len() as u64;
+        let mut notifications = Notifications::default();
+        notifications.set_cleanup_capacity(stored_entries)?;
         let mut registry = Self {
             file,
             root,
             bytes: metadata.len(),
+            max_bytes,
+            stored_entries,
+            cleanup_entries,
             sequence: 0,
             digest: [0; 32],
             healthy: true,
-            maximum_entries: maximum_entries
-                .max(bytes.iter().filter(|byte| **byte == b'\n').count()),
+            // Only used while replaying. Every entry must have its own verified journal record.
+            maximum_entries: usize::try_from(metadata.len())
+                .map_err(|_| DependencyError::Rejected)?,
             entries: BTreeMap::new(),
             staged: HashMap::new(),
-            notifications: Notifications::default(),
+            notifications,
             quarantine: BTreeMap::new(),
             quarantine_retired_before: 0,
         };
-        let body = &bytes[HEADER.len()..];
-        for line in body.split_inclusive(|byte| *byte == b'\n') {
+        loop {
+            line.clear();
+            let count = Read::by_ref(&mut reader)
+                .take(MAX_RECORD_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| DependencyError::Unavailable)?;
+            if count == 0 {
+                break;
+            }
+            consumed = consumed
+                .checked_add(count as u64)
+                .ok_or(DependencyError::Rejected)?;
+            if consumed > metadata.len() {
+                return Err(DependencyError::Rejected);
+            }
             let line = line.strip_suffix(b"\n").ok_or(DependencyError::Rejected)?;
             if line.is_empty() || line.len() > MAX_RECORD_BYTES {
                 return Err(DependencyError::Rejected);
@@ -510,6 +568,9 @@ impl Publications {
             registry.sequence = envelope.record.sequence;
             registry.digest = envelope.digest;
         }
+        if consumed != metadata.len() {
+            return Err(DependencyError::Rejected);
+        }
         registry.ensure_healthy()?;
         registry.maximum_entries = maximum_entries
             .checked_add(registry.entries.len())
@@ -518,6 +579,9 @@ impl Publications {
         registry
             .notifications
             .validate_replay(registry.cleanup_reserves())?;
+        registry
+            .notifications
+            .set_cleanup_capacity(cleanup_entries)?;
         if !registry.notifications.initialized() {
             registry.append_record(
                 None,
@@ -776,11 +840,20 @@ impl Publications {
         let reserved_bytes = (reserves as u64)
             .checked_mul(MAX_RECORD_BYTES as u64 + 1)
             .ok_or(DependencyError::Rejected)?;
-        if next
-            .checked_add(reserved_bytes)
-            .is_none_or(|total| total > MAX_BYTES)
+        let stored_byte_limit = journal_byte_limit(self.stored_entries)?;
+        let uses_expanded_capacity = self.cleanup_entries > self.stored_entries
+            && (next
+                .checked_add(reserved_bytes)
+                .is_none_or(|total| total > stored_byte_limit)
+                || candidate
+                    .check_capacity_for(reserves, self.stored_entries * CLEANUP_FRAMES)
+                    .is_err());
+        if uses_expanded_capacity
+            || next
+                .checked_add(reserved_bytes)
+                .is_none_or(|total| total > self.max_bytes)
         {
-            self.rewrite(None)?;
+            self.rewrite(None, self.cleanup_entries)?;
             // Physical sequence/digest changed; re-encode this same immutable notification.
             let mut envelope: Envelope = serde_json::from_slice(&encoded[..encoded.len() - 1])
                 .map_err(|_| DependencyError::Rejected)?;
@@ -801,7 +874,7 @@ impl Publications {
                 .ok_or(DependencyError::Rejected)?;
             if next
                 .checked_add(reserved_bytes)
-                .is_none_or(|total| total > MAX_BYTES)
+                .is_none_or(|total| total > self.max_bytes)
             {
                 return Err(DependencyError::Rejected);
             }
@@ -1136,7 +1209,7 @@ impl Publications {
         {
             return Err(DependencyError::Rejected);
         }
-        self.rewrite(Some(key))?;
+        self.rewrite(Some(key), self.stored_entries)?;
         self.entries.remove(&index_key(key));
         self.staged.remove(key);
         Ok(())
@@ -1144,11 +1217,15 @@ impl Publications {
     pub fn compact_if_needed(&mut self, threshold: u64, now: u64) -> Result<(), DependencyError> {
         self.notifications.advance_clock(now);
         if self.bytes >= threshold {
-            self.rewrite(None)?;
+            self.rewrite(None, self.stored_entries)?;
         }
         Ok(())
     }
-    fn rewrite(&mut self, omit: Option<&ArtifactKey>) -> Result<(), DependencyError> {
+    fn rewrite(
+        &mut self,
+        omit: Option<&ArtifactKey>,
+        mut capacity: usize,
+    ) -> Result<(), DependencyError> {
         self.ensure_healthy()?;
         let mut bytes = HEADER.to_vec();
         let mut sequence = 0u64;
@@ -1176,7 +1253,7 @@ impl Publications {
             }
             bytes.extend(encoded);
             bytes.push(b'\n');
-            if bytes.len() as u64 > MAX_BYTES {
+            if bytes.len() as u64 > self.max_bytes {
                 return Err(DependencyError::Rejected);
             }
         }
@@ -1206,7 +1283,7 @@ impl Publications {
             serde_json::to_writer(&mut bytes, &Envelope { record, digest })
                 .map_err(|_| DependencyError::Rejected)?;
             bytes.push(b'\n');
-            if bytes.len() as u64 > MAX_BYTES {
+            if bytes.len() as u64 > self.max_bytes {
                 return Err(DependencyError::Rejected);
             }
         }
@@ -1243,14 +1320,34 @@ impl Publications {
             }
             bytes.extend(encoded);
             bytes.push(b'\n');
-            if bytes.len() as u64 > MAX_BYTES {
+            if bytes.len() as u64 > self.max_bytes {
                 return Err(DependencyError::Rejected);
             }
         }
-        match super::retention::replace_file(&self.root, JOURNAL_NAME, "publications.tmp", &bytes) {
+        let header_growth = if capacity == 0 {
+            0
+        } else {
+            capacity_header(capacity).len() - HEADER.len()
+        };
+        if (bytes.len() as u64).saturating_add(header_growth as u64) > journal_byte_limit(capacity)?
+        {
+            capacity = self.cleanup_entries;
+        }
+        if capacity > 0 {
+            // Publish the increased bound atomically with the journal that needs it.
+            bytes.splice(..HEADER.len(), capacity_header(capacity));
+        }
+        match super::retention::replace_file(
+            &self.root,
+            JOURNAL_NAME,
+            "publications.tmp",
+            &bytes,
+            self.max_bytes,
+        ) {
             Ok(file) => {
                 self.file = file;
                 self.bytes = bytes.len() as u64;
+                self.stored_entries = capacity;
                 self.sequence = sequence;
                 self.digest = digest;
                 self.notifications.retire_rejections(now, &pins);
@@ -1442,6 +1539,132 @@ mod admission_tests {
         )
         .expect("publication");
         (root, runtime, store, publication)
+    }
+
+    #[test]
+    fn journal_holds_its_configured_maximum_of_live_publications_and_no_more() {
+        // Above both former ceilings: about 250 live artifacts from the byte reserve and 2048
+        // from the pending-notification reserve.
+        const CONFIGURED: usize = 2_100;
+        let root = tempfile::tempdir().expect("root");
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("private root");
+        let owner = Arc::new(File::open(root.path()).expect("root"));
+        let mut registry = Publications::open(owner.clone(), CONFIGURED).expect("authority");
+        let tenant = TenantId::new();
+        let session = SessionId::new();
+        let fence = OwnershipFence::new(WorkerId::new("capacity-test").expect("worker"), 1, 1, 1);
+        let stage = |registry: &mut Publications| {
+            let key = ArtifactKey::new(tenant.clone(), session.clone(), ArtifactId::new());
+            let metadata = ArtifactContentMetadata::new(
+                1,
+                ArtifactChecksum::new([1; 32]),
+                "text/plain",
+                ArtifactContentSource::Generated,
+                "capture",
+            )
+            .expect("metadata");
+            let generation = ArtifactObjectGeneration::new([1; 32]);
+            let publication = ArtifactPublication::new(
+                key.clone(),
+                fence.clone(),
+                metadata.clone(),
+                generation,
+                None,
+                None,
+                1000,
+                2000,
+            )
+            .expect("publication");
+            registry
+                .stage(
+                    key,
+                    StagedProvenance {
+                        fence: fence.clone(),
+                        metadata,
+                        generation,
+                        scan: None,
+                        scan_attestation: None,
+                    },
+                )
+                .expect("staged");
+            publication
+        };
+        let mut live = Vec::new();
+        for index in 0..CONFIGURED {
+            let publication = stage(&mut registry);
+            assert_eq!(registry.publish(&publication, 1000), Ok(()), "{index}");
+            live.push(publication);
+        }
+        // No notification was acknowledged, yet every artifact's cleanup stays admissible.
+        let first = &live[0];
+        registry.withdraw(first, true, 1001).expect("withdraw");
+        registry
+            .deleted(first.key(), Some(first.object_generation()), 1002)
+            .expect("delete");
+        // The configured maximum remains the bound, counting the deleted record until retirement.
+        let extra = stage(&mut registry);
+        assert_eq!(
+            registry.publish(&extra, 1003),
+            Err(DependencyError::Rejected)
+        );
+        drop(registry);
+        // Lowering the configured admission limit cannot strand previously retained objects.
+        let mut reopened = Publications::open(owner.clone(), 1).expect("restart at lower limit");
+        assert_eq!(reopened.published().count(), CONFIGURED - 1);
+        assert_eq!(reopened.records().len(), CONFIGURED);
+        reopened
+            .withdraw(&live[1], true, 1004)
+            .expect("drain after restart");
+        reopened
+            .deleted(live[1].key(), Some(live[1].object_generation()), 1005)
+            .expect("delete after restart");
+        drop(reopened);
+        let reopened = Publications::open(owner, 1).expect("second restart at lower limit");
+        assert_eq!(reopened.published().count(), CONFIGURED - 2);
+    }
+
+    #[test]
+    fn expanded_history_reopens_without_live_objects_after_a_limit_reduction() {
+        let root = tempfile::tempdir().expect("root");
+        let owner = Arc::new(File::open(root.path()).expect("root"));
+        let mut registry = Publications::open(owner.clone(), 10).expect("registry");
+        registry.rewrite(None, 10).expect("expanded header");
+        // A history of valid events whose objects have all been retired. JSON whitespace pads
+        // each frame to its legal maximum so the test only needs a few hundred records.
+        let mut file = std::io::BufWriter::new(registry.file.try_clone().expect("journal"));
+        let mut bytes = registry.bytes;
+        while bytes <= MAX_BYTES + 2 * (MAX_RECORD_BYTES as u64 + 1) {
+            let record = Record {
+                sequence: registry.sequence + 1,
+                previous: registry.digest,
+                operation: Operation::Quarantine,
+                publication: None,
+                notification: None,
+                notification_clock: None,
+                quarantine: Some(quarantine::Change::Watermark { before: 1 }),
+            };
+            let digest = Sha256::digest(serde_json::to_vec(&record).expect("record")).into();
+            let mut encoded = serde_json::to_vec(&Envelope { record, digest }).expect("frame");
+            encoded.resize(MAX_RECORD_BYTES, b' ');
+            encoded.push(b'\n');
+            file.write_all(&encoded).expect("history");
+            bytes += encoded.len() as u64;
+            registry.sequence += 1;
+            registry.digest = digest;
+        }
+        file.flush().expect("flush");
+        drop(file);
+        drop(registry);
+        for _ in 0..2 {
+            let registry = Publications::open(owner.clone(), 1).expect("bounded historical replay");
+            assert!(registry.records().is_empty());
+            assert_eq!(registry.bytes, bytes);
+        }
+
+        // A damaged capacity header cannot authorize additional input.
+        let mut header = capacity_header(10);
+        header[CAPACITY_PREFIX.len()] = b'9';
+        assert_eq!(stored_capacity(&header), Err(DependencyError::Rejected));
     }
 
     #[test]

@@ -159,8 +159,9 @@ pub(super) fn replace_file(
     name: &str,
     temp: &str,
     bytes: &[u8],
+    max_bytes: u64,
 ) -> Result<File, DependencyError> {
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(DependencyError::Rejected);
     }
     let flags =
@@ -193,19 +194,29 @@ pub(super) fn clear_temp(root: &File, name: &str) -> Result<(), DependencyError>
         Err(nix::errno::Errno::ENOENT) => return Ok(()),
         Err(_) => return Err(DependencyError::Rejected),
     };
-    check_private(&file)?;
+    // A partially written publication compaction can exceed the quota/retention file bound.
+    // Unlink the private temporary inode without reading it.
+    let limit = if name == "publications.tmp" {
+        u64::MAX
+    } else {
+        MAX_BYTES as u64
+    };
+    check_private_bounded(&file, limit)?;
     unlinkat(root.as_fd(), name, UnlinkatFlags::NoRemoveDir)
         .map_err(|_| DependencyError::Unavailable)?;
     root.sync_all()
         .map_err(|_| DependencyError::OutcomeUncertain)
 }
 fn check_private(file: &File) -> Result<(), DependencyError> {
+    check_private_bounded(file, MAX_BYTES as u64)
+}
+fn check_private_bounded(file: &File, limit: u64) -> Result<(), DependencyError> {
     let m = file.metadata().map_err(|_| DependencyError::Unavailable)?;
     if !m.is_file()
         || m.mode() & 0o777 != 0o600
         || m.nlink() != 1
         || m.uid() != nix::unistd::Uid::effective().as_raw()
-        || m.len() > MAX_BYTES as u64
+        || m.len() > limit
     {
         return Err(DependencyError::Rejected);
     }
@@ -235,7 +246,7 @@ impl Retention {
                     retired_before: 0,
                     entries: vec![],
                 };
-                replace_file(&root, NAME, TEMP, &encode(snapshot)?)?
+                replace_file(&root, NAME, TEMP, &encode(snapshot)?, MAX_BYTES as u64)?
             }
             Err(_) => return Err(DependencyError::Rejected),
         };
@@ -325,7 +336,7 @@ impl Retention {
             retired_before: self.retired_before,
             entries: self.entries.values().cloned().collect(),
         })?;
-        match replace_file(&self.root, NAME, TEMP, &bytes) {
+        match replace_file(&self.root, NAME, TEMP, &bytes, MAX_BYTES as u64) {
             Ok(file) => {
                 self.file = file;
                 self.bytes = bytes.len() as u64;
@@ -955,6 +966,7 @@ async fn compact(shared: &Arc<SharedStore>, deadline: Instant) -> Result<(), Dep
                 "quota.journal",
                 "quota.tmp",
                 &bytes,
+                MAX_BYTES as u64,
             ) {
                 Ok(file) => {
                     ledger.journal = file;
