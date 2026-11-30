@@ -92,6 +92,7 @@ impl GatewayWorkerClient for CustodyWorker {
             .expect("custody recovery never creates a browser session");
         self.calls.lock().unwrap().push("create");
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: session,
@@ -122,6 +123,7 @@ impl GatewayWorkerClient for CustodyWorker {
                     WorkerSessionOwnershipReceipt {
                         worker_id: self.id.clone(),
                         session: WorkerSessionReceipt {
+                            backend: browserd_core::SessionBackend::Chromium,
                             fence,
                             lifecycle: WorkerSessionLifecycle::Ready,
                             primary_page_id: PageId::new(),
@@ -1320,7 +1322,7 @@ fn operator_resolution_transfers_new_worker_custody_but_not_found_never_fabricat
         let runtime = Arc::new(fixture.gateway(3));
         let router = ApiRouter::new(runtime.clone());
         let principal = principal(fixture.tenant.clone());
-        router.execute(&principal,ApiRequest::CreateSession { body:decode_session_create(r#"{"isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"ko-KR","timezone":"Asia/Seoul","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{}}"#).unwrap(),idempotency_key:Uuid::new_v4().to_string(),received_at:Instant::now() }).unwrap();
+        router.execute(&principal,ApiRequest::CreateSession { body:decode_session_create(r#"{"backend":"chromium","isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"ko-KR","timezone":"Asia/Seoul","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{}}"#).unwrap(),idempotency_key:Uuid::new_v4().to_string(),received_at:Instant::now() }).unwrap();
         let action = fixture.seed_session(true, session.clone(), 1);
         assert_eq!(runtime.reconcile_pending_actions(7).unwrap(), 1);
         assert_eq!(runtime.reconcile_terminal_custody(16).unwrap(), 1);

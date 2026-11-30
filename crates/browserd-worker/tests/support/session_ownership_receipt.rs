@@ -249,6 +249,7 @@ impl Fixture {
         WorkerSessionOwnershipReceipt {
             worker_id: self.worker_id.clone(),
             session: WorkerSessionReceipt {
+                backend: browserd_core::SessionBackend::Chromium,
                 fence: self.fence.clone(),
                 lifecycle,
                 primary_page_id: self.page.clone(),

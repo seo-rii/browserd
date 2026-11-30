@@ -100,6 +100,17 @@ impl ShardFence {
     }
 }
 
+/// The exact runtime owner shared by sessions that may qualify and renew it together.
+/// A Kitesurf connection loss ends that ownership even if the host instance survives.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum EngineInstance {
+    Chromium(ShardFence),
+    Kitesurf {
+        instance_id: uuid::Uuid,
+        connection_generation: NonZeroU64,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EgressFence {

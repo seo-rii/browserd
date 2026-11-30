@@ -1942,6 +1942,7 @@ fn request_timeouts_override_worker_defaults_at_the_exact_idle_boundary() {
         Arc::new(TestClock),
     );
     let options = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1280,
@@ -2562,6 +2563,7 @@ fn page_close_cannot_invalidate_an_admitted_action_target() {
 
 fn session_options(feature_profile: &str) -> WorkerSessionOptionsV1 {
     WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1280,

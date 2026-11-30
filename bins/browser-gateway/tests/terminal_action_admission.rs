@@ -40,6 +40,7 @@ use jsonwebtoken::Algorithm;
 use uuid::Uuid;
 
 const CREATE_JSON: &str = r#"{
+  "backend":"chromium",
   "isolation":"shared_context",
   "workload_class_hint":"interactive",
   "viewport":{"width":1280,"height":720,"device_scale_factor":1},
@@ -83,6 +84,7 @@ impl GatewayWorkerClient for LifecycleWorker {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),
@@ -109,6 +111,7 @@ impl GatewayWorkerClient for LifecycleWorker {
             return Err(WorkerRpcError::Protocol);
         }
         let receipt = WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence,
             lifecycle: self.lifecycle,
             primary_page_id: self.page_id.clone(),
