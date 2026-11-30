@@ -15,11 +15,11 @@ use crate::{
     APPROVED_DISPATCH_AUTHORIZATION_REJECTED, APPROVED_DISPATCH_AUTHORIZING,
     APPROVED_DISPATCH_DRIVER_PENDING, APPROVED_DISPATCH_INSPECTING,
     APPROVED_DISPATCH_RETURNED_UNCERTAIN, APPROVED_DISPATCH_STARTED, APPROVED_DISPATCH_STOPPED,
-    ActionExecutionResult, ActionStatus, ApprovedActionError, ChromiumDriver, SandboxClient,
+    ActionExecutionResult, ActionStatus, ApprovedActionError, BrowserDriver, SandboxClient,
     SessionExecutor, WorkerActionCommand, WorkerControlPlane, validate_fence,
 };
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub(crate) fn admit_privileged_evaluate(
         &self,
         session_id: &SessionId,

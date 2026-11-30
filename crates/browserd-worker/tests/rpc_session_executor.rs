@@ -255,6 +255,7 @@ async fn rpc_fixture(
     ));
     let handler = Arc::new(WorkerControlPlaneRpcHandler::new(worker, peer));
     let options = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1_280,

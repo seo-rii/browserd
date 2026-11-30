@@ -39,6 +39,7 @@ impl GatewayWorkerClient for ViewerWorker {
         request: WorkerCreateSessionRequest,
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: SessionId::new(),
@@ -65,6 +66,7 @@ impl GatewayWorkerClient for ViewerWorker {
             WorkerRpcRequest::GetSession { fence } => {
                 return Ok(WorkerRpcResponse::Session(
                     browserd_worker::WorkerSessionReceipt {
+                        backend: browserd_core::SessionBackend::Chromium,
                         fence,
                         lifecycle: browserd_worker::WorkerSessionLifecycle::Ready,
                         primary_page_id: self.page_id.clone(),
@@ -434,7 +436,7 @@ fn runtime_issues_one_time_viewer_ticket_only_for_current_tenant_and_incarnation
         10,
     )?;
     let body = browserd_api::decode_session_create(
-        r#"{"isolation":"dedicated_process","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"en-US","timezone":"UTC","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{}}"#,
+        r#"{"backend":"chromium","isolation":"dedicated_process","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"en-US","timezone":"UTC","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{}}"#,
     )?;
     let created = router.execute(
         &principal,

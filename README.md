@@ -1,10 +1,33 @@
 # browserd
 
 `browserd` is a Rust browser runtime for multitenant AI agents. It exposes a
-typed Skill API while keeping Chromium, CDP target identifiers, filesystem
+typed Skill API while keeping browser engines, CDP target identifiers, filesystem
 paths, and raw browser handles behind server-side capability boundaries.
 
 The authoritative product and architecture contract is [SPEC.md](SPEC.md).
+
+## Session backend selection
+
+New sessions use Kitesurf by default for the `standard` feature profile with
+`public-web-default` network policy, `public` network class, either `en-US` with
+`UTC` or `ko-KR` with `Asia/Seoul`, `auto_dismiss` dialogs and a device scale factor of 1.
+The viewport can be 16 to 2560 CSS pixels per side, up to 3,686,400 pixels in
+total. A custom user agent, a checkpoint restore, `dedicated_worker` isolation
+or other settings outside this profile select Chromium when `backend` is omitted.
+
+The Kitesurf worker runs one page per session. It supports navigation, reload,
+snapshots, page and node reads, approved clicks and fills, scrolling and PNG
+screenshots of the viewport or a clip within its dimensions. Set
+`"backend": "chromium"` for workflows that need file transfer, checkpointing,
+full-page screenshots or viewer control. Set `"backend": "kitesurf"` to require that engine. An
+explicit Kitesurf request with unsupported settings fails during admission.
+Install the [self-hosted Kitesurf runtime](services/kitesurf-host/README.md#build-and-configure-the-self-hosted-runtime)
+on the workers that serve these sessions.
+
+Retry session creation with the same idempotency key and original request
+body, including whether `backend` was supplied. The first admission fixes
+the engine for that session. Retried requests recorded before migration keep
+their original Chromium assignment.
 
 ## Safety status
 
@@ -531,8 +554,13 @@ are present in this release.
 
 `scripts/package_release.py` produces a deterministic gzip/tar archive containing
 the five binaries, built TypeScript SDK, Python wheel, viewer assets, deployment
-templates, verified Chromium files, source identity and SHA-256 inventory. It
-refuses secret and runtime-state paths. A deployment-qualified package requires
+templates, verified Chromium files, the Kitesurf runtime, source identity and SHA-256 inventory. It
+refuses secret and runtime-state paths. The deployment templates are the systemd
+units, `deploy/.env.example` and the helpers that the units and runbook run. The
+kernel probe lab, asset preparer, seccomp generator, validation-host setup, their
+examples and the deploy tests need a repository checkout, so they stay out of the
+archive, as do Python bytecode caches. Packaging refuses any other `deploy/` file
+until it is classified. A deployment-qualified package requires
 clean committed source, a build performed by the packager and passed reports for
 all five tiers. Kernel and soak reports must match the bundled Chromium artifact
 and the same target kernel and machine.
@@ -540,6 +568,7 @@ and the same target kernel and machine.
 ```sh
 python3 scripts/package_release.py --build \
   --chromium-artifact-root /approved/chromium \
+  --kitesurf-runtime /build/kitesurf-runtime \
   --gate-report /evidence/fast/report.json \
   --gate-report /evidence/adapter/report.json \
   --gate-report /evidence/process/report.json \
@@ -547,6 +576,8 @@ python3 scripts/package_release.py --build \
   --gate-report /evidence/soak/report.json \
   --require-qualified --output /releases/browserd.tar.gz
 ```
+
+Supply the output of the [Kitesurf runtime builder](services/kitesurf-host/README.md#build-and-configure-the-self-hosted-runtime) to the packager. Extract the archive under the configured release root. The worker launcher opens its bundled `kitesurf/workerd` and `kitesurf/host/runtime.capnp`.
 
 The build uses locked, offline Cargo and cached SDK build dependencies. Download
 dependencies in the build environment beforehand. `--binary-dir` with
@@ -589,10 +620,12 @@ viewer hosting and an existing delegated cgroup v2 subtree are prerequisites.
 
    Update the four reported environment values. The helper only reads state.
 4. Start egress, sandbox, worker and gateway in that order. The unit dependencies
-   and `deploy/wait_ready.py` check startup transport reachability; `/readyz`
-   separately reports whether browser admission is ready. The sandbox wrapper
-   opens the approved seccomp filter on descriptor 5. On the first start, use the
-   authenticated safety Initialize API below after the gateway is reachable.
+   and `deploy/wait_ready.py` check startup transport reachability (egress
+   `/healthz`, gateway `/health/live`); egress `/readyz` and gateway
+   `/health/ready` separately report whether browser admission is ready. The
+   sandbox wrapper opens the approved seccomp filter on descriptor 5. On the
+   first start, use the authenticated safety Initialize API below after the
+   gateway is reachable.
    Browser effects stay closed until worker and egress independently verify that
    authority. Preserve an existing namespace instead of initializing it again.
 5. After a failed start or restart, stop the whole stack and recompute epochs.
@@ -1066,6 +1099,12 @@ worker restarts; changing it does not migrate existing checkpoints. Records are
 authenticated and encrypted, retained for 24 hours, and bounded to 32 KiB of state,
 128 cookies and 256 storage entries. The store holds at most 128 records and
 8 MiB. Checkpoints are excluded from normal artifact listing and download.
+
+The writer emits the legacy schema 1 envelope during the rollback window.
+Readers also accept schema 2 with an authenticated `format` descriptor of
+`{"backend":"chromium","state_format":"browserd.checkpoint.v1"}`. Both
+schemas carry the same cookie and local-storage snapshot. A worker with the
+legacy reader requires a store containing only schema 1 records.
 
 Pass the returned reference as `checkpoint_ref` in a new session request.
 Restoration requires both `session:create` and `checkpoint:read`, the same tenant

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod kitesurf_broker;
+
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -666,6 +668,12 @@ async fn main() -> anyhow::Result<()> {
         DataPlaneLimits::default(),
         Arc::clone(&safety_cache),
     )?);
+    let app_state = AppState {
+        daemon: Arc::clone(&daemon),
+        credentials: Arc::new(config.credentials),
+        safety_cache,
+    };
+    let private_broker = kitesurf_broker::configured_routes(&app_state)?;
     let control_listener = TcpListener::bind(config.control_bind)
         .await
         .context("control listener bind failed")?;
@@ -688,11 +696,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/routes/status", post(route_status))
         .route("/v1/routes/revoke", post(revoke_route))
         .route("/v1/shards/retire", post(retire_shard))
-        .with_state(AppState {
-            daemon: Arc::clone(&daemon),
-            credentials: Arc::new(config.credentials),
-            safety_cache,
-        });
+        .with_state(app_state)
+        .merge(private_broker);
     let control_result = axum::serve(control_listener, app)
         .with_graceful_shutdown(async {
             let _ = shutdown_signal().await;
@@ -734,9 +739,9 @@ mod tests {
 
     use super::*;
 
-    struct PrivateDirectory(PathBuf);
+    pub(super) struct PrivateDirectory(pub(super) PathBuf);
     impl PrivateDirectory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = std::env::temp_dir().join(format!("egress-safety-{}", SessionId::new()));
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -751,7 +756,7 @@ mod tests {
         }
     }
 
-    fn runtime_state(cache: Arc<RuntimeSafetyCache>) -> AppState {
+    pub(super) fn runtime_state(cache: Arc<RuntimeSafetyCache>) -> AppState {
         let limits = DaemonLimits::new(
             Duration::from_secs(30),
             8,
@@ -790,7 +795,7 @@ mod tests {
         }
     }
 
-    fn runtime_fence() -> EgressFence {
+    pub(super) fn runtime_fence() -> EgressFence {
         EgressFence::new(
             ShardFence::new(
                 OwnerFence::new(

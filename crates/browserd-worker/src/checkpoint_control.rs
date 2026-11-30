@@ -38,7 +38,7 @@ impl Drop for CheckpointPublicationGuard {
     }
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub(super) fn cleanup_expired_checkpoints(&self, now: SessionTime) -> Result<(), WorkerError> {
         let Some(store) = &self.checkpoint_store else {
             return Ok(());

@@ -1,8 +1,13 @@
 #![allow(clippy::expect_used)]
 
+use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
-use browserd_core::{PlacementFence, SessionId, TenantId, WorkerId};
+use browserd_core::{
+    EngineInstance, LaunchGeneration, OwnerFence, PlacementFence, SessionId, ShardFence, TenantId,
+    WorkerEpoch, WorkerId,
+};
 use browserd_targets::{
     BackendNodeId, DocumentEpoch, FlattenedSessionId, FrameEpochFence, FrameId, NodeBinding,
     NodeFrameScope, NodeHandle, NodeHandleStore, NodeOwnerBinding, NodeResolutionContext,
@@ -12,6 +17,16 @@ use browserd_targets::{
 
 fn scope() -> NodeFrameScope {
     NodeFrameScope {
+        engine_instance: Arc::new(EngineInstance::Chromium(ShardFence::new(
+            OwnerFence::new(
+                WorkerId::new("node-worker").expect("worker fixture"),
+                WorkerEpoch::new(1).expect("worker epoch"),
+            ),
+            "0198abcd-ef01-7000-8000-000000000003"
+                .parse()
+                .expect("shard fixture"),
+            LaunchGeneration::new(1).expect("launch generation"),
+        ))),
         owner: NodeOwnerBinding {
             tenant_id: "0198abcd-ef01-7000-8000-000000000001"
                 .parse()
@@ -89,6 +104,63 @@ fn handles_are_opaque_unique_tokens_unrelated_to_backend_node_ids() {
     assert_ne!(first, second);
     assert_ne!(first.as_token(), "9001");
     assert_ne!(second.as_token(), "9001");
+}
+
+#[test]
+fn new_store_has_no_bindings_for_a_retired_store_or_legacy_token() {
+    let mut retired = NodeHandleStore::new(2, Duration::from_secs(60));
+    let mut replacement = NodeHandleStore::new(2, Duration::from_secs(60));
+    let old = retired.insert(binding(17), TargetTime::new(0));
+    let current = replacement.insert(binding(17), TargetTime::new(0));
+
+    for stale in [old, NodeHandle::from_token("0000000000000001")] {
+        assert_eq!(
+            replacement.lookup_binding(&stale, TargetTime::new(1)),
+            Err(NodeResolutionError::StaleNodeRef)
+        );
+        assert_eq!(
+            replacement.resolve(&stale, &context(), TargetTime::new(1)),
+            Err(NodeResolutionError::StaleNodeRef)
+        );
+    }
+    assert!(
+        replacement
+            .resolve(&current, &context(), TargetTime::new(1))
+            .is_ok()
+    );
+}
+
+#[test]
+fn node_route_binds_the_backend_instance_and_connection_generation() {
+    let kitesurf = |id, generation| {
+        Arc::new(EngineInstance::Kitesurf {
+            instance_id: uuid::Uuid::from_u128(id),
+            connection_generation: NonZeroU64::new(generation).expect("connection generation"),
+        })
+    };
+    let mut store = NodeHandleStore::new(2, Duration::from_secs(60));
+    let mut node = binding(17);
+    node.frame_scope.engine_instance = kitesurf(1, 1);
+    let token = store.insert(node, TargetTime::new(0));
+    let mut live = context();
+    for other in [
+        Arc::clone(&live.frame_scope.engine_instance),
+        kitesurf(1, 2),
+        kitesurf(2, 1),
+    ] {
+        live.frame_scope.engine_instance = other;
+        assert_eq!(
+            store.resolve(&token, &live, TargetTime::new(1)),
+            Err(NodeResolutionError::StaleNodeRef)
+        );
+    }
+    live.frame_scope.engine_instance = kitesurf(1, 1);
+    assert!(store.resolve(&token, &live, TargetTime::new(1)).is_ok());
+    live.frame_document_epoch = DocumentEpoch::new(21);
+    assert_eq!(
+        store.resolve(&token, &live, TargetTime::new(2)),
+        Err(NodeResolutionError::StaleDocumentRef)
+    );
 }
 
 #[test]

@@ -351,7 +351,7 @@ impl Fixture {
             .unwrap(),
         ));
         let response = router.execute(&requester, ApiRequest::CreateSession {
-            body: decode_session_create(r#"{"isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"en-US","timezone":"UTC","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":60,"idle_timeout_seconds":30,"metadata":{}}"#).unwrap(),
+            body: decode_session_create(r#"{"backend":"chromium","isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"en-US","timezone":"UTC","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":60,"idle_timeout_seconds":30,"metadata":{}}"#).unwrap(),
             idempotency_key: Uuid::new_v4().to_string(), received_at: Instant::now(),
         }).unwrap();
         let ApiResponse::SessionCreate(response) = response else {
