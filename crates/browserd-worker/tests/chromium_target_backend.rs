@@ -804,6 +804,11 @@ async fn lost_command_response_taints_and_drains_instead_of_resuming() {
     assert!(stage.await.unwrap().is_err());
     assert!(drain.0.load(Ordering::SeqCst));
     assert!(manager.is_tainted());
+    assert!(!manager.is_ready());
+    assert_eq!(
+        backend.target_route("lost"),
+        Err(browserd_worker::ShardRuntimeError::OutcomeUncertain)
+    );
 }
 
 #[tokio::test]
@@ -979,6 +984,7 @@ mod pooled_contexts {
 
     fn options() -> WorkerSessionOptionsV1 {
         WorkerSessionOptionsV1 {
+            backend: None,
             workload_class_hint: "interactive".to_owned(),
             viewport: WorkerViewport {
                 width: 800,

@@ -42,6 +42,7 @@ async fn real_owner_privileged_evaluate_uses_trusted_origin_and_never_replays_un
         }
     });
     let live = live_chromium::LiveChromium::start_with_options(WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1280,

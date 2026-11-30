@@ -118,3 +118,9 @@ await client.createAction(sessionId, {
 // After polling the action and reading its checkpoint_ref:
 await client.createSession({ ...sessionOptions, checkpoint_ref: checkpointRef });
 ```
+
+Omit `backend` to use the server’s default for the requested session settings.
+Eligible single-page sessions use Kitesurf. For an explicit engine, pass
+`"backend": "kitesurf"` or `"backend": "chromium"`. Use Chromium for
+files, checkpoints and viewer control. When retrying with the same idempotency
+key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
