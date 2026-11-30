@@ -158,7 +158,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 .transpose()
                 .map_err(action_coordination_api_error)?,
         )
-        .map_err(action_coordination_api_error)?;
+        .map_err(action_coordination_api_error)?
+        .with_only_backend(receipt.only_backend);
         self.actions
             .observe_fleet_worker(observation, OBSERVATION_TTL)
             .map_err(action_coordination_api_error)
@@ -181,13 +182,11 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             return Err(mismatched());
         }
         let body: SessionCreateRequest =
-            serde_json::from_value(operation.intent().canonical_request().clone())
-                .map_err(|_| unavailable())?;
+            SessionCreateRequest::from_admitted_intent(operation.intent())?;
         let request = worker_create_request(
             reservation.key().operation_id().clone(),
             reservation.key().tenant_id().clone(),
             hex::encode(operation.intent().downstream_dedupe_key().as_bytes()),
-            reservation.canonical_request_hash(),
             reservation.worker().worker_epoch(),
             reservation.directory_fence().placement_version(),
             u64::try_from(operation.intent().accepted_at().timestamp_millis())
@@ -321,9 +320,16 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 "heavy" => GatewaySessionWorkload::Heavy,
                 _ => return Err(ApiError::invalid_request("unsupported fleet workload")),
             };
-            let mut profiles = fleet.inventory.config.profiles().iter().filter(|profile| {
+            let backend = body.backend.unwrap_or_default();
+            let matching = fleet.inventory.config.profiles().iter().filter(|profile| {
                 profile.isolation() == requested && profile.workload() == workload
             });
+            // An engine-specific budget takes precedence over the shared budget.
+            let has_specific = matching
+                .clone()
+                .any(|profile| profile.backend() == Some(backend));
+            let mut profiles =
+                matching.filter(|profile| profile.backend() == has_specific.then_some(backend));
             let profile = profiles
                 .next()
                 .ok_or_else(|| ApiError::invalid_request("fleet profile is not configured"))?;
@@ -341,7 +347,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 dispatch.accepted_at(),
                 dispatch.admission_deadline(),
             )
-            .map_err(action_coordination_api_error)?;
+            .map_err(action_coordination_api_error)?
+            .with_backend(backend);
             self.actions
                 .enqueue_session_admission(request)
                 .map_err(action_coordination_api_error)?
@@ -485,7 +492,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let created = receipt.session.as_ref().ok_or_else(unavailable)?;
         let worker_request = &receipt.token.request.request;
         let fence = reservation.directory_fence();
-        if created.operation_id != *admission.request().key().operation_id()
+        if created.backend != worker_request.options.backend.unwrap_or_default()
+            || created.operation_id != *admission.request().key().operation_id()
             || created.tenant_id != *admission.request().key().tenant_id()
             || created.worker_epoch != fence.worker_epoch()
             || created.placement_version != fence.placement_version()
@@ -515,6 +523,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .ok_or_else(unavailable)?;
         self.observe_capacity(peer, &receipt.capacity)?;
         let proof = GatewaySessionWorkerReadyProof {
+            backend: created.backend,
             reservation: reservation.clone(),
             entry: DirectoryEntry::new(
                 DirectoryKey::new(created.tenant_id.clone(), created.session_id.clone()),
@@ -683,6 +692,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     ) -> Result<SessionResource, ApiError> {
         let placement = admission.placement().ok_or_else(unavailable)?;
         let proof = admission.ready_proof().ok_or_else(unavailable)?;
+        if proof.backend != body.backend.unwrap_or_default() {
+            return Err(mismatched());
+        }
         let mut metadata = body.metadata.clone();
         metadata.remove("restored_from_checkpoint");
         metadata.remove("recovered_from_session");
@@ -697,6 +709,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             );
         }
         let resource = SessionResource {
+            backend: proof.backend,
             id: placement.entry().key().session_id().clone(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: placement.entry().fence().session_incarnation(),
@@ -719,7 +732,10 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let key = (fence.tenant_id.clone(), fence.session_id.clone());
         let mut sessions = self.sessions.lock().map_err(|_| unavailable())?;
         if let Some(existing) = sessions.get(&key) {
-            if existing.fence != fence || existing.action_placement != action_placement {
+            if existing.fence != fence
+                || existing.action_placement != action_placement
+                || existing.resource.backend != resource.backend
+            {
                 return Err(mismatched());
             }
         } else {
@@ -794,8 +810,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
         let body: SessionCreateRequest =
-            serde_json::from_value(operation.intent().canonical_request().clone())
-                .map_err(|_| unavailable())?;
+            SessionCreateRequest::from_admitted_intent(operation.intent())?;
         let d = authority.entry().fence();
         let fence = WorkerSessionFence {
             tenant_id: tenant.clone(),
@@ -813,7 +828,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let WorkerRpcResponse::Session(receipt) = response else {
             return Err(unavailable());
         };
-        if receipt.fence != fence {
+        if receipt.fence != fence || receipt.backend != body.backend.unwrap_or_default() {
             return Err(mismatched());
         }
         if receipt.lifecycle == WorkerSessionLifecycle::Ready {
@@ -1105,52 +1120,54 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     }
 }
 
-// Keep the immutable operation identity and placement protocol fields explicit at both callers.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn worker_create_request(
+pub(crate) fn worker_create_request(
     operation_id: browserd_core::OperationId,
     tenant_id: TenantId,
     idempotency_key: String,
-    canonical_request_hash: [u8; 32],
     expected_worker_epoch: u64,
     placement_version: u64,
     now_unix_millis: u64,
     request: &SessionCreateRequest,
 ) -> WorkerCreateSessionRequest {
+    let requested_isolation = match request.isolation {
+        IsolationRequest::SharedContext => WorkerIsolationProfile::SharedContext,
+        IsolationRequest::TenantDedicatedShard => WorkerIsolationProfile::TenantDedicatedShard,
+        IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
+        IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
+    };
+    let options = WorkerSessionOptionsV1 {
+        backend: request.backend,
+        workload_class_hint: request.workload_class_hint.clone(),
+        viewport: WorkerViewport {
+            width: request.viewport.width,
+            height: request.viewport.height,
+            device_scale_factor: request.viewport.device_scale_factor,
+        },
+        locale: request.locale.clone(),
+        timezone: request.timezone.clone(),
+        user_agent: request.user_agent.clone(),
+        network_policy_id: request.network_policy_id.clone(),
+        network_class: request.network_class.clone(),
+        checkpoint_ref: request.checkpoint_ref.clone(),
+        dialog_policy: request.dialog_policy.clone(),
+        feature_profile: request.feature_profile.clone(),
+        ttl_seconds: request.ttl_seconds,
+        idle_timeout_seconds: request.idle_timeout_seconds,
+        metadata: request.metadata.clone(),
+    };
+    // Caller idempotency commits the submitted body. The worker commits the options
+    // actually dispatched, including a backend elected from an omitted client field.
     WorkerCreateSessionRequest {
         operation_id,
         tenant_id,
         idempotency_key,
-        canonical_request_hash,
+        canonical_request_hash: options.canonical_request_hash(requested_isolation),
         expected_worker_epoch,
         placement_version,
         session_incarnation: 1,
-        requested_isolation: match request.isolation {
-            IsolationRequest::SharedContext => WorkerIsolationProfile::SharedContext,
-            IsolationRequest::TenantDedicatedShard => WorkerIsolationProfile::TenantDedicatedShard,
-            IsolationRequest::DedicatedProcess => WorkerIsolationProfile::DedicatedProcess,
-            IsolationRequest::DedicatedWorker => WorkerIsolationProfile::DedicatedWorker,
-        },
-        options_version: WORKER_SESSION_OPTIONS_VERSION,
-        options: WorkerSessionOptionsV1 {
-            workload_class_hint: request.workload_class_hint.clone(),
-            viewport: WorkerViewport {
-                width: request.viewport.width,
-                height: request.viewport.height,
-                device_scale_factor: request.viewport.device_scale_factor,
-            },
-            locale: request.locale.clone(),
-            timezone: request.timezone.clone(),
-            user_agent: request.user_agent.clone(),
-            network_policy_id: request.network_policy_id.clone(),
-            network_class: request.network_class.clone(),
-            checkpoint_ref: request.checkpoint_ref.clone(),
-            dialog_policy: request.dialog_policy.clone(),
-            feature_profile: request.feature_profile.clone(),
-            ttl_seconds: request.ttl_seconds,
-            idle_timeout_seconds: request.idle_timeout_seconds,
-            metadata: request.metadata.clone(),
-        },
+        requested_isolation,
+        options_version: WorkerSessionOptionsV1::wire_version(options.backend),
+        options,
         now_unix_millis,
     }
 }

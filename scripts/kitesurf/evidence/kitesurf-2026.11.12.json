@@ -1,0 +1,54 @@
+{
+  "backend": "kitesurf",
+  "cdp_version": {
+    "product": "Chrome/145.0.0.0",
+    "protocolVersion": "1.3",
+    "revision": "@kitesurf"
+  },
+  "checks": {
+    "capture": {
+      "observed": {
+        "height": 64,
+        "sha256": "51d32dc22c517e27bce041d9782884978160b843c4fbe59166fb84942b75bc7f",
+        "width": 96
+      },
+      "status": "passed"
+    },
+    "close_page": {
+      "observed": {
+        "page_closed": true
+      },
+      "status": "passed"
+    },
+    "fill": {
+      "observed": {
+        "handler_result": "observed case-one",
+        "value": "case-one"
+      },
+      "status": "passed"
+    },
+    "navigate": {
+      "observed": {
+        "path": "/probe",
+        "title": "browserd trusted fixture"
+      },
+      "status": "passed"
+    },
+    "reload": {
+      "observed": {
+        "handler_result": "untouched"
+      },
+      "status": "passed"
+    },
+    "snapshot_node": {
+      "observed": {
+        "backend_node_id": 21
+      },
+      "status": "passed"
+    }
+  },
+  "expected_source_commit": "615b974a367b8a1751893c2e569330a447c84f97",
+  "fixture_sha256": "ad8d5566d84ea568ad05c87de149dbd506d2427b44a0ff722d20e3cef3f2374a",
+  "operator_image_digest": "sha256:612726ae71168c18683617aaf541eae85b00c4878847d4717d1b492b801a5819",
+  "operator_image_revision": "d430ad910f78719c9da460d932692d2b9e621775"
+}

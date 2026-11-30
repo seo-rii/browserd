@@ -209,6 +209,7 @@ fn shard_fence() -> ShardFence {
 
 fn session_options(locale: &str) -> WorkerSessionOptionsV1 {
     WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1280,

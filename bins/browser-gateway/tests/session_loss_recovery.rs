@@ -43,7 +43,7 @@ use chrono::{DateTime, Utc};
 use jsonwebtoken::Algorithm;
 use uuid::Uuid;
 
-const CREATE_JSON: &str = r#"{"isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"ko-KR","timezone":"Asia/Seoul","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{}}"#;
+const CREATE_JSON: &str = r#"{"backend":"chromium","isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"ko-KR","timezone":"Asia/Seoul","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{}}"#;
 
 #[derive(Clone, Copy, Debug)]
 enum ReadMode {
@@ -92,6 +92,7 @@ impl Worker {
                 "not retained",
             ))),
             ReadMode::Lifecycle(lifecycle) => Ok(WorkerSessionReceipt {
+                backend: browserd_core::SessionBackend::Chromium,
                 fence,
                 lifecycle,
                 primary_page_id: self.page.clone(),
@@ -107,6 +108,7 @@ impl GatewayWorkerClient for Worker {
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         *self.created.lock().expect("created") = Some(request.clone());
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session.clone(),
