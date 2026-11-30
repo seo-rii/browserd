@@ -44,6 +44,7 @@ impl GatewayWorkerPending for Never {
     }
 }
 struct Peer {
+    only_backend: Option<browserd_core::SessionBackend>,
     id: WorkerId,
     boot: LeaseId,
     epoch: AtomicU64,
@@ -75,6 +76,7 @@ impl Peer {
         profiles: BTreeMap<[u8; 32], (WorkerIsolationProfile, FleetResourceVector)>,
     ) -> Self {
         Self {
+            only_backend: None,
             id: WorkerId::new(id).unwrap(),
             boot: LeaseId::new(),
             epoch: AtomicU64::new(7),
@@ -105,6 +107,7 @@ impl Peer {
             })
             .expect("bounded fixture debits");
         WorkerCapacityReceipt {
+            only_backend: self.only_backend,
             worker_id: self.id.clone(),
             worker_epoch: self.epoch.load(Ordering::SeqCst),
             worker_boot_nonce: self.boot.clone(),
@@ -135,6 +138,7 @@ impl Peer {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerSessionReceipt {
+            backend: created.backend,
             fence: fence.clone(),
             lifecycle: WorkerSessionLifecycle::Ready,
             primary_page_id: created.primary_page_id.clone(),
@@ -235,6 +239,7 @@ impl GatewayWorkerClient for Peer {
                     self.commits.fetch_add(1, Ordering::SeqCst);
                     let r = &token.request.request;
                     row.session = Some(WorkerCreateSessionReceipt {
+                        backend: r.options.backend.unwrap_or_default(),
                         operation_id: r.operation_id.clone(),
                         tenant_id: r.tenant_id.clone(),
                         session_id: SessionId::new(),
@@ -444,11 +449,20 @@ impl Fixture {
         router: &DurableApiRouter<GatewayWorkerRuntime<Peer>>,
         key: &str,
     ) -> browserd_api::OperationEnvelope {
+        self.create_with_body(router, key, BODY)
+    }
+
+    fn create_with_body(
+        &self,
+        router: &DurableApiRouter<GatewayWorkerRuntime<Peer>>,
+        key: &str,
+        body: &str,
+    ) -> browserd_api::OperationEnvelope {
         let response = router
             .execute(
                 &self.principal,
                 ApiRequest::CreateSession {
-                    body: decode_session_create(BODY).unwrap(),
+                    body: decode_session_create(body).unwrap(),
                     idempotency_key: key.to_owned(),
                     received_at: Instant::now(),
                 },
@@ -490,6 +504,28 @@ fn durable_least_loaded_placement_survives_gateway_restart_and_never_uses_single
             .is_err()
     );
 }
+#[test]
+fn fleet_places_on_a_worker_that_supports_the_admitted_engine() {
+    use browserd_core::SessionBackend::{Chromium, Kitesurf};
+
+    let mut kitesurf = Peer::new("fleet-b", 8);
+    kitesurf.only_backend = Some(Kitesurf);
+    let peers = vec![Arc::new(Peer::new("fleet-a", 2)), Arc::new(kitesurf)];
+    let config = config(&peers, 1);
+    let fixture = Fixture::configured(peers, config);
+    let router = fixture.router(fixture.runtime());
+    for (backend, worker) in [(Chromium, 0), (Kitesurf, 1)] {
+        let mut body: serde_json::Value = serde_json::from_str(BODY).unwrap();
+        body["backend"] = serde_json::to_value(backend).unwrap();
+        body["locale"] = "en-US".into();
+        body["timezone"] = "UTC".into();
+        let key = Uuid::new_v4().to_string();
+        let operation = fixture.create_with_body(&router, &key, &body.to_string());
+        assert_eq!(operation.state(), CreateOperationState::Succeeded);
+        assert_eq!(fixture.peers[worker].commits.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[test]
 fn lost_commit_reply_recovers_exact_reserved_worker_without_second_browser() {
     let f = Fixture::new();

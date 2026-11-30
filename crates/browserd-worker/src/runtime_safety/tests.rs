@@ -42,6 +42,7 @@ impl ChromiumDriver for Driver {
             hook();
         }
         Ok(CreatedSessionContext {
+            backend: browserd_core::SessionBackend::Chromium,
             primary_page_id: PageId::new(),
             effective_isolation: if self.weak.load(Ordering::Acquire) {
                 WorkerIsolationProfile::SharedContext

@@ -10,16 +10,35 @@ use browserd_sandbox::CleanupReason;
 use browserd_session::OwnershipFence;
 use browserd_worker::{
     ActionExecutionResult, ApprovedActionError, ArtifactPublication, ArtifactReadRequest,
-    ArtifactReadStream, ArtifactStoreReceipt, ArtifactStoreRequest, ChromiumDriver,
-    CreatedSessionContext, DependencyError, GeneratedArtifactRequest, GeneratedArtifactSink,
-    LiveApprovalContext, SandboxClient, WorkerIsolationProfile, WorkerSessionOptionsV1,
+    ArtifactReadStream, ArtifactStoreReceipt, ArtifactStoreRequest, BrowserDriver,
+    CreatedSessionContext, DependencyError, EngineInstance, GeneratedArtifactRequest,
+    GeneratedArtifactSink, LiveApprovalContext, SandboxClient, WorkerIsolationProfile,
+    WorkerSessionOptionsV1,
 };
 
 const MAX_PARALLEL_SHARD_RENEWALS: usize = 8;
 
+/// Identity from an authenticated resource owner after physical retirement of one Kitesurf lease.
+/// This evidence is internal to the factory/lifecycle, and is never accepted on the client RPC.
+#[derive(Clone, Eq, PartialEq)]
+pub struct KitesurfReclamationReceipt {
+    pub tenant_id: TenantId,
+    pub session_id: SessionId,
+    pub fence: OwnershipFence,
+    pub instance_id: uuid::Uuid,
+    pub connection_generation: std::num::NonZeroU64,
+    pub lease_id: String,
+}
+
 pub trait SessionShardLifecycle: Send + Sync + 'static {
     fn cleanup_failure_summary(&self) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Supply a stable key only when one qualification or heartbeat covers every member.
+    /// Legacy Chromium factories share the qualified process identified by its full fence.
+    fn engine_instance(&self) -> Option<EngineInstance> {
+        self.shard_fence().map(EngineInstance::Chromium)
     }
 
     fn shard_fence(&self) -> Option<ShardFence> {
@@ -37,6 +56,20 @@ pub trait SessionShardLifecycle: Send + Sync + 'static {
         _deadline: Instant,
     ) -> Result<(), DependencyError> {
         Err(DependencyError::Rejected)
+    }
+
+    /// The private lease admitted by the host, captured once when the shard is provisioned.
+    fn kitesurf_lease_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Bounded, read-only observation. Report a receipt only after the resource owner has
+    /// verified reclamation. A close acknowledgement, lease expiry or missing connection
+    /// leaves this pending. Close retries and maintenance may observe it repeatedly.
+    fn observe_kitesurf_reclamation(
+        &self,
+    ) -> Result<Option<KitesurfReclamationReceipt>, DependencyError> {
+        Ok(None)
     }
 
     fn terminate(&self, fence: &OwnershipFence) -> Result<(), DependencyError>;
@@ -198,8 +231,10 @@ impl GeneratedArtifactSink for RoutedGeneratedSink {
 #[derive(Clone)]
 pub struct ProvisionedSessionShard {
     primary_page_id: PageId,
-    driver: Arc<dyn ChromiumDriver>,
+    driver: Arc<dyn BrowserDriver>,
     lifecycle: Arc<dyn SessionShardLifecycle>,
+    engine_instance: Option<EngineInstance>,
+    kitesurf_lease_id: Option<String>,
     effective_isolation: WorkerIsolationProfile,
 }
 
@@ -207,7 +242,7 @@ impl ProvisionedSessionShard {
     #[must_use]
     pub fn new(
         primary_page_id: PageId,
-        driver: Arc<dyn ChromiumDriver>,
+        driver: Arc<dyn BrowserDriver>,
         lifecycle: Arc<dyn SessionShardLifecycle>,
     ) -> Self {
         Self::with_isolation(
@@ -221,15 +256,40 @@ impl ProvisionedSessionShard {
     #[must_use]
     pub fn with_isolation(
         primary_page_id: PageId,
-        driver: Arc<dyn ChromiumDriver>,
+        driver: Arc<dyn BrowserDriver>,
         lifecycle: Arc<dyn SessionShardLifecycle>,
         effective_isolation: WorkerIsolationProfile,
     ) -> Self {
+        let engine_instance = lifecycle.engine_instance();
+        let kitesurf_lease_id = if matches!(engine_instance, Some(EngineInstance::Kitesurf { .. }))
+        {
+            lifecycle.kitesurf_lease_id().filter(|id| {
+                (1..=128).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+        } else {
+            None
+        };
         Self {
             primary_page_id,
             driver,
+            engine_instance,
+            kitesurf_lease_id,
             lifecycle,
             effective_isolation,
+        }
+    }
+
+    fn receipt(&self) -> CreatedSessionContext {
+        CreatedSessionContext {
+            backend: match self.engine_instance {
+                Some(EngineInstance::Kitesurf { .. }) => browserd_core::SessionBackend::Kitesurf,
+                Some(EngineInstance::Chromium(_)) | None => browserd_core::SessionBackend::Chromium,
+            },
+            primary_page_id: self.primary_page_id.clone(),
+            effective_isolation: self.effective_isolation,
         }
     }
 
@@ -241,7 +301,7 @@ impl ProvisionedSessionShard {
     }
 }
 
-pub struct SessionShardRouter<F, A> {
+pub struct SessionShardRouter<F: ?Sized, A> {
     worker_id: WorkerId,
     worker_epoch: u64,
     factory: Arc<F>,
@@ -265,6 +325,16 @@ struct SessionEntry {
     changed: Condvar,
 }
 
+struct PendingReclamation {
+    lifecycle: Arc<dyn SessionShardLifecycle>,
+    expected: KitesurfReclamationReceipt,
+}
+
+enum CloseWork {
+    Terminate(ProvisionedSessionShard),
+    Observe(Arc<PendingReclamation>),
+}
+
 enum EntryState {
     Provisioning,
     Active {
@@ -276,6 +346,7 @@ enum EntryState {
         in_flight: usize,
     },
     Closing,
+    AwaitingReclamation(Arc<PendingReclamation>),
     Tombstone,
     CreateFailed(DependencyError),
     CloseFailed {
@@ -300,6 +371,7 @@ impl Drop for ActiveCall {
             }
             EntryState::Provisioning
             | EntryState::Closing
+            | EntryState::AwaitingReclamation(_)
             | EntryState::Tombstone
             | EntryState::CreateFailed(_)
             | EntryState::CloseFailed { .. } => return,
@@ -313,7 +385,7 @@ impl Drop for ActiveCall {
 
 impl<F, A> SessionShardRouter<F, A>
 where
-    F: SessionShardFactory,
+    F: SessionShardFactory + ?Sized,
     A: RoutedArtifactStore,
 {
     pub fn new(
@@ -390,6 +462,7 @@ where
                 EntryState::Provisioning
                 | EntryState::Draining { .. }
                 | EntryState::Closing
+                | EntryState::AwaitingReclamation(_)
                 | EntryState::Tombstone
                 | EntryState::CreateFailed(_)
                 | EntryState::CloseFailed { .. } => return Ok(None),
@@ -401,7 +474,7 @@ where
     fn routed_driver(
         &self,
         session_id: &SessionId,
-    ) -> Result<(Arc<dyn ChromiumDriver>, ActiveCall), DependencyError> {
+    ) -> Result<(Arc<dyn BrowserDriver>, ActiveCall), DependencyError> {
         let entry = self.entry(session_id)?;
         let Some((shard, active)) = Self::pin_active(entry)? else {
             return Err(DependencyError::Rejected);
@@ -417,9 +490,8 @@ where
                 continue;
             };
             if shard
-                .lifecycle
-                .shard_fence()
-                .is_none_or(|fence| shards.insert(fence))
+                .engine_instance
+                .is_none_or(|instance| shards.insert(instance))
             {
                 shard.lifecycle.qualify()?;
             }
@@ -431,7 +503,7 @@ where
         &self,
         session_id: &SessionId,
         fence: &OwnershipFence,
-    ) -> Result<(Arc<dyn ChromiumDriver>, ActiveCall), DependencyError> {
+    ) -> Result<(Arc<dyn BrowserDriver>, ActiveCall), DependencyError> {
         self.validate_fence(fence)?;
         let entry = self.entry(session_id)?;
         if entry.fence != *fence {
@@ -448,7 +520,7 @@ where
         tenant: &TenantId,
         session: &SessionId,
         fence: &OwnershipFence,
-    ) -> Result<(Arc<dyn ChromiumDriver>, ActiveCall), ApprovedActionError> {
+    ) -> Result<(Arc<dyn BrowserDriver>, ActiveCall), ApprovedActionError> {
         self.validate_fence(fence)
             .map_err(Self::map_approved_route_error)?;
         let entry = self
@@ -507,6 +579,9 @@ where
             .map_err(|_| DependencyError::Unavailable)?;
         Ok(match &*state {
             EntryState::CloseFailed { diagnostic, .. } => diagnostic.clone(),
+            EntryState::AwaitingReclamation(_) => Some(serde_json::json!({
+                "backend": "kitesurf", "state": "reclamation_pending"
+            })),
             _ => None,
         })
     }
@@ -537,14 +612,27 @@ where
                             break;
                         };
                         let renewal = catch_unwind(AssertUnwindSafe(|| {
+                            // Unresolved retirement keeps this slot charged, but must not
+                            // invalidate the heartbeat of unrelated live sessions.
+                            let observation = {
+                                let mut state = entry
+                                    .state
+                                    .lock()
+                                    .map_err(|_| DependencyError::Unavailable)?;
+                                Self::claim_reclamation(&mut state)
+                            };
+                            if let Some(observation) = observation {
+                                let _ = self.observe_reclamation(&entry, observation);
+                                return Ok(());
+                            }
                             let Some((shard, _active)) = Self::pin_active(entry)? else {
                                 return Ok(());
                             };
-                            let first_for_shard = match shard.lifecycle.shard_fence() {
-                                Some(fence) => shards
+                            let first_for_shard = match shard.engine_instance {
+                                Some(instance) => shards
                                     .lock()
                                     .map_err(|_| DependencyError::Unavailable)?
-                                    .insert(fence),
+                                    .insert(instance),
                                 None => true,
                             };
                             if first_for_shard {
@@ -598,13 +686,13 @@ where
                         .map_err(|_| DependencyError::Unavailable)?;
                 }
                 EntryState::Active { shard, .. } => {
-                    return Ok(CreatedSessionContext {
-                        primary_page_id: shard.primary_page_id.clone(),
-                        effective_isolation: shard.effective_isolation,
-                    });
+                    return Ok(shard.receipt());
                 }
                 EntryState::CreateFailed(error) | EntryState::CloseFailed { error, .. } => {
                     return Err(*error);
+                }
+                EntryState::AwaitingReclamation(_) => {
+                    return Err(DependencyError::OutcomeUncertain);
                 }
                 EntryState::Draining { .. } | EntryState::Closing | EntryState::Tombstone => {
                     return Err(DependencyError::Rejected);
@@ -617,10 +705,7 @@ where
         entry: &Arc<SessionEntry>,
         shard: ProvisionedSessionShard,
     ) -> Result<CreatedSessionContext, DependencyError> {
-        let receipt = CreatedSessionContext {
-            primary_page_id: shard.primary_page_id.clone(),
-            effective_isolation: shard.effective_isolation,
-        };
+        let receipt = shard.receipt();
         let mut state = entry
             .state
             .lock()
@@ -729,9 +814,23 @@ where
         match created {
             Ok(shard)
                 if requested_isolation
-                    .is_none_or(|requested| requested.satisfied_by(shard.effective_isolation)) =>
+                    .is_none_or(|requested| requested.satisfied_by(shard.effective_isolation))
+                    && (!matches!(
+                        shard.engine_instance,
+                        Some(EngineInstance::Kitesurf { .. })
+                    ) || shard.kitesurf_lease_id.is_some()) =>
             {
                 Self::publish_create(&entry, shard)
+            }
+            Ok(shard) if matches!(shard.engine_instance, Some(EngineInstance::Kitesurf { .. })) => {
+                // Provisioning allocated a resource even though it cannot be admitted.
+                // Keep this entry non-routable and account for it through normal retirement.
+                *entry
+                    .state
+                    .lock()
+                    .map_err(|_| DependencyError::OutcomeUncertain)? = EntryState::Closing;
+                self.terminate_shard(&entry, session_id, shard)?;
+                Err(DependencyError::Rejected)
             }
             Ok(shard) => {
                 let error = if shard.lifecycle.terminate(fence).is_ok() {
@@ -760,81 +859,169 @@ where
             return Err(DependencyError::Rejected);
         }
 
-        let lifecycle = {
+        let work = {
             let mut state = entry
                 .state
                 .lock()
                 .map_err(|_| DependencyError::Unavailable)?;
             loop {
                 match &*state {
-                    EntryState::Provisioning
-                    | EntryState::Draining { .. }
-                    | EntryState::Closing => {
-                        if let EntryState::Draining {
-                            shard,
-                            in_flight: 0,
-                        } = &*state
-                        {
-                            let lifecycle = shard.lifecycle();
-                            *state = EntryState::Closing;
-                            break lifecycle;
-                        }
-                        state = entry
-                            .changed
-                            .wait(state)
-                            .map_err(|_| DependencyError::Unavailable)?;
+                    EntryState::Active {
+                        shard,
+                        in_flight: 0,
+                    }
+                    | EntryState::Draining {
+                        shard,
+                        in_flight: 0,
+                    } => {
+                        let shard = shard.clone();
+                        *state = EntryState::Closing;
+                        break CloseWork::Terminate(shard);
                     }
                     EntryState::Active { shard, in_flight } => {
-                        let lifecycle = shard.lifecycle();
-                        if *in_flight == 0 {
-                            *state = EntryState::Closing;
-                            break lifecycle;
-                        }
                         *state = EntryState::Draining {
                             shard: shard.clone(),
                             in_flight: *in_flight,
                         };
                     }
+                    EntryState::Provisioning
+                    | EntryState::Draining { .. }
+                    | EntryState::Closing => {
+                        state = entry
+                            .changed
+                            .wait(state)
+                            .map_err(|_| DependencyError::Unavailable)?;
+                    }
                     EntryState::Tombstone => return Ok(()),
                     EntryState::CreateFailed(error) | EntryState::CloseFailed { error, .. } => {
                         return Err(*error);
                     }
+                    EntryState::AwaitingReclamation(pending) => {
+                        let pending = Arc::clone(pending);
+                        *state = EntryState::Closing;
+                        break CloseWork::Observe(pending);
+                    }
                 }
             }
         };
-
-        let termination = lifecycle.terminate(&entry.fence);
-        match termination {
-            Ok(()) => {
-                let mut router = self
-                    .state
-                    .lock()
-                    .map_err(|_| DependencyError::OutcomeUncertain)?;
-                let mut state = entry
-                    .state
-                    .lock()
-                    .map_err(|_| DependencyError::OutcomeUncertain)?;
-                if !matches!(*state, EntryState::Closing) {
-                    return Err(DependencyError::OutcomeUncertain);
-                }
-                *state = EntryState::Tombstone;
-                router.occupied = router.occupied.saturating_sub(1);
-                entry.changed.notify_all();
-                Ok(())
-            }
-            Err(error) => {
-                let mut state = entry
-                    .state
-                    .lock()
-                    .map_err(|_| DependencyError::OutcomeUncertain)?;
-                *state = EntryState::CloseFailed {
-                    error,
-                    diagnostic: lifecycle.cleanup_failure_summary(),
-                };
-                entry.changed.notify_all();
-                Err(error)
-            }
+        match work {
+            CloseWork::Terminate(shard) => self.terminate_shard(&entry, session_id, shard),
+            CloseWork::Observe(pending) => self.observe_reclamation(&entry, pending),
         }
+    }
+
+    fn claim_reclamation(state: &mut EntryState) -> Option<Arc<PendingReclamation>> {
+        let EntryState::AwaitingReclamation(pending) = state else {
+            return None;
+        };
+        let pending = Arc::clone(pending);
+        *state = EntryState::Closing;
+        Some(pending)
+    }
+
+    fn terminate_shard(
+        &self,
+        entry: &SessionEntry,
+        session_id: &SessionId,
+        shard: ProvisionedSessionShard,
+    ) -> Result<(), DependencyError> {
+        let ProvisionedSessionShard {
+            lifecycle,
+            engine_instance,
+            kitesurf_lease_id,
+            ..
+        } = shard;
+        if let Some(EngineInstance::Kitesurf {
+            instance_id,
+            connection_generation,
+        }) = engine_instance
+        {
+            // A lost response can follow a successful close. Only the observer may release the
+            // slot, even when termination returned Ok. Never repeat this dispatch on uncertainty.
+            let _ = catch_unwind(AssertUnwindSafe(|| lifecycle.terminate(&entry.fence)));
+            let Some(lease_id) = kitesurf_lease_id else {
+                return Self::publish_close_failure(
+                    entry,
+                    &*lifecycle,
+                    DependencyError::OutcomeUncertain,
+                );
+            };
+            let pending = Arc::new(PendingReclamation {
+                lifecycle,
+                expected: KitesurfReclamationReceipt {
+                    tenant_id: entry.tenant_id.clone(),
+                    session_id: session_id.clone(),
+                    fence: entry.fence.clone(),
+                    instance_id,
+                    connection_generation,
+                    lease_id,
+                },
+            });
+            return self.observe_reclamation(entry, pending);
+        }
+        match lifecycle.terminate(&entry.fence) {
+            Ok(()) => self.publish_tombstone(entry),
+            Err(error) => Self::publish_close_failure(entry, &*lifecycle, error),
+        }
+    }
+
+    fn observe_reclamation(
+        &self,
+        entry: &SessionEntry,
+        pending: Arc<PendingReclamation>,
+    ) -> Result<(), DependencyError> {
+        let observation = catch_unwind(AssertUnwindSafe(|| {
+            pending.lifecycle.observe_kitesurf_reclamation()
+        }));
+        if matches!(observation, Ok(Ok(Some(receipt))) if receipt == pending.expected) {
+            return self.publish_tombstone(entry);
+        }
+        let mut state = entry
+            .state
+            .lock()
+            .map_err(|_| DependencyError::OutcomeUncertain)?;
+        if !matches!(*state, EntryState::Closing) {
+            return Err(DependencyError::OutcomeUncertain);
+        }
+        *state = EntryState::AwaitingReclamation(pending);
+        entry.changed.notify_all();
+        Err(DependencyError::OutcomeUncertain)
+    }
+
+    fn publish_tombstone(&self, entry: &SessionEntry) -> Result<(), DependencyError> {
+        let mut router = self
+            .state
+            .lock()
+            .map_err(|_| DependencyError::OutcomeUncertain)?;
+        let mut state = entry
+            .state
+            .lock()
+            .map_err(|_| DependencyError::OutcomeUncertain)?;
+        if !matches!(*state, EntryState::Closing) {
+            return Err(DependencyError::OutcomeUncertain);
+        }
+        router.occupied = router
+            .occupied
+            .checked_sub(1)
+            .ok_or(DependencyError::OutcomeUncertain)?;
+        *state = EntryState::Tombstone;
+        entry.changed.notify_all();
+        Ok(())
+    }
+
+    fn publish_close_failure(
+        entry: &SessionEntry,
+        lifecycle: &dyn SessionShardLifecycle,
+        error: DependencyError,
+    ) -> Result<(), DependencyError> {
+        let diagnostic = lifecycle.cleanup_failure_summary();
+        let mut state = entry
+            .state
+            .lock()
+            .map_err(|_| DependencyError::OutcomeUncertain)?;
+        *state = EntryState::CloseFailed { error, diagnostic };
+        entry.changed.notify_all();
+        Err(error)
     }
 
     fn map_approved_route_error(error: DependencyError) -> ApprovedActionError {
@@ -846,9 +1033,9 @@ where
     }
 }
 
-impl<F, A> ChromiumDriver for SessionShardRouter<F, A>
+impl<F, A> BrowserDriver for SessionShardRouter<F, A>
 where
-    F: SessionShardFactory,
+    F: SessionShardFactory + ?Sized,
     A: RoutedArtifactStore,
 {
     #[allow(clippy::too_many_arguments)]
@@ -1384,7 +1571,7 @@ where
 
 impl<F, A> SandboxClient for SessionShardRouter<F, A>
 where
-    F: SessionShardFactory,
+    F: SessionShardFactory + ?Sized,
     A: RoutedArtifactStore,
 {
     fn qualify(&self) -> Result<(), DependencyError> {

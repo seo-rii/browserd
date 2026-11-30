@@ -3,7 +3,9 @@
 use std::io::{self, Write};
 use std::time::Duration;
 
-use browserd_core::{LeaseId, OperationId, PageId, PrincipalId, SessionId, TenantId, WorkerId};
+use browserd_core::{
+    LeaseId, OperationId, PageId, PrincipalId, SessionBackend, SessionId, TenantId, WorkerId,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,14 +22,14 @@ pub const MAX_FLEET_CONFIG_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_FLEET_TTL_MILLIS: u64 = 5 * 60 * 1000;
 
 macro_rules! validated {
-    ($name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
+    ($name:ident { $($(#[$attr:meta])* $field:ident : $ty:ty),* $(,)? }) => {
         #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-        pub struct $name { $(pub(crate) $field: $ty),* }
+        pub struct $name { $( $(#[$attr])* pub(crate) $field: $ty),* }
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self,D::Error> {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
-                struct Wire { $($field: $ty),* }
+                struct Wire { $( $(#[$attr])* $field: $ty),* }
                 let wire = Wire::deserialize(d)?;
                 let value = Self { $($field: wire.$field),* };
                 value.validate().map_err(serde::de::Error::custom)?;
@@ -191,6 +193,7 @@ fn valid_digests(values: &[[u8; 32]]) -> bool {
 }
 
 validated!(GatewayFleetProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")] backend: Option<SessionBackend>,
     profile_digest: [u8; 32],
     compatibility_digest: [u8; 32],
     isolation: GatewaySessionIsolation,
@@ -199,6 +202,11 @@ validated!(GatewayFleetProfile {
     drr_cost: u16
 });
 impl GatewayFleetProfile {
+    #[must_use]
+    pub const fn backend(&self) -> Option<SessionBackend> {
+        self.backend
+    }
+
     pub fn new(
         profile_digest: [u8; 32],
         compatibility_digest: [u8; 32],
@@ -208,6 +216,7 @@ impl GatewayFleetProfile {
         drr_cost: u16,
     ) -> Result<Self, Error> {
         let value = Self {
+            backend: None,
             profile_digest,
             compatibility_digest,
             isolation,
@@ -465,7 +474,8 @@ impl GatewayFleetAdmissionConfig {
             .binary_search_by_key(&request.profile_digest, |p| p.profile_digest)
             .map(|index| &self.profiles[index])
             .map_err(|_| Error::InvalidSessionAdmission)?;
-        if profile.compatibility_digest != request.compatibility_digest
+        if profile.backend.is_some_and(|b| Some(b) != request.backend)
+            || profile.compatibility_digest != request.compatibility_digest
             || profile.isolation != request.isolation
             || profile.resources != request.resources
         {
@@ -518,9 +528,15 @@ impl GatewaySessionAdmissionKey {
     }
 }
 getters!(GatewaySessionAdmissionKey; refs {tenant_id:TenantId,operation_id:OperationId} copies {});
-validated!(GatewaySessionAdmissionRequest {schema_version:u8,key:GatewaySessionAdmissionKey,principal_id:PrincipalId,canonical_request_hash:[u8;32],profile_digest:[u8;32],
+validated!(GatewaySessionAdmissionRequest {schema_version:u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")] backend:Option<SessionBackend>,key:GatewaySessionAdmissionKey,principal_id:PrincipalId,canonical_request_hash:[u8;32],profile_digest:[u8;32],
     compatibility_digest:[u8;32],isolation:GatewaySessionIsolation,resources:WorkerCapacity,accepted_at:DateTime<Utc>,admission_deadline:DateTime<Utc>});
 impl GatewaySessionAdmissionRequest {
+    #[must_use]
+    pub fn with_backend(mut self, backend: SessionBackend) -> Self {
+        self.backend = Some(backend);
+        self
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         key: GatewaySessionAdmissionKey,
@@ -535,6 +551,7 @@ impl GatewaySessionAdmissionRequest {
     ) -> Result<Self, Error> {
         let value = Self {
             schema_version: 1,
+            backend: None,
             key,
             principal_id,
             canonical_request_hash,
@@ -587,9 +604,16 @@ impl GatewayFleetWorkerIdentity {
     }
 }
 getters!(GatewayFleetWorkerIdentity; refs {worker_id:WorkerId,boot_id:LeaseId} copies {worker_epoch:u64});
-validated!(GatewayFleetWorkerObservation {identity:GatewayFleetWorkerIdentity,capacity_revision:u64,debit_sequence_watermark:u64,capacity:WorkerCapacity,raw_free:WorkerCapacity,
+validated!(GatewayFleetWorkerObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")] only_backend:Option<SessionBackend>,
+    identity:GatewayFleetWorkerIdentity,capacity_revision:u64,debit_sequence_watermark:u64,capacity:WorkerCapacity,raw_free:WorkerCapacity,
     readiness:WorkerReadiness,compatibility_digest:[u8;32],exclusive_tenant:Option<GatewayFleetExclusiveTenant>});
 impl GatewayFleetWorkerObservation {
+    #[must_use]
+    pub fn with_only_backend(mut self, backend: Option<SessionBackend>) -> Self {
+        self.only_backend = backend;
+        self
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: GatewayFleetWorkerIdentity,
@@ -602,6 +626,7 @@ impl GatewayFleetWorkerObservation {
         exclusive_tenant: Option<GatewayFleetExclusiveTenant>,
     ) -> Result<Self, Error> {
         let value = Self {
+            only_backend: None,
             identity,
             capacity_revision,
             debit_sequence_watermark,
@@ -795,6 +820,9 @@ pub(crate) fn eligible_worker(
     observation.validate_config(config)?;
     let worker = config.worker(&observation.identity.worker_id)?;
     if candidate.expires_at_millis <= now
+        || observation
+            .only_backend
+            .is_some_and(|b| Some(b) != request.backend)
         || observation.readiness != WorkerReadiness::Ready
         || observation.compatibility_digest != request.compatibility_digest
         || !worker.profile_digests.contains(&request.profile_digest)
@@ -1004,6 +1032,11 @@ impl GatewaySessionWorkerReservationProof {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewaySessionWorkerReadyProof {
+    #[serde(
+        default,
+        skip_serializing_if = "browserd_core::SessionBackend::is_chromium"
+    )]
+    pub backend: browserd_core::SessionBackend,
     pub reservation: GatewaySessionReservation,
     pub entry: DirectoryEntry,
     pub primary_page_id: PageId,
@@ -1033,7 +1066,8 @@ impl GatewaySessionWorkerReadyProof {
         Ok(())
     }
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
-        self.reservation == other.reservation
+        self.backend == other.backend
+            && self.reservation == other.reservation
             && self.entry == other.entry
             && self.primary_page_id == other.primary_page_id
             && self.effective_isolation == other.effective_isolation

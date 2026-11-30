@@ -1,0 +1,715 @@
+//! One workerd process, one private CDP socket and one native egress route per session.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read};
+use std::net::SocketAddr;
+use std::num::NonZeroU64;
+use std::os::fd::OwnedFd;
+use std::os::unix::{
+    fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    net::UnixStream as StdUnixStream,
+};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+mod cgroup;
+use cgroup::{Cgroups, Group};
+
+use browserd_backend_kitesurf::KitesurfPage;
+use browserd_core::{
+    EgressFence, EngineInstance, LaunchGeneration, OwnerFence, RouteGeneration, SessionId,
+    SessionIncarnation, ShardFence, ShardId, TenantId, WorkerEpoch,
+};
+use browserd_sandbox::EgressPolicyBinding;
+use browserd_session::OwnershipFence;
+use browserd_worker::{DependencyError, WorkerIsolationProfile, WorkerSessionOptionsV1};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::{TcpStream, UnixListener};
+use tokio::runtime::Handle;
+use tokio::task::{JoinHandle, JoinSet};
+use uuid::Uuid;
+
+use crate::{KitesurfReclamationReceipt, ProvisionedSessionShard, SessionShardLifecycle};
+
+/// The worker credential stays outside the isolated engine process.
+pub enum KitesurfCredential<'a> {
+    File(&'a Path),
+    Bearer(&'a str),
+}
+
+#[derive(Clone)]
+pub struct KitesurfRuntime {
+    launcher: mpsc::SyncSender<Launch>,
+    cgroups: Option<Arc<Cgroups>>,
+    broker: SocketAddr,
+    client: reqwest::Client,
+    bearer: String,
+}
+
+impl KitesurfRuntime {
+    pub fn new(
+        executable: &Path,
+        config: &Path,
+        broker: SocketAddr,
+        credential: KitesurfCredential,
+    ) -> io::Result<Self> {
+        if !broker.ip().is_loopback()
+            || broker.port() == 0
+            || !executable.is_absolute()
+            || !config.is_absolute()
+        {
+            return Err(io::Error::other("invalid Kitesurf runtime address or path"));
+        }
+        let config = config.canonicalize()?;
+        let bundle = config
+            .parent()
+            .ok_or_else(|| io::Error::other("missing Kitesurf bundle"))?;
+        let bearer = match credential {
+            KitesurfCredential::File(token) => {
+                if !token.is_absolute() || token.canonicalize()?.starts_with(bundle) {
+                    return Err(io::Error::other(
+                        "keep the worker credential outside the engine bundle",
+                    ));
+                }
+                let token = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .open(token)?;
+                let meta = token.metadata()?;
+                if !meta.is_file()
+                    || meta.mode() & 0o077 != 0
+                    || (meta.uid() != 0 && meta.uid() != nix::unistd::Uid::effective().as_raw())
+                    || meta.len() > 1024
+                {
+                    return Err(io::Error::other(
+                        "Kitesurf broker credential must be a private regular file",
+                    ));
+                }
+                let mut value = String::new();
+                token.take(1025).read_to_string(&mut value)?;
+                value.trim_end_matches(['\r', '\n']).to_owned()
+            }
+            KitesurfCredential::Bearer(value) => value.to_owned(),
+        };
+        if !(32..=512).contains(&bearer.len()) || !bearer.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(io::Error::other("invalid Kitesurf broker credential"));
+        }
+        let executable = executable.canonicalize()?;
+        if !executable.is_file()
+            || !config.is_file()
+            || !Path::new("/usr/bin/bwrap").is_file()
+            || config.parent() == Some(Path::new("/"))
+        {
+            return Err(io::Error::other("Kitesurf runtime files are unavailable"));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(io::Error::other)?;
+        // Linux ties parent-death signals to the spawning thread. RPC pool threads
+        // may retire while their sessions are still open, so launch on a permanent owner.
+        let (launcher, requests) = mpsc::sync_channel::<Launch>(256);
+        std::thread::Builder::new()
+            .name("kitesurf-launch".into())
+            .spawn(move || {
+                for request in requests {
+                    let result = EngineProcess::spawn(
+                        &executable,
+                        &config,
+                        request.directory,
+                        request.relay,
+                        request.group,
+                        request.korean,
+                    );
+                    let _ = request.reply.send(result);
+                }
+            })?;
+        Ok(Self {
+            launcher,
+            cgroups: None,
+            broker,
+            client,
+            bearer,
+        })
+    }
+
+    pub fn with_resource_limits(
+        mut self,
+        root: &Path,
+        limits: browserd_sandbox::CgroupLimits,
+    ) -> io::Result<Self> {
+        self.cgroups = Some(Cgroups::open(root, limits)?);
+        Ok(self)
+    }
+
+    pub(crate) fn probe_broker(&self, runtime: &Handle) -> Result<(), DependencyError> {
+        // Metadata RPC must also be available to initialize the safety authority.
+        let response = runtime
+            .block_on(
+                self.client
+                    .get(format!("http://{}/healthz", self.broker))
+                    .timeout(Duration::from_secs(1))
+                    .send(),
+            )
+            .map_err(|_| DependencyError::Unavailable)?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(DependencyError::Unavailable)
+        }
+    }
+
+    async fn post(&self, suffix: &str, body: &Value) -> Result<reqwest::Response, DependencyError> {
+        self.client
+            .post(format!(
+                "http://{}/v1/kitesurf/sessions{suffix}",
+                self.broker
+            ))
+            .bearer_auth(&self.bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| DependencyError::Unavailable)?
+            .error_for_status()
+            .map_err(|_| DependencyError::Unavailable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        fence: &OwnershipFence,
+        policy: &EgressPolicyBinding,
+        ttl: Duration,
+        options: &WorkerSessionOptionsV1,
+        runtime: &Handle,
+    ) -> Result<ProvisionedSessionShard, DependencyError> {
+        if !options.supports_kitesurf() || options.network_policy_id != policy.profile() {
+            return Err(DependencyError::Rejected);
+        }
+        let egress = EgressFence::new(
+            ShardFence::new(
+                OwnerFence::new(
+                    fence.worker_id().clone(),
+                    WorkerEpoch::new(fence.worker_epoch()).ok_or(DependencyError::Rejected)?,
+                ),
+                ShardId::new(),
+                LaunchGeneration::new(1).ok_or(DependencyError::Rejected)?,
+            ),
+            RouteGeneration::new(1).ok_or(DependencyError::Rejected)?,
+            session.clone(),
+            SessionIncarnation::new(fence.session_incarnation())
+                .ok_or(DependencyError::Rejected)?,
+        );
+        let scope = KitesurfReclamationReceipt {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            fence: fence.clone(),
+            instance_id: Uuid::new_v4(),
+            connection_generation: NonZeroU64::MIN,
+            lease_id: Uuid::new_v4().to_string(),
+        };
+        let mut lease = SessionLease {
+            runtime: runtime.clone(),
+            broker: self.clone(),
+            route: json!({"egress_fence":egress,"instance_id":scope.instance_id,"connection_generation":scope.connection_generation.get()}),
+            ttl_millis: u64::try_from(ttl.as_millis()).map_err(|_| DependencyError::Rejected)?,
+            scope,
+            process: Mutex::new(None),
+            revoked: Mutex::new(false),
+        };
+        let mut admission = lease.route.clone();
+        admission["tenant_id"] = json!(tenant);
+        admission["lease_id"] = json!(lease.scope.lease_id);
+        admission["profile"] = json!(policy.profile());
+        admission["binding_digest_hex"] = json!(hex::encode(policy.snapshot_digest()));
+        admission["ttl_millis"] = json!(lease.ttl_millis);
+        // The lease owns the fresh route identity before the first network operation. On any
+        // later preparation failure, revoke the route and reap this exact process.
+        let issued: Ticket = runtime.block_on(async {
+            let response = self.post("", &admission).await?;
+            bounded_ticket(response).await
+        })?;
+        if issued.generation != "1" {
+            return Err(DependencyError::Rejected);
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("browserd-ks-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(|_| DependencyError::Unavailable)?;
+        let socket = directory.path().join("engine.sock");
+        let group = self
+            .cgroups
+            .as_ref()
+            .map(|root| root.create(lease.scope.instance_id))
+            .transpose()
+            .map_err(|_| DependencyError::Unavailable)?;
+        let relay = runtime
+            .block_on(start_relay(&directory, self.broker))
+            .map_err(|_| DependencyError::Unavailable)?;
+        let (reply, result) = mpsc::sync_channel(1);
+        if let Err(error) = self.launcher.try_send(Launch {
+            korean: options.locale == "ko-KR",
+            directory,
+            relay,
+            reply,
+            group,
+        }) {
+            let request = match error {
+                mpsc::TrySendError::Full(r) | mpsc::TrySendError::Disconnected(r) => r,
+            };
+            request.relay.abort();
+            return Err(DependencyError::Unavailable);
+        }
+        *lease
+            .process
+            .get_mut()
+            .map_err(|_| DependencyError::Unavailable)? = Some(
+            result
+                .recv()
+                .map_err(|_| DependencyError::Unavailable)?
+                .map_err(|_| DependencyError::Unavailable)?,
+        );
+        let lease = Arc::new(lease);
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !socket.exists() {
+                if !lease.running()? || Instant::now() >= deadline {
+                    return Err(DependencyError::Unavailable);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Opening the connection can consume the single-use ticket; never replay it.
+            let mut page = tokio::time::timeout(
+                Duration::from_secs(15),
+                KitesurfPage::open_session(&socket, &issued.ticket),
+            )
+            .await
+            .map_err(|_| DependencyError::Unavailable)?
+            .map_err(|_| DependencyError::Unavailable)?;
+            page.set_viewport(options.viewport.width, options.viewport.height)
+                .await
+                .map_err(|_| DependencyError::Unavailable)?;
+            let guard = page
+                .inspect_session()
+                .await
+                .map_err(|_| DependencyError::Unavailable)?;
+            if guard.instance != lease.scope.instance_id.to_string()
+                || guard.generation != "1"
+                || guard.lease_id != lease.scope.lease_id
+                || guard.url.as_deref() != Some("about:blank")
+                || guard.locale.as_deref().unwrap_or("en-US") != options.locale
+                || guard.timezone.as_deref().unwrap_or("UTC") != options.timezone
+                || guard.viewport_width != Some(options.viewport.width)
+                || guard.viewport_height != Some(options.viewport.height)
+            {
+                return Err(DependencyError::Rejected);
+            }
+            crate::kitesurf_read_fixture::page_driver(
+                tenant.clone(),
+                session.clone(),
+                fence.clone(),
+                lease.clone(),
+                page,
+                WorkerIsolationProfile::DedicatedProcess,
+            )
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Ticket {
+    ticket: String,
+    generation: String,
+}
+
+async fn bounded_ticket(mut response: reqwest::Response) -> Result<Ticket, DependencyError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| DependencyError::Unavailable)?
+    {
+        if bytes.len() + chunk.len() > 2048 {
+            return Err(DependencyError::Rejected);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| DependencyError::Rejected)
+}
+
+// Only the native service is reachable from this network namespace. Limit simultaneous
+// relays per engine and cancel every child connection when retiring its owner.
+async fn start_relay(
+    directory: &tempfile::TempDir,
+    broker: SocketAddr,
+) -> io::Result<JoinHandle<()>> {
+    let listener = UnixListener::bind(directory.path().join("broker.sock"))?;
+    Ok(tokio::spawn(async move {
+        let mut copies = JoinSet::new();
+        loop {
+            tokio::select! {
+                _=copies.join_next(), if !copies.is_empty()=>{},
+                connection=listener.accept(), if copies.len()<32=>{
+                    let Ok((mut local,_))=connection else {break};
+                    copies.spawn(async move {
+                        if let Ok(mut remote)=TcpStream::connect(broker).await {
+                            let _=tokio::io::copy_bidirectional(&mut local,&mut remote).await;
+                        }
+                    });
+                }
+            }
+        }
+    }))
+}
+
+struct Launch {
+    korean: bool,
+    group: Option<Group>,
+    directory: tempfile::TempDir,
+    relay: JoinHandle<()>,
+    reply: mpsc::SyncSender<io::Result<EngineProcess>>,
+}
+
+struct EngineProcess {
+    group: Option<Group>,
+    launcher: Child,
+    engine: OwnedFd,
+    relay: JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl EngineProcess {
+    fn spawn(
+        executable: &Path,
+        config: &Path,
+        directory: tempfile::TempDir,
+        relay: JoinHandle<()>,
+        group: Option<Group>,
+        korean: bool,
+    ) -> io::Result<Self> {
+        let result = Self::launch(executable, config, &directory, group.as_ref(), korean);
+        match result {
+            Ok((launcher, engine)) => Ok(Self {
+                group,
+                launcher,
+                engine,
+                relay,
+                _directory: directory,
+            }),
+            Err(err) => {
+                relay.abort();
+                Err(err)
+            }
+        }
+    }
+
+    fn launch(
+        executable: &Path,
+        config: &Path,
+        directory: &tempfile::TempDir,
+        group: Option<&Group>,
+        korean: bool,
+    ) -> io::Result<(Child, OwnedFd)> {
+        let (info, writer) = StdUnixStream::pair()?;
+        info.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let bundle = config
+            .parent()
+            .ok_or_else(|| io::Error::other("missing bundle directory"))?;
+        let file = config
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing bundle config"))?;
+        // The trusted child moves *itself* while alive, before it forks or runs workerd.
+        // This avoids assigning a recycled numeric PID or charging the worker's cgroup.
+        let mut command = if let Some(group) = group {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-ec",
+                r#"printf '%s\n' "$$" > "$1/cgroup.procs"; shift; exec /usr/bin/bwrap "$@""#,
+                "browserd-kitesurf",
+            ])
+            .arg(group.path());
+            cmd
+        } else {
+            Command::new("/usr/bin/bwrap")
+        };
+        command.env_clear().args([
+            "--unshare-all",
+            "--unshare-user",
+            "--die-with-parent",
+            "--new-session",
+            "--as-pid-1",
+            "--disable-userns",
+            "--cap-drop",
+            "ALL",
+            "--info-fd",
+            "1",
+        ]);
+        for libs in ["/lib", "/lib64"] {
+            if Path::new(libs).is_dir() {
+                command.args(["--ro-bind", libs, libs]);
+            }
+        }
+        if korean {
+            // libc uses the IANA zone file for local time; workerd uses ICU for Intl.
+            let zone = "/usr/share/zoneinfo/Asia/Seoul";
+            command.args(["--ro-bind", zone, zone]);
+        }
+        command
+            .args([
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind",
+            ])
+            .arg(executable)
+            .arg("/workerd")
+            .arg("--ro-bind")
+            .arg(bundle)
+            .arg("/bundle")
+            .arg("--bind")
+            .arg(directory.path())
+            .arg("/session")
+            .args([
+                "--chdir",
+                "/bundle",
+                "--setenv",
+                "TZ",
+                if korean { "Asia/Seoul" } else { "UTC" },
+                "--setenv",
+                "LC_ALL",
+                if korean { "ko_KR.UTF-8" } else { "en_US.UTF-8" },
+                "/workerd",
+                "serve",
+                "--experimental",
+                "--socket-addr",
+                "engine=unix:/session/engine.sock",
+                "--external-addr",
+                "broker=unix:/session/broker.sock",
+            ])
+            .arg(Path::new("/bundle").join(file))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::null());
+        let mut launcher = command.spawn()?;
+        let result = (|| {
+            let mut input = BufReader::new(info.take(4096));
+            let mut json = String::new();
+            while !json.ends_with("}\n") {
+                if input.read_line(&mut json)? == 0 {
+                    return Err(io::Error::other("Kitesurf sandbox did not start"));
+                }
+            }
+            let status: Value = serde_json::from_str(&json)?;
+            let pid = status["child-pid"]
+                .as_i64()
+                .and_then(|p| i32::try_from(p).ok())
+                .and_then(Pid::from_raw)
+                .ok_or_else(|| io::Error::other("invalid sandbox owner"))?;
+            let fd = pidfd_open(pid, PidfdFlags::empty())?;
+            let stat = fs::read_to_string(format!("/proc/{}/status", pid.as_raw_nonzero()))?;
+            let parent = stat
+                .lines()
+                .find_map(|l| l.strip_prefix("PPid:"))
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            if parent != Some(launcher.id()) || launcher.try_wait()?.is_some() {
+                return Err(io::Error::other("Kitesurf sandbox owner lost"));
+            }
+            Ok(fd)
+        })();
+        match result {
+            Ok(fd) => Ok((launcher, fd)),
+            Err(err) => {
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+                Err(err)
+            }
+        }
+    }
+
+    fn exited(&self) -> io::Result<bool> {
+        let mut fds = [PollFd::new(&self.engine, PollFlags::IN)];
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )?;
+        Ok(fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP))
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        self.relay.abort();
+        let signal = match pidfd_send_signal(&self.engine, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(err) => Err(io::Error::from(err)),
+        };
+        // Both controls refer to this resource. Losing either authority must
+        // not suppress termination through the other.
+        let group = self.group.as_ref().map_or(Ok(()), Group::retire);
+        signal.and(group)?;
+        // The launcher may have died first. Its exit by itself does not prove
+        // that Linux has completed termination of the isolated namespace init.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.launcher.try_wait()?.is_some() && self.exited()? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Kitesurf termination pending",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+struct SessionLease {
+    runtime: Handle,
+    broker: KitesurfRuntime,
+    scope: KitesurfReclamationReceipt,
+    route: Value,
+    ttl_millis: u64,
+    process: Mutex<Option<EngineProcess>>,
+    revoked: Mutex<bool>,
+}
+impl SessionLease {
+    fn running(&self) -> Result<bool, DependencyError> {
+        let mut p = self
+            .process
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?;
+        let Some(p) = p.as_mut() else {
+            return Ok(false);
+        };
+        Ok(p.launcher
+            .try_wait()
+            .map_err(|_| DependencyError::Unavailable)?
+            .is_none()
+            && !p.exited().map_err(|_| DependencyError::Unavailable)?)
+    }
+    fn reaped(&self) -> Result<bool, DependencyError> {
+        let mut process = self
+            .process
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?;
+        let Some(process) = process.as_mut() else {
+            return Ok(true);
+        };
+        Ok(process
+            .launcher
+            .try_wait()
+            .map_err(|_| DependencyError::Unavailable)?
+            .is_some()
+            && process.exited().map_err(|_| DependencyError::Unavailable)?)
+    }
+    fn revoke(&self) -> Result<(), DependencyError> {
+        let mut done = self
+            .revoked
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?;
+        if !*done {
+            self.runtime
+                .block_on(self.broker.post("/end", &self.route))?;
+            *done = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        // Drop may run on the async shutdown task. Normal close waits for both receipts.
+        // On abandoned preparation or shutdown, revoke best effort; the broker's finite
+        // lease remains authoritative even if this runtime is already stopping.
+        if self.revoked.get_mut().is_ok_and(|revoked| *revoked) {
+            return;
+        }
+        let broker = self.broker.clone();
+        let route = self.route.clone();
+        self.runtime.spawn(async move {
+            let _ = broker.post("/end", &route).await;
+        });
+    }
+}
+
+impl SessionShardLifecycle for SessionLease {
+    fn engine_instance(&self) -> Option<EngineInstance> {
+        Some(EngineInstance::Kitesurf {
+            instance_id: self.scope.instance_id,
+            connection_generation: self.scope.connection_generation,
+        })
+    }
+    fn kitesurf_lease_id(&self) -> Option<String> {
+        Some(self.scope.lease_id.clone())
+    }
+    fn qualify(&self) -> Result<(), DependencyError> {
+        self.running()?
+            .then_some(())
+            .ok_or(DependencyError::Unavailable)
+    }
+    fn heartbeat(&self) -> Result<(), DependencyError> {
+        self.qualify()?;
+        let mut body = self.route.clone();
+        body["ttl_millis"] = json!(self.ttl_millis);
+        self.runtime
+            .block_on(self.broker.post("/renew", &body))
+            .map(|_| ())
+    }
+    fn terminate(&self, fence: &OwnershipFence) -> Result<(), DependencyError> {
+        if fence != &self.scope.fence {
+            return Err(DependencyError::Rejected);
+        }
+        let stopped = self
+            .process
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)
+            .and_then(|mut process| {
+                process
+                    .as_mut()
+                    .map_or(Ok(()), EngineProcess::stop)
+                    .map_err(|_| DependencyError::Unavailable)
+            });
+        // Always attempt native route revocation, including a failed cgroup cleanup.
+        stopped.and(self.revoke())
+    }
+    fn observe_kitesurf_reclamation(
+        &self,
+    ) -> Result<Option<KitesurfReclamationReceipt>, DependencyError> {
+        if !self.reaped()? {
+            return Ok(None);
+        }
+        if let Some(group) = self
+            .process
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?
+            .as_ref()
+            .and_then(|p| p.group.as_ref())
+        {
+            group.retire().map_err(|_| DependencyError::Unavailable)?;
+        }
+        self.revoke()?;
+        Ok(Some(self.scope.clone()))
+    }
+}
