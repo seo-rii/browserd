@@ -8,27 +8,41 @@ use browserd_core::{RuntimeSafetyCache, SafetySwitchSnapshot};
 
 pub(crate) struct WorkerRuntimeSafety {
     pub(crate) cache: Arc<RuntimeSafetyCache>,
-    chromium_digest: String,
+    chromium_digest: Option<String>,
 }
 impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub fn with_runtime_safety_cache(
-        mut self,
+        self,
         cache: Arc<RuntimeSafetyCache>,
         chromium_digest: String,
     ) -> Result<Self, WorkerError> {
-        if chromium_digest.len() != 64
-            || !chromium_digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        {
-            return Err(WorkerError::InvalidConfiguration);
-        }
+        self.attach_runtime_safety(cache, Some(chromium_digest))
+    }
+
+    pub fn with_runtime_safety_cache_without_chromium(
+        self,
+        cache: Arc<RuntimeSafetyCache>,
+    ) -> Result<Self, WorkerError> {
+        self.attach_runtime_safety(cache, None)
+    }
+
+    fn attach_runtime_safety(
+        mut self,
+        cache: Arc<RuntimeSafetyCache>,
+        chromium_digest: Option<String>,
+    ) -> Result<Self, WorkerError> {
         if self.runtime_safety.is_some() {
             return Err(WorkerError::InvalidConfiguration);
         }
-        self.emergency_policy
-            .attach_runtime_safety_cache_with_build(Arc::clone(&cache), chromium_digest.clone())
-            .map_err(|_| WorkerError::InvalidConfiguration)?;
+        match &chromium_digest {
+            Some(digest) => self
+                .emergency_policy
+                .attach_runtime_safety_cache_with_build(Arc::clone(&cache), digest.clone()),
+            None => self
+                .emergency_policy
+                .attach_runtime_safety_cache(Arc::clone(&cache)),
+        }
+        .map_err(|_| WorkerError::InvalidConfiguration)?;
         self.runtime_safety = Some(WorkerRuntimeSafety {
             cache,
             chromium_digest,
@@ -41,7 +55,10 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             runtime
                 .cache
                 .with_fresh_snapshot(|snapshot| {
-                    !snapshot.chromium_build_disabled(&runtime.chromium_digest)
+                    !runtime
+                        .chromium_digest
+                        .as_deref()
+                        .is_some_and(|digest| snapshot.chromium_build_disabled(digest))
                 })
                 .unwrap_or(false)
         })
@@ -60,7 +77,10 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         runtime
             .cache
             .with_fresh_snapshot(|snapshot| {
-                if snapshot.chromium_build_disabled(&runtime.chromium_digest)
+                if runtime
+                    .chromium_digest
+                    .as_deref()
+                    .is_some_and(|digest| snapshot.chromium_build_disabled(digest))
                     || snapshot.network_class_stopped(
                         options.map_or("public", |options| options.network_class.as_str()),
                     )

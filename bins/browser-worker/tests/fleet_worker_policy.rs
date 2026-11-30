@@ -79,3 +79,26 @@ fn private_policy_pins_artifact_egress_and_whole_worker_assignment() -> Result<(
     assert!(load_worker_admission_policy(&path, &worker, &identity, &egress).is_err());
     Ok(())
 }
+
+#[test]
+fn kitesurf_fleet_policy_binds_the_engine_revision_and_egress() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+    let path = root.path().join("fleet.json");
+    let worker = WorkerId::new("ks-worker")?;
+    let egress = EgressPolicyBinding::new("public-web-default", [3; 32])?;
+    let mut value = serde_json::json!({
+        "version":2, "artifact_identity":{"backend":"kitesurf","engine_revision":browserd_backend_kitesurf::ENGINE_REVISION}, "egress_policy_profile":"public-web-default",
+        "egress_policy_digest":vec![3u8;32], "compatibility_digest":vec![1u8;32], "capacity":ResourceVector::new(2,2,2,2,2,2),
+        "budgets":[WorkerAdmissionBudget { profile_digest:[2;32], isolation:WorkerIsolationProfile::DedicatedProcess,resources:ResourceVector::new(1,1,1,1,1,1) }],
+        "max_retained_tokens":64,"exclusive_assignment":null,
+    });
+    fs::write(&path, serde_json::to_vec(&value)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    browser_worker::load_kitesurf_admission_policy(&path, &worker, &egress)?;
+    assert!(load_worker_admission_policy(&path, &worker, &artifact()?, &egress).is_err());
+    value["artifact_identity"]["engine_revision"] = serde_json::json!("unrecognized");
+    fs::write(&path, serde_json::to_vec(&value)?)?;
+    assert!(browser_worker::load_kitesurf_admission_policy(&path, &worker, &egress).is_err());
+    Ok(())
+}

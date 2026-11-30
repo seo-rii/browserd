@@ -148,6 +148,23 @@ impl KitesurfRuntime {
         Ok(self)
     }
 
+    pub(crate) fn probe_broker(&self, runtime: &Handle) -> Result<(), DependencyError> {
+        // Metadata RPC must also be available to initialize the safety authority.
+        let response = runtime
+            .block_on(
+                self.client
+                    .get(format!("http://{}/healthz", self.broker))
+                    .timeout(Duration::from_secs(1))
+                    .send(),
+            )
+            .map_err(|_| DependencyError::Unavailable)?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(DependencyError::Unavailable)
+        }
+    }
+
     async fn post(&self, suffix: &str, body: &Value) -> Result<reqwest::Response, DependencyError> {
         self.client
             .post(format!(
