@@ -25,6 +25,7 @@ use browserd_core::{
 use browserd_sandbox::EgressPolicyBinding;
 use browserd_session::OwnershipFence;
 use browserd_worker::{DependencyError, WorkerIsolationProfile, WorkerSessionOptionsV1};
+use reqwest::StatusCode;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::Deserialize;
@@ -159,15 +160,21 @@ impl KitesurfRuntime {
                     .send(),
             )
             .map_err(|_| DependencyError::Unavailable)?;
-        if response.status() == reqwest::StatusCode::NO_CONTENT {
+        if response.status() == StatusCode::NO_CONTENT {
             Ok(())
         } else {
             Err(DependencyError::Unavailable)
         }
     }
 
-    async fn post(&self, suffix: &str, body: &Value) -> Result<reqwest::Response, DependencyError> {
-        self.client
+    async fn post(
+        &self,
+        suffix: &str,
+        body: &Value,
+        expected: StatusCode,
+    ) -> Result<reqwest::Response, DependencyError> {
+        let response = self
+            .client
             .post(format!(
                 "http://{}/v1/kitesurf/sessions{suffix}",
                 self.broker
@@ -176,9 +183,12 @@ impl KitesurfRuntime {
             .json(body)
             .send()
             .await
-            .map_err(|_| DependencyError::Unavailable)?
-            .error_for_status()
-            .map_err(|_| DependencyError::Unavailable)
+            .map_err(|_| DependencyError::Unavailable)?;
+        if response.status() == expected {
+            Ok(response)
+        } else {
+            Err(DependencyError::Unavailable)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,7 +245,7 @@ impl KitesurfRuntime {
         // The lease owns the fresh route identity before the first network operation. On any
         // later preparation failure, revoke the route and reap this exact process.
         let issued: Ticket = runtime.block_on(async {
-            let response = self.post("", &admission).await?;
+            let response = self.post("", &admission, StatusCode::OK).await?;
             bounded_ticket(response).await
         })?;
         if issued.generation != "1" {
@@ -630,8 +640,10 @@ impl SessionLease {
             .lock()
             .map_err(|_| DependencyError::Unavailable)?;
         if !*done {
-            self.runtime
-                .block_on(self.broker.post("/end", &self.route))?;
+            self.runtime.block_on(
+                self.broker
+                    .post("/end", &self.route, StatusCode::NO_CONTENT),
+            )?;
             *done = true;
         }
         Ok(())
@@ -649,7 +661,7 @@ impl Drop for SessionLease {
         let broker = self.broker.clone();
         let route = self.route.clone();
         self.runtime.spawn(async move {
-            let _ = broker.post("/end", &route).await;
+            let _ = broker.post("/end", &route, StatusCode::NO_CONTENT).await;
         });
     }
 }
@@ -674,7 +686,7 @@ impl SessionShardLifecycle for SessionLease {
         let mut body = self.route.clone();
         body["ttl_millis"] = json!(self.ttl_millis);
         self.runtime
-            .block_on(self.broker.post("/renew", &body))
+            .block_on(self.broker.post("/renew", &body, StatusCode::NO_CONTENT))
             .map(|_| ())
     }
     fn terminate(&self, fence: &OwnershipFence) -> Result<(), DependencyError> {
@@ -711,5 +723,75 @@ impl SessionShardLifecycle for SessionLease {
         }
         self.revoke()?;
         Ok(Some(self.scope.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn pending_end_does_not_confirm_reclamation() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let (launcher, _requests) = mpsc::sync_channel(1);
+        let broker = KitesurfRuntime {
+            launcher,
+            cgroups: None,
+            broker: listener.local_addr()?,
+            client: reqwest::Client::builder().no_proxy().build()?,
+            bearer: "test-worker".into(),
+        };
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            for status in ["202 Accepted", "204 No Content"] {
+                let (mut socket, _) = listener.accept()?;
+                let mut reader = BufReader::new(&socket);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line)?;
+                assert!(request_line.starts_with("POST /v1/kitesurf/sessions/end "));
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    if reader.read_line(&mut header)? == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                // The fixture sends the empty JSON object as its route.
+                reader.read_exact(&mut [0; 2])?;
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+            }
+            Ok(())
+        });
+        let runtime = tokio::runtime::Runtime::new()?;
+        let lease = SessionLease {
+            runtime: runtime.handle().clone(),
+            broker,
+            scope: KitesurfReclamationReceipt {
+                tenant_id: TenantId::new(),
+                session_id: SessionId::new(),
+                fence: OwnershipFence::new(browserd_core::WorkerId::new("lease-test")?, 1, 1, 1),
+                instance_id: Uuid::new_v4(),
+                connection_generation: NonZeroU64::MIN,
+                lease_id: "lease-test".into(),
+            },
+            route: json!({}),
+            ttl_millis: 30_000,
+            process: Mutex::new(None),
+            revoked: Mutex::new(false),
+        };
+        assert!(matches!(
+            lease.observe_kitesurf_reclamation(),
+            Err(DependencyError::Unavailable)
+        ));
+        assert!(matches!(
+            lease.observe_kitesurf_reclamation(),
+            Ok(Some(receipt)) if receipt == lease.scope
+        ));
+        server.join().map_err(|_| "test broker thread panicked")??;
+        Ok(())
     }
 }
