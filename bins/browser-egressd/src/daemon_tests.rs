@@ -138,8 +138,33 @@ async fn install_active_route(
     std::net::SocketAddr,
     browserd_egress_control::ActiveInstallResponse,
 ) {
+    install_active_route_for(daemon, seed, binding_digest, TenantId::new()).await
+}
+
+async fn install_active_route_for(
+    daemon: &Arc<EgressDaemon>,
+    seed: u64,
+    binding_digest: [u8; 32],
+    tenant: TenantId,
+) -> (
+    EgressFence,
+    std::net::SocketAddr,
+    browserd_egress_control::ActiveInstallResponse,
+) {
     let route_fence = fence(seed);
-    let prepared = prepare(daemon, route_fence.clone(), binding_digest);
+    let prepared = daemon
+        .prepare(
+            PreparedRouteRequest::new(
+                epoch().get(),
+                tenant,
+                route_fence.clone(),
+                binding_digest,
+                "public-web",
+                Duration::from_secs(10),
+            )
+            .expect("prepare request"),
+        )
+        .expect("prepare");
     let (address, listener) = listener();
     let (client_stream, server_stream) = UnixStream::pair().expect("control pair must open");
     let server = tokio::spawn({
@@ -161,6 +186,46 @@ async fn install_active_route(
         Some(active.clone())
     );
     (route_fence, address, active)
+}
+
+#[tokio::test]
+async fn kitesurf_read_grant_can_be_issued_once_for_exact_tenant_and_installed_receipt() {
+    let _listener_test = LISTENER_TEST_LOCK.lock().await;
+    let daemon = Arc::new(daemon(4));
+    let tenant = TenantId::new();
+    let (_, _, active) = install_active_route_for(&daemon, 99, [9; 32], tenant.clone()).await;
+    let origin = browserd_egress::CanonicalUrl::parse("http://fixture.test").expect("origin");
+    let other = browserd_egress_control::ActiveInstallResponse::new(
+        LeaseId::new(),
+        active.daemon_epoch(),
+        active.egress_fence().clone(),
+        active.attachment_id(),
+        active.proxy_address(),
+        active.expires_at_millis(),
+        active.activation_revision(),
+    )
+    .expect("other receipt");
+    assert!(
+        daemon
+            .kitesurf_read_grant(&other, &tenant, origin.clone())
+            .is_err()
+    );
+    assert!(
+        daemon
+            .kitesurf_read_grant(&active, &TenantId::new(), origin.clone())
+            .is_err()
+    );
+    let grant = daemon
+        .kitesurf_read_grant(&active, &tenant, origin.clone())
+        .expect("exact grant");
+    assert!(grant.remaining_lifetime() <= Duration::from_secs(10));
+    assert!(!grant.remaining_lifetime().is_zero());
+    grant.revoke();
+    assert!(
+        daemon
+            .kitesurf_read_grant(&active, &tenant, origin)
+            .is_err()
+    );
 }
 
 #[tokio::test]

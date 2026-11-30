@@ -48,6 +48,7 @@ use jsonwebtoken::Algorithm;
 use uuid::Uuid;
 
 const CREATE_JSON: &str = r#"{
+  "backend":"chromium",
   "isolation":"shared_context",
   "workload_class_hint":"interactive",
   "viewport":{"width":1280,"height":720,"device_scale_factor":1},
@@ -98,6 +99,7 @@ impl GatewayWorkerClient for RecordingWorker {
         let mut recorded = self.request.lock().map_err(|_| WorkerRpcError::Runtime)?;
         *recorded = Some(request.clone());
         Ok(WorkerCreateSessionReceipt {
+            backend: request.options.backend.unwrap_or_default(),
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),
@@ -159,6 +161,7 @@ impl GatewayWorkerClient for RecordingWorker {
             self.closed.store(true, Ordering::Release);
         }
         let receipt = WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence,
             lifecycle,
             primary_page_id: PageId::new(),
@@ -241,6 +244,7 @@ impl GatewayWorkerClient for PageWorker {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),
@@ -347,6 +351,7 @@ impl GatewayWorkerClient for ResourceWorker {
             SessionId::new()
         };
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id,
@@ -665,6 +670,7 @@ impl GatewayWorkerClient for RacingWorker {
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         *self.create.lock().map_err(|_| WorkerRpcError::Runtime)? = Some(request.clone());
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),
@@ -733,6 +739,7 @@ impl GatewayWorkerClient for RacingWorker {
             self.closed.store(true, Ordering::Release);
         }
         let receipt = WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence,
             lifecycle,
             primary_page_id: PageId::new(),
@@ -929,71 +936,146 @@ fn create_dispatch_preserves_idempotency_and_exact_worker_fences() -> Result<(),
 }
 
 #[test]
-fn create_dispatch_forwards_every_v1_session_option_to_the_worker() -> Result<(), Box<dyn Error>> {
-    let tenant_id = TenantId::new();
-    let principal = authenticated_principal(tenant_id)?;
+fn implicit_kitesurf_election_dispatches_a_valid_worker_commitment() -> Result<(), Box<dyn Error>> {
+    let principal = authenticated_principal(TenantId::new())?;
     let worker = Arc::new(RecordingWorker {
         request: Mutex::new(None),
         session_id: SessionId::new(),
         corrupt_epoch: false,
         closed: AtomicBool::new(false),
     });
-    let runtime = Arc::new(GatewayWorkerRuntime::new(
+    let router = ApiRouter::new(Arc::new(GatewayWorkerRuntime::new(
         Arc::clone(&worker),
         gateway_placement()?,
-    )?);
-    let router = ApiRouter::new(runtime);
-
+    )?));
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.backend = None;
     let response = router.execute(
         &principal,
         ApiRequest::CreateSession {
-            body: decode_session_create(CREATE_JSON)?,
+            body,
             idempotency_key: Uuid::new_v4().to_string(),
             received_at: Instant::now(),
         },
     )?;
-    assert!(matches!(response, ApiResponse::SessionCreate(_)));
-
-    let recorded = worker
+    let ApiResponse::SessionCreate(envelope) = response else {
+        return Err("missing create result".into());
+    };
+    assert_eq!(
+        envelope.data().operation().session().map(|s| s.backend),
+        Some(browserd_core::SessionBackend::Kitesurf)
+    );
+    let request = worker
         .request
         .lock()
-        .map_err(|_| "recorded request lock poisoned")?
+        .map_err(|_| "poisoned request lock")?
         .clone()
-        .ok_or("worker request missing")?;
+        .ok_or("missing worker request")?;
+    assert!(request.is_valid());
     assert_eq!(
-        recorded.requested_isolation,
-        WorkerIsolationProfile::SharedContext
+        request.options.backend,
+        Some(browserd_core::SessionBackend::Kitesurf)
     );
-    assert_eq!(recorded.options_version, 1);
-    assert_eq!(
-        recorded.canonical_request_hash,
-        recorded
-            .options
-            .canonical_request_hash(recorded.requested_isolation),
-        "gateway canonicalization and the worker option commitment must agree",
-    );
-    assert_eq!(
-        recorded.options,
-        WorkerSessionOptionsV1 {
-            workload_class_hint: "interactive".to_owned(),
-            viewport: WorkerViewport {
-                width: 1280,
-                height: 720,
-                device_scale_factor: 1,
+    assert_eq!(request.options_version, 2);
+    Ok(())
+}
+
+#[test]
+fn create_dispatch_binds_the_legacy_and_explicit_backend_formats() -> Result<(), Box<dyn Error>> {
+    for (backend, locale, version, expected_hash) in [
+        (
+            None,
+            "fr-FR",
+            1,
+            "70e7537dae32ffb850fd8e342b9370db0211f3f1a6dfaf361dd15ed4107c6f74",
+        ),
+        (
+            Some(browserd_core::SessionBackend::Chromium),
+            "ko-KR",
+            2,
+            "0e28880c8ffecce39f22e241785b8a4e4ea269e57e26d03da9f0285a771be50f",
+        ),
+    ] {
+        let tenant_id = TenantId::new();
+        let principal = authenticated_principal(tenant_id)?;
+        let worker = Arc::new(RecordingWorker {
+            request: Mutex::new(None),
+            session_id: SessionId::new(),
+            corrupt_epoch: false,
+            closed: AtomicBool::new(false),
+        });
+        let runtime = Arc::new(GatewayWorkerRuntime::new(
+            Arc::clone(&worker),
+            gateway_placement()?,
+        )?);
+        let router = ApiRouter::new(runtime);
+
+        let mut body = decode_session_create(CREATE_JSON)?;
+        body.backend = backend;
+        body.locale = locale.into();
+        let response = router.execute(
+            &principal,
+            ApiRequest::CreateSession {
+                body,
+                idempotency_key: Uuid::new_v4().to_string(),
+                received_at: Instant::now(),
             },
-            locale: "ko-KR".to_owned(),
-            timezone: "Asia/Seoul".to_owned(),
-            user_agent: None,
-            network_policy_id: "public-web-default".to_owned(),
-            network_class: "public".to_owned(),
-            checkpoint_ref: None,
-            dialog_policy: "auto_dismiss".to_owned(),
-            feature_profile: "standard".to_owned(),
-            ttl_seconds: 1_800,
-            idle_timeout_seconds: 600,
-            metadata: BTreeMap::from([("agent_run_id".to_owned(), "run_123".to_owned())]),
+        )?;
+        assert!(matches!(response, ApiResponse::SessionCreate(_)));
+
+        let recorded = worker
+            .request
+            .lock()
+            .map_err(|_| "recorded request lock poisoned")?
+            .clone()
+            .ok_or("worker request missing")?;
+        assert_eq!(
+            recorded.requested_isolation,
+            WorkerIsolationProfile::SharedContext
+        );
+        assert!(recorded.is_valid());
+        assert_eq!(recorded.options_version, version);
+        assert_eq!(hex::encode(recorded.canonical_request_hash), expected_hash);
+        if backend.is_none() {
+            // Previously admitted Korean sessions retain the original v1 commitment.
+            let mut legacy = recorded.options.clone();
+            legacy.locale = "ko-KR".into();
+            assert_eq!(
+                hex::encode(legacy.canonical_request_hash(recorded.requested_isolation)),
+                "2df90a6f2979da2f6ea1edf92018051c646a8619a19dfaf5e7065ae27767bc27"
+            );
         }
-    );
+        assert_eq!(
+            recorded.canonical_request_hash,
+            recorded
+                .options
+                .canonical_request_hash(recorded.requested_isolation),
+            "gateway canonicalization and the worker option commitment must agree",
+        );
+        assert_eq!(
+            recorded.options,
+            WorkerSessionOptionsV1 {
+                backend,
+                workload_class_hint: "interactive".to_owned(),
+                viewport: WorkerViewport {
+                    width: 1280,
+                    height: 720,
+                    device_scale_factor: 1,
+                },
+                locale: locale.to_owned(),
+                timezone: "Asia/Seoul".to_owned(),
+                user_agent: None,
+                network_policy_id: "public-web-default".to_owned(),
+                network_class: "public".to_owned(),
+                checkpoint_ref: None,
+                dialog_policy: "auto_dismiss".to_owned(),
+                feature_profile: "standard".to_owned(),
+                ttl_seconds: 1_800,
+                idle_timeout_seconds: 600,
+                metadata: BTreeMap::from([("agent_run_id".to_owned(), "run_123".to_owned())]),
+            }
+        );
+    }
     Ok(())
 }
 

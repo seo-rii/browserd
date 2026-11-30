@@ -32,6 +32,7 @@ fn phase(value: WorkerSessionLifecycle) -> Phase {
 }
 fn resource(record: &Record) -> SessionResource {
     SessionResource {
+        backend: record.backend(),
         id: record.session_id().clone(),
         incarnation: record.placement().directory_fence().session_incarnation(),
         lifecycle: match record.lifecycle() {
@@ -131,6 +132,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             isolation(value.effective_isolation),
             value.metadata.clone(),
         )
+        .map(|record| record.with_backend(value.backend))
         .map_err(action_coordination_api_error)?;
         self.actions
             .commit_single_host_directory(record, None)
@@ -219,7 +221,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             {
                 WorkerRpcResponse::SessionOwnership(proof)
                     if proof.worker_id == *directory.worker_id()
-                        && proof.session.fence == fence =>
+                        && proof.session.fence == fence
+                        && proof.session.backend == stored.backend() =>
                 {
                     proof
                 }
@@ -253,7 +256,10 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         })?;
         let key = (tenant.clone(), session.clone());
         if let Some(current) = sessions.get_mut(&key) {
-            if current.fence != fence || current.action_placement != *stored.placement() {
+            if current.fence != fence
+                || current.action_placement != *stored.placement()
+                || current.resource.backend != stored.backend()
+            {
                 return Err(ApiError::new(
                     ErrorCode::PlacementMismatch,
                     "cached session placement mismatch",

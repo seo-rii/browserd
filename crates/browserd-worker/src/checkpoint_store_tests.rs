@@ -1003,7 +1003,7 @@ fn startup_and_retention_authenticate_without_deserializing_plaintext_state() {
     let mut plaintext = Zeroizing::new(b"{invalid typed state but valid AEAD}".to_vec());
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce),
-        Aad::from(metadata_aad(&envelope.metadata).expect("aad")),
+        Aad::from(envelope.metadata.authenticated_data().expect("aad")),
         &mut *plaintext,
     )
     .expect("authenticated fixture");
@@ -1077,4 +1077,173 @@ fn concurrent_identical_saves_never_publish_duplicate_refs() {
             .count(),
         1
     );
+}
+
+// Build the protocol bytes independently of CheckpointMetadata, including field order.
+// This lets an existing writer or reader change fail even if a round trip would still pass.
+fn wire_metadata(f: &Fixture, reference: &str, schema: u32, format: Option<&str>) -> String {
+    let descriptor = format.map_or(String::new(), |v| format!(r#","format":{v}"#));
+    let artifact = serde_json::to_string(&identity()).expect("artifact metadata");
+    let tenant = &f.tenant;
+    let session = &f.session;
+    let action = &f.action;
+    let expiry = 100 + MAX_RETENTION_MS;
+    format!(
+        r#"{{"schema_version":{schema}{descriptor},"checkpoint_ref":"{reference}","tenant_id":"{tenant}","source_session_id":"{session}","fence":{{"worker_id":"checkpoint-worker","worker_epoch":1,"placement_version":1,"session_incarnation":1}},"action_id":"{action}","artifact_identity":{artifact},"created_unix_ms":100,"expires_unix_ms":{expiry}}}"#
+    )
+}
+
+const CHROMIUM_STORAGE: &str = r#"{"backend":"chromium","state_format":"browserd.checkpoint.v1"}"#;
+
+fn write_authenticated_fixture(f: &Fixture, reference: &str, schema: u32, format: Option<&str>) {
+    let metadata = wire_metadata(f, reference, schema, format);
+    let aad = format!("browserd.checkpoint.v{schema}\0{metadata}");
+    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &[0x42; 32]).expect("key"));
+    let mut nonce = [0; NONCE_LEN];
+    SystemRandom::new().fill(&mut nonce).expect("nonce");
+    let mut state = Zeroizing::new(serde_json::to_vec(&snapshot()).expect("supported snapshot"));
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(aad.as_bytes()),
+        &mut *state,
+    )
+    .expect("seal fixture");
+    let envelope = serde_json::json!({
+        "metadata": serde_json::from_str::<serde_json::Value>(&metadata).expect("metadata"),
+        "nonce": STANDARD.encode(nonce),
+        "ciphertext": STANDARD.encode(state.as_slice()),
+    });
+    private_write(
+        &f.root().join(record_name(reference)),
+        &serde_json::to_vec(&envelope).expect("envelope"),
+    );
+}
+
+#[test]
+fn rollback_writer_preserves_legacy_bytes_and_reader_opens_both_authenticated_schemas() {
+    let mut fixture = Fixture::new();
+    let legacy = fixture.save(&fixture.store(), 100);
+    let legacy_bytes = std::fs::read(fixture.record(&legacy)).expect("file");
+    let expected_metadata = wire_metadata(&fixture, &legacy.checkpoint_ref, 1, None);
+    assert!(
+        legacy_bytes
+            .starts_with(format!(r#"{{"metadata":{expected_metadata},"nonce":"#).as_bytes())
+    );
+    // A v1-only consumer computes its original AAD, independent of the current reader.
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&legacy_bytes).expect("legacy envelope");
+    let mut state = Zeroizing::new(
+        STANDARD
+            .decode(envelope["ciphertext"].as_str().expect("ciphertext"))
+            .expect("base64"),
+    );
+    let nonce: [u8; NONCE_LEN] = STANDARD
+        .decode(envelope["nonce"].as_str().expect("nonce"))
+        .expect("base64")
+        .try_into()
+        .expect("nonce length");
+    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &[0x42; 32]).expect("key"));
+    let aad = format!("browserd.checkpoint.v1\0{expected_metadata}");
+    let opened = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad.as_bytes()),
+            &mut state,
+        )
+        .expect("v1 rollback authentication");
+    let original: CheckpointSnapshot = serde_json::from_slice(opened).expect("v1 storage snapshot");
+    assert!(original.cookies[0].value == SECRET_VALUE);
+
+    fixture.action = ActionId::new();
+    let tagged = Uuid::new_v4().to_string();
+    write_authenticated_fixture(&fixture, &tagged, 2, Some(CHROMIUM_STORAGE));
+    let store = fixture.store();
+    for reference in [&legacy.checkpoint_ref, &tagged] {
+        assert!(matches!(
+            store.load(&TenantId::new(), reference, 101, deadline()),
+            Err(CheckpointError::Rejected)
+        ));
+        let loaded = store
+            .load(&fixture.tenant, reference, 101, deadline())
+            .expect("authorized restore");
+        assert_eq!(&loaded.receipt.checkpoint_ref, reference);
+        assert_eq!(loaded.receipt.source_session_id, fixture.session);
+        assert_eq!(loaded.snapshot.artifact_identity, identity());
+        assert!(loaded.snapshot.cookies[0].value == SECRET_VALUE);
+        assert!(loaded.snapshot.origins[0].local_storage[0].value == STORAGE_VALUE);
+    }
+    assert_eq!(fixture.save(&store, 101).checkpoint_ref, tagged);
+    assert_eq!(
+        store
+            .cleanup_expired(100 + MAX_RETENTION_MS)
+            .expect("both expirations"),
+        2
+    );
+}
+
+#[test]
+fn authenticated_unsupported_descriptors_are_rejected_on_recovery() {
+    for (schema, format) in [
+        (1, Some("null")),
+        (1, Some(CHROMIUM_STORAGE)),
+        (2, None),
+        (2, Some("null")),
+        (
+            2,
+            Some(r#"{"backend":"kitesurf","state_format":"browserd.checkpoint.v1"}"#),
+        ),
+        (
+            2,
+            Some(r#"{"backend":"chromium","state_format":"full_session"}"#),
+        ),
+        (
+            2,
+            Some(r#"{"backend":"chromium","state_format":"browserd.checkpoint.v2"}"#),
+        ),
+        (
+            2,
+            Some(r#"{"backend":"chromium","state_format":"browserd.checkpoint.v1","full":true}"#),
+        ),
+        (3, Some(CHROMIUM_STORAGE)),
+    ] {
+        let fixture = Fixture::new();
+        write_authenticated_fixture(&fixture, &Uuid::new_v4().to_string(), schema, format);
+        assert!(matches!(
+            FileCheckpointStore::open(&fixture.root(), &fixture.key()),
+            Err(CheckpointError::Rejected)
+        ));
+    }
+}
+
+#[test]
+fn switching_between_supported_envelopes_without_resealing_fails_authentication() {
+    for schema in [1, 2] {
+        let fixture = Fixture::new();
+        let reference = Uuid::new_v4().to_string();
+        write_authenticated_fixture(
+            &fixture,
+            &reference,
+            schema,
+            (schema == 2).then_some(CHROMIUM_STORAGE),
+        );
+        let path = fixture.root().join(record_name(&reference));
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("file")).expect("envelope");
+        let metadata = envelope["metadata"].as_object_mut().expect("metadata");
+        if schema == 2 {
+            metadata.insert("schema_version".into(), 1.into());
+            metadata.remove("format");
+        } else {
+            metadata.insert("schema_version".into(), 2.into());
+            metadata.insert(
+                "format".into(),
+                serde_json::from_str(CHROMIUM_STORAGE).expect("format"),
+            );
+        }
+        private_write(&path, &serde_json::to_vec(&envelope).expect("envelope"));
+        assert!(matches!(
+            FileCheckpointStore::open(&fixture.root(), &fixture.key()),
+            Err(CheckpointError::Rejected)
+        ));
+    }
 }

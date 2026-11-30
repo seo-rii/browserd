@@ -1283,6 +1283,7 @@ fn session_option_support_flags_the_first_unsupported_option() {
     use browserd_worker::{SessionOptionSupport, WorkerSessionOptionsV1, WorkerViewport};
     let support = SessionOptionSupport::single_host_default();
     let supported = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1_280,

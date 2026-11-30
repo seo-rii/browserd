@@ -85,6 +85,8 @@ impl GatewayDirectoryLifecycle {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GatewaySessionDirectoryRecord {
+    #[serde(skip_serializing_if = "browserd_core::SessionBackend::is_chromium")]
+    backend: browserd_core::SessionBackend,
     tenant_id: TenantId,
     session_id: SessionId,
     placement: GatewayActionPlacement,
@@ -98,6 +100,8 @@ pub struct GatewaySessionDirectoryRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryWire {
+    #[serde(default)]
+    backend: browserd_core::SessionBackend,
     tenant_id: TenantId,
     session_id: SessionId,
     placement: GatewayActionPlacement,
@@ -112,6 +116,7 @@ impl TryFrom<DirectoryWire> for GatewaySessionDirectoryRecord {
     type Error = Error;
     fn try_from(wire: DirectoryWire) -> Result<Self, Error> {
         let value = Self {
+            backend: wire.backend,
             tenant_id: wire.tenant_id,
             session_id: wire.session_id,
             placement: wire.placement,
@@ -143,6 +148,7 @@ impl GatewaySessionDirectoryRecord {
         metadata: BTreeMap<String, String>,
     ) -> Result<Self, Error> {
         let value = Self {
+            backend: browserd_core::SessionBackend::Chromium,
             tenant_id,
             session_id,
             placement,
@@ -155,6 +161,13 @@ impl GatewaySessionDirectoryRecord {
         };
         value.validate()?;
         Ok(value)
+    }
+    pub fn with_backend(mut self, backend: browserd_core::SessionBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+    pub const fn backend(&self) -> browserd_core::SessionBackend {
+        self.backend
     }
     pub fn validate(&self) -> Result<(), Error> {
         if self.revision == 0
@@ -235,7 +248,8 @@ impl GatewaySessionDirectoryRecord {
         self.updated_at
     }
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
-        self.tenant_id == other.tenant_id
+        self.backend == other.backend
+            && self.tenant_id == other.tenant_id
             && self.session_id == other.session_id
             && self.placement == other.placement
             && self.requested_isolation == other.requested_isolation
