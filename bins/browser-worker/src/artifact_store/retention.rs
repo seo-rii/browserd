@@ -194,19 +194,29 @@ pub(super) fn clear_temp(root: &File, name: &str) -> Result<(), DependencyError>
         Err(nix::errno::Errno::ENOENT) => return Ok(()),
         Err(_) => return Err(DependencyError::Rejected),
     };
-    check_private(&file)?;
+    // A partially written publication compaction can exceed the quota/retention file bound.
+    // Unlink the private temporary inode without reading it.
+    let limit = if name == "publications.tmp" {
+        u64::MAX
+    } else {
+        MAX_BYTES as u64
+    };
+    check_private_bounded(&file, limit)?;
     unlinkat(root.as_fd(), name, UnlinkatFlags::NoRemoveDir)
         .map_err(|_| DependencyError::Unavailable)?;
     root.sync_all()
         .map_err(|_| DependencyError::OutcomeUncertain)
 }
 fn check_private(file: &File) -> Result<(), DependencyError> {
+    check_private_bounded(file, MAX_BYTES as u64)
+}
+fn check_private_bounded(file: &File, limit: u64) -> Result<(), DependencyError> {
     let m = file.metadata().map_err(|_| DependencyError::Unavailable)?;
     if !m.is_file()
         || m.mode() & 0o777 != 0o600
         || m.nlink() != 1
         || m.uid() != nix::unistd::Uid::effective().as_raw()
-        || m.len() > MAX_BYTES as u64
+        || m.len() > limit
     {
         return Err(DependencyError::Rejected);
     }
@@ -300,9 +310,6 @@ impl Retention {
             return Err(DependencyError::Rejected);
         }
         Ok(())
-    }
-    pub(super) fn recovery_artifact_count(&self, charges: &HashMap<ArtifactKey, u64>) -> usize {
-        self.entries.len() + charges.keys().filter(|key| !self.contains(key)).count()
     }
     pub fn contains(&self, key: &ArtifactKey) -> bool {
         self.entries.contains_key(&index(key))
