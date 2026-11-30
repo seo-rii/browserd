@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 : "${BROWSERD_RELEASE_ROOT:?immutable release root is required}"
+export BROWSERD_KITESURF_WORKERD="${BROWSERD_KITESURF_WORKERD:-$BROWSERD_RELEASE_ROOT/kitesurf/workerd}"
+export BROWSERD_KITESURF_CONFIG="${BROWSERD_KITESURF_CONFIG:-$BROWSERD_RELEASE_ROOT/kitesurf/host/runtime.capnp}"
 if [ -z "${BROWSERD_KITESURF_CGROUP_ROOT:-}" ]; then
     # On systemd versions before DelegateSubgroup=, move the worker into its own
     # leaf before enabling domain controllers for its sibling engine cgroups.
