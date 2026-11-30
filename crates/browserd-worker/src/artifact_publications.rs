@@ -1,7 +1,7 @@
 //! Immutable durable publication and read-only retained artifact authority.
 use crate::{
     ArtifactReadStream, ArtifactScanAttestation, ArtifactScanVerdict, AuthenticatedPeer,
-    ChromiumDriver, SandboxClient, WorkerControlPlane, WorkerError,
+    BrowserDriver, SandboxClient, WorkerControlPlane, WorkerError,
 };
 use browserd_artifacts::{
     ArtifactContentMetadata, ArtifactContentSource, ArtifactKey, ArtifactObjectGeneration,
@@ -181,7 +181,7 @@ impl ArtifactReadStream for ExpiringArtifactReader {
         Ok(chunk)
     }
 }
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     pub(crate) fn validate_artifact_record_publication(
         &self,
         record: &crate::ArtifactRecord,

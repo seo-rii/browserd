@@ -37,7 +37,9 @@ export interface ActionResponse extends JsonObject { action_id: string; status: 
 export interface ApiEnvelope<T> { data: T; trace_id: string }
 export type Isolation = "shared_context" | "tenant_dedicated_shard" | "dedicated_process" | "dedicated_worker";
 export type SessionState = "creating" | "ready" | "closing" | "closed" | "failed";
-export interface SessionResource extends JsonObject { id: string; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
+export type SessionBackend = "chromium" | "kitesurf";
+export type SessionCreateBody = JsonObject & { backend?: SessionBackend };
+export interface SessionResource extends JsonObject { id: string; backend?: SessionBackend; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
 export interface SessionListPage extends JsonObject { sessions: SessionResource[]; next_page_token: string | null; trace_id?: string }
 export interface PageResource extends JsonObject { id: string; session_id: string; active: boolean; target_incarnation: number; document_epoch: number; url_revision: number; trace_id?: string }
 export interface PageList extends JsonObject { pages: PageResource[]; trace_id?: string }
@@ -150,6 +152,7 @@ const TERMINAL_OPERATIONS = new Set<OperationState>(["succeeded", "failed", "tim
 
 const OPERATION_STATES = new Set(["accepted", "queued", "reserving", "creating", "succeeded", "failed", "timed_out", "cancelled"]);
 const ACTION_STATES = new Set(["accepted", "queued", "pending_approval", "ready_to_dispatch", "may_have_executed", "succeeded", "failed_known", "cancelled_before_dispatch", "cancelled_confirmed", "outcome_unknown"]);
+const SESSION_BACKENDS = new Set(["chromium", "kitesurf"]);
 const SESSION_STATES = new Set(["creating", "ready", "closing", "closed", "failed"]);
 const ISOLATIONS = new Set(["shared_context", "tenant_dedicated_shard", "dedicated_process", "dedicated_worker"]);
 const ARTIFACT_STATES = new Set(["uploading", "stored", "scanning", "available", "quarantined", "rejected", "generating", "finalizing", "failed", "deleting", "deleted"]);
@@ -171,6 +174,7 @@ function wireArray(value: unknown, check: (item: unknown) => void): void { requi
 function checkSession(value: unknown): void {
   const session = wireObject(value);
   wireString(session.id);
+  if ("backend" in session) wireState(session.backend, SESSION_BACKENDS);
   wireState(session.state, SESSION_STATES);
   wireState(session.lifecycle, SESSION_STATES);
   requireWire(session.state === session.lifecycle);
@@ -323,7 +327,7 @@ export class BrowserdClient {
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
 
-  async createSession(body: JsonObject, options: RequestOptions = {}): Promise<Operation> {
+  async createSession(body: SessionCreateBody, options: RequestOptions = {}): Promise<Operation> {
     return this.request("POST", "/v1/sessions", { body, replay: "pre-dispatch", ...options });
   }
 
