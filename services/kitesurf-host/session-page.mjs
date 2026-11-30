@@ -2,6 +2,10 @@ import { ENGINE_REVISION, SESSION_PROFILE, validGeneration } from "./hooks.mjs";
 import { documentCommand, documentMethods } from "./session-dom.mjs";
 import { documentHtml } from "./read-fixture.mjs";
 
+// A dedicated workerd inherits the session environment before any isolate is created.
+const { locale, timeZone } = new Intl.DateTimeFormat().resolvedOptions();
+const sessionLocale = locale === "en-US" && timeZone === "UTC" ? {} : { locale, timezone: timeZone };
+
 function allowedPage(raw) {
   if (raw === "about:blank") return true;
   if (typeof raw !== "string" || raw.length > 8192) return false;
@@ -64,7 +68,7 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       if (bound !== observed || !valid(bound)) throw new Error("browserd document changed");
       return { handled: true, result: { token: observed.token, url: observed.url, leaseId: scope.leaseId,
         generation: scope.generation, instance: scope.instanceId, engine: ENGINE_REVISION,
-        profile: SESSION_PROFILE, frameId: target.frameId, viewportWidth: target.viewportWidth, viewportHeight: target.viewportHeight,
+        profile: SESSION_PROFILE, ...sessionLocale, frameId: target.frameId, viewportWidth: target.viewportWidth, viewportHeight: target.viewportHeight,
         epoch: observed.epoch, revision: observed.revision } };
     }
 

@@ -4,10 +4,11 @@ The host accepts browserd CDP connections on `/devtools/browser`. Each connectio
 
 ## Build and configure the self-hosted runtime
 
-On Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a clean checkout at browserd's pinned engine revision and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
+On Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a fresh checkout at browserd's pinned engine revision, apply the bundled locale patch and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
 
 ```sh
 git -C "$KITESURF_SOURCE" checkout --detach 615b974a367b8a1751893c2e569330a447c84f97
+git -C "$KITESURF_SOURCE" apply "$PWD/scripts/kitesurf/session-locale.patch"
 pnpm --dir "$KITESURF_SOURCE" install --frozen-lockfile
 pnpm --dir "$KITESURF_SOURCE" run build
 node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"

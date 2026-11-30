@@ -17,6 +17,10 @@ export class SessionEgress extends WorkerEntrypoint {
     // An exception ends this call, including when the binding has disappeared.
     const deadline = renewable ? Date.now() + 10_000 : Math.min(Date.now() + 10_000, expiresAt);
     const hop = new Request(url, { method: request.method, headers: request.headers, body: request.body, redirect: "manual" });
+    if (renewable && !hop.headers.has("accept-language")) {
+      const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+      hop.headers.set("accept-language", `${locale},${locale.split("-")[0]};q=0.9`);
+    }
     let timer;
     try {
       const timeout = new Promise((_, reject) => {

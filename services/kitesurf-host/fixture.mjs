@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { qualify } from "./test/qualify.mjs";
 import { execFileSync, spawn } from "node:child_process";
-import { access, copyFile, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ENGINE_REVISION } from "./hooks.mjs";
 
@@ -16,8 +16,11 @@ if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output
 
 const checkout = await realpath(source);
 const git = (...args) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
-if (git("rev-parse", "HEAD") !== ENGINE_REVISION || git("status", "--porcelain", "--untracked-files=no")) {
-  throw new Error("the host requires a clean tracked checkout of Kitesurf " + ENGINE_REVISION);
+const diff = git("diff", "--full-index", "--no-color", "--no-ext-diff", "HEAD").replace(/^ $/gm, "");
+const expected = (await readFile(new URL("../../scripts/kitesurf/session-locale.patch", import.meta.url), "utf8")).trim();
+if (git("rev-parse", "HEAD") !== ENGINE_REVISION ||
+    (diff !== expected && (mode === "bundle-session" || diff !== ""))) {
+  throw new Error("use the pinned Kitesurf source and apply scripts/kitesurf/session-locale.patch before building the session runtime");
 }
 const engine = join(checkout, "packages", "engine");
 const wrangler = join(engine, "node_modules/.bin/wrangler");
