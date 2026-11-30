@@ -4,7 +4,9 @@ The host accepts browserd CDP connections on `/devtools/browser`. Each connectio
 
 ## Build and configure the self-hosted runtime
 
-On Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a clean checkout at browserd's pinned engine revision and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
+The single-host release includes the engine and host assets under `$BROWSERD_RELEASE_ROOT/kitesurf`. The packaged worker launcher uses these paths automatically.
+
+To build the bundle for a release on Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a clean checkout at browserd's pinned engine revision and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
 
 ```sh
 git -C "$KITESURF_SOURCE" checkout --detach 615b974a367b8a1751893c2e569330a447c84f97
@@ -13,7 +15,7 @@ pnpm --dir "$KITESURF_SOURCE" run build
 node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"
 ```
 
-Copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The default install directory is `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
+Pass the output directory to `scripts/package_release.py --kitesurf-runtime "$KITESURF_OUTPUT"` when assembling the release archive. For a standalone installation, copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The standalone worker binary defaults to `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
 
 | Variable | Value |
 | --- | --- |
