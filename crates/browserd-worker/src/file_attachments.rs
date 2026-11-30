@@ -2,8 +2,8 @@
 
 use crate::{
     ActionExecutionResult, Arc, ArtifactChecksum, ArtifactId, ArtifactKey, ArtifactReadRequest,
-    ArtifactState, BTreeSet, BrowserFileAttachment, ChromiumDriver, Digest, Instant,
-    OwnershipFence, PageId, SandboxClient, SessionExecutor, SessionId, SessionLifecycle, Sha256,
+    ArtifactState, BTreeSet, BrowserDriver, BrowserFileAttachment, Digest, Instant, OwnershipFence,
+    PageId, SandboxClient, SessionExecutor, SessionId, SessionLifecycle, Sha256,
     WorkerControlPlane, valid_artifact_display_filename, validate_fence,
 };
 
@@ -11,7 +11,7 @@ const MAX_FILES: usize = 128;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_file_attachments(
         &self,

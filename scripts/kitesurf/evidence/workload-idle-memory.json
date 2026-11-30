@@ -1,0 +1,182 @@
+{
+  "batches": [
+    {
+      "clipped_capture": {
+        "failed": 0,
+        "p95_success_ms": 841.08,
+        "passed": 25,
+        "target_removals_observed": 25,
+        "timeouts": 0,
+        "trials": 25
+      },
+      "document_lookup": {
+        "failed": 0,
+        "p95_success_ms": 1269.11,
+        "passed": 25,
+        "target_removals_observed": 25,
+        "timeouts": 0,
+        "trials": 25
+      },
+      "fixture_text_input": {
+        "failed": 0,
+        "p95_success_ms": 792.93,
+        "passed": 25,
+        "target_removals_observed": 25,
+        "timeouts": 0,
+        "trials": 25
+      }
+    },
+    {
+      "clipped_capture": {
+        "failed": 0,
+        "p95_success_ms": 751.78,
+        "passed": 25,
+        "target_removals_observed": 25,
+        "timeouts": 0,
+        "trials": 25
+      },
+      "document_lookup": {
+        "failed": 0,
+        "p95_success_ms": 1327.79,
+        "passed": 25,
+        "target_removals_observed": 25,
+        "timeouts": 0,
+        "trials": 25
+      },
+      "fixture_text_input": {
+        "failed": 0,
+        "p95_success_ms": 775.28,
+        "passed": 25,
+        "target_removals_observed": 25,
+        "timeouts": 0,
+        "trials": 25
+      }
+    }
+  ],
+  "cdp_version": {
+    "product": "Chrome/145.0.0.0",
+    "protocolVersion": "1.3",
+    "revision": "@kitesurf"
+  },
+  "fixture_sha256": "ad8d5566d84ea568ad05c87de149dbd506d2427b44a0ff722d20e3cef3f2374a",
+  "memory": [
+    {
+      "elapsed_seconds": 0.0,
+      "other_descendants": 0,
+      "phase": "startup",
+      "processes": {
+        "node-1": {
+          "Anonymous": 181133312,
+          "Pss": 194974720,
+          "Pss_Anon": 181133312,
+          "Pss_File": 13841408,
+          "Pss_Shmem": 0,
+          "Rss": 240975872
+        },
+        "workerd-1": {
+          "Anonymous": 161284096,
+          "Pss": 181085184,
+          "Pss_Anon": 161284096,
+          "Pss_File": 64512,
+          "Pss_Shmem": 19735552,
+          "Rss": 219369472
+        }
+      }
+    },
+    {
+      "elapsed_seconds": 59.82,
+      "other_descendants": 0,
+      "phase": "after_batch_1",
+      "processes": {
+        "node-1": {
+          "Anonymous": 182190080,
+          "Pss": 210099200,
+          "Pss_Anon": 182190080,
+          "Pss_File": 27909120,
+          "Pss_Shmem": 0,
+          "Rss": 242032640
+        },
+        "workerd-1": {
+          "Anonymous": 1268637696,
+          "Pss": 1339838464,
+          "Pss_Anon": 1268637696,
+          "Pss_File": 90112,
+          "Pss_Shmem": 71110656,
+          "Rss": 1342124032
+        }
+      }
+    },
+    {
+      "elapsed_seconds": 112.39,
+      "other_descendants": 0,
+      "phase": "after_batch_2",
+      "processes": {
+        "node-1": {
+          "Anonymous": 166158336,
+          "Pss": 194071552,
+          "Pss_Anon": 166158336,
+          "Pss_File": 27913216,
+          "Pss_Shmem": 0,
+          "Rss": 226066432
+        },
+        "workerd-1": {
+          "Anonymous": 1947340800,
+          "Pss": 2018809856,
+          "Pss_Anon": 1947340800,
+          "Pss_File": 96256,
+          "Pss_Shmem": 71372800,
+          "Rss": 2021089280
+        }
+      }
+    },
+    {
+      "elapsed_seconds": 172.57,
+      "other_descendants": 0,
+      "phase": "idle_60s",
+      "processes": {
+        "node-1": {
+          "Anonymous": 166158336,
+          "Pss": 193952768,
+          "Pss_Anon": 166158336,
+          "Pss_File": 27794432,
+          "Pss_Shmem": 0,
+          "Rss": 226066432
+        },
+        "workerd-1": {
+          "Anonymous": 1947340800,
+          "Pss": 2018803712,
+          "Pss_Anon": 1947340800,
+          "Pss_File": 90112,
+          "Pss_Shmem": 71372800,
+          "Rss": 2021089280
+        }
+      }
+    },
+    {
+      "elapsed_seconds": 232.57,
+      "other_descendants": 0,
+      "phase": "idle_120s",
+      "processes": {
+        "node-1": {
+          "Anonymous": 165097472,
+          "Pss": 192892928,
+          "Pss_Anon": 165097472,
+          "Pss_File": 27795456,
+          "Pss_Shmem": 0,
+          "Rss": 225005568
+        },
+        "workerd-1": {
+          "Anonymous": 1947340800,
+          "Pss": 2018809856,
+          "Pss_Anon": 1947340800,
+          "Pss_File": 96256,
+          "Pss_Shmem": 71372800,
+          "Rss": 2021089280
+        }
+      }
+    }
+  ],
+  "operator_source_revision": "615b974a367b8a1751893c2e569330a447c84f97",
+  "runtime": "Kitesurf stock WPT Miniflare launcher; workerd 1.20261123.1; Node 24.22.1; Linux x86_64; native V8; isolated loopback; one physical core",
+  "scope": "local stock Kitesurf Node/workerd tree in bytes from Linux smaps_rollup"
+}

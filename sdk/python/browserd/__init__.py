@@ -55,12 +55,14 @@ class ActionResponse(TypedDict):
     retryable: NotRequired[Literal[False]]
 
 
+SessionBackend = Literal["chromium", "kitesurf"]
 Isolation = Literal["shared_context", "tenant_dedicated_shard", "dedicated_process", "dedicated_worker"]
 SessionState = Literal["creating", "ready", "closing", "closed", "failed"]
 OperationState = Literal["accepted", "queued", "reserving", "creating", "succeeded", "failed", "timed_out", "cancelled"]
 
 
 class SessionResource(TypedDict):
+    backend: NotRequired[SessionBackend]
     trace_id: NotRequired[str]
     id: str
     state: SessionState

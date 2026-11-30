@@ -194,6 +194,7 @@ impl Fixture {
     ) -> GatewaySessionWorkerReadyProof {
         let reservation = armed.reservation().unwrap().clone();
         GatewaySessionWorkerReadyProof {
+            backend: browserd_core::SessionBackend::Chromium,
             entry: DirectoryEntry::new(
                 DirectoryKey::new(armed.request().key().tenant_id().clone(), SessionId::new()),
                 reservation.directory_fence().clone(),

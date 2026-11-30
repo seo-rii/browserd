@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::generated_capture::{
+    abort_sink, capture_chunk_limit, finish_screenshot, finish_sink, inline_result, store_bytes,
+    write_sink,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use browserd_artifacts::{ArtifactChecksum, ArtifactContentSource};
 use browserd_core::{PageId, SessionId};
 use browserd_features::{
     BoundedByteStream, CAPTURE_CHUNK_BYTES, CaptureCommand, CaptureDelivery,
@@ -14,10 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{ChromiumOwnerActor, GuardedPageExecution, OwnerActorError, PageExecutionFence};
-use crate::{
-    GeneratedArtifactRequest, GeneratedArtifactSink, GeneratedCaptureResult, SandboxClient,
-    TargetManagerDrain,
-};
+use crate::{GeneratedArtifactRequest, GeneratedCaptureResult, SandboxClient, TargetManagerDrain};
 
 impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
     async fn capture_cdp(
@@ -150,7 +150,9 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 let mut sink = store
                     .begin_generated_artifact(&request)
                     .map_err(|_| OwnerActorError::Rejected)?;
-                let _ = capture_chunk_limit(&mut sink).await?;
+                let _ = capture_chunk_limit(&mut sink)
+                    .await
+                    .map_err(|_| OwnerActorError::Rejected)?;
                 let produced = async {
                     if options.omit_background {
                         self.capture_cdp("Emulation.setDefaultBackgroundColorOverride",json!({"color":{"r":0,"g":0,"b":0,"a":0}}),&cdp_session,guarded.clone(),deadline).await?;
@@ -165,26 +167,19 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     let bytes=decode_chunk(data,true,request.max_bytes())?;
                     if bytes.is_empty() {return Err(OwnerActorError::Rejected);}
                     let metadata=json!({"width":pixel_width,"height":pixel_height,"device_scale_factor":dpr,
-                        "viewport":{"width":number(viewport,"clientWidth")?,"height":number(viewport,"clientHeight")?},
-                        "screenshot_inline_fallback":options.delivery==CaptureDelivery::Inline && bytes.len()>MAX_INLINE_CAPTURE_BYTES});
-                    Ok((bytes,metadata,data.to_owned()))
+                        "viewport":{"width":number(viewport,"clientWidth")?,"height":number(viewport,"clientHeight")?}});
+                    Ok((bytes,metadata))
                 }.await;
-                let (bytes, metadata, data) = match produced {
+                let (bytes, metadata) = match produced {
                     Ok(produced) => produced,
                     Err(error) => {
                         abort_sink(&mut sink).await;
                         return Err(error);
                     }
                 };
-                if options.delivery == CaptureDelivery::Inline
-                    && bytes.len() <= MAX_INLINE_CAPTURE_BYTES
-                {
-                    abort_sink(&mut sink).await;
-                    return inline_result(
-                        json!({"screenshot_inline":data,"content_type":request.content_type(),"capture":metadata}),
-                    );
-                }
-                store_bytes(sink, request, &bytes, metadata, deadline).await
+                finish_screenshot(sink, request, &bytes, options.delivery, metadata, deadline)
+                    .await
+                    .map_err(|_| OwnerActorError::Rejected)
             }
             CaptureCommand::Pdf { options } => {
                 let metrics = self
@@ -231,7 +226,11 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 let mut sink = store
                     .begin_generated_artifact(&request)
                     .map_err(|_| OwnerActorError::Rejected)?;
-                let chunk_bytes = chunk_bytes.min(capture_chunk_limit(&mut sink).await? as u64);
+                let chunk_bytes = chunk_bytes.min(
+                    capture_chunk_limit(&mut sink)
+                        .await
+                        .map_err(|_| OwnerActorError::Rejected)? as u64,
+                );
                 let print = self.capture_cdp("Page.printToPDF",json!({"transferMode":"ReturnAsStream",
                     "landscape":options.landscape,"printBackground":options.print_background,"scale":f64::from(options.scale_milli)/1000.0,
                     "paperWidth":f64::from(options.width_microns)/25400.0,"paperHeight":f64::from(options.height_microns)/25400.0,
@@ -287,7 +286,9 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                             budget
                                 .accept_chunk(bytes.len() as u64)
                                 .map_err(|_| OwnerActorError::Rejected)?;
-                            write_sink(&mut sink, &bytes, deadline).await?;
+                            write_sink(&mut sink, &bytes, deadline)
+                                .await
+                                .map_err(|_| OwnerActorError::Rejected)?;
                             digest.update(&bytes);
                         }
                         if eof {
@@ -320,6 +321,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     deadline,
                 )
                 .await
+                .map_err(|_| OwnerActorError::Rejected)
             }
             CaptureCommand::Scrape { options } => {
                 // A fixed internal DOM reader: no supplied JavaScript, no reload/fetch, and no
@@ -355,7 +357,9 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 let mut sink = store
                     .begin_generated_artifact(&request)
                     .map_err(|_| OwnerActorError::Rejected)?;
-                let _ = capture_chunk_limit(&mut sink).await?;
+                let _ = capture_chunk_limit(&mut sink)
+                    .await
+                    .map_err(|_| OwnerActorError::Rejected)?;
                 let produced = async {
                 let response = self
                     .capture_cdp(
@@ -412,7 +416,8 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     && bytes.len() <= MAX_INLINE_CAPTURE_BYTES
                 {
                     abort_sink(&mut sink).await;
-                    return inline_result(json!({"scrape":data,"inline_fallback":false}));
+                    return inline_result(json!({"scrape":data,"inline_fallback":false}))
+                        .map_err(|_| OwnerActorError::Rejected);
                 }
                 store_bytes(
                     sink,
@@ -422,6 +427,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     deadline,
                 )
                 .await
+                .map_err(|_| OwnerActorError::Rejected)
             }
         }
     }
@@ -460,106 +466,4 @@ fn decode_chunk(data: &str, encoded: bool, limit: u64) -> Result<Vec<u8>, OwnerA
         return Err(OwnerActorError::Rejected);
     }
     Ok(bytes)
-}
-fn inline_result(value: Value) -> Result<GeneratedCaptureResult, OwnerActorError> {
-    let result = serde_json::to_vec(&value).map_err(|_| OwnerActorError::Rejected)?;
-    if result.len() > 64 * 1024 {
-        return Err(OwnerActorError::Rejected);
-    }
-    Ok(GeneratedCaptureResult {
-        result,
-        receipt: None,
-        cleanup: None,
-    })
-}
-async fn abort_sink(sink: &mut Box<dyn GeneratedArtifactSink>) {
-    let _ = tokio::time::timeout(Duration::from_secs(2), sink.abort()).await;
-}
-async fn capture_chunk_limit(
-    sink: &mut Box<dyn GeneratedArtifactSink>,
-) -> Result<usize, OwnerActorError> {
-    let limit = sink.max_chunk_bytes().min(CAPTURE_CHUNK_BYTES);
-    if limit == 0 {
-        abort_sink(sink).await;
-        return Err(OwnerActorError::Rejected);
-    }
-    Ok(limit)
-}
-async fn write_sink(
-    sink: &mut Box<dyn GeneratedArtifactSink>,
-    bytes: &[u8],
-    deadline: Instant,
-) -> Result<(), OwnerActorError> {
-    tokio::time::timeout_at(deadline.into(), sink.write_chunk(bytes))
-        .await
-        .map_err(|_| OwnerActorError::Rejected)?
-        .map_err(|_| OwnerActorError::Rejected)
-}
-async fn finish_sink(
-    mut sink: Box<dyn GeneratedArtifactSink>,
-    request: &GeneratedArtifactRequest,
-    size: u64,
-    checksum: [u8; 32],
-    metadata: Value,
-    deadline: Instant,
-) -> Result<GeneratedCaptureResult, OwnerActorError> {
-    let receipt = match tokio::time::timeout_at(deadline.into(), sink.finish()).await {
-        Ok(Ok(receipt)) => receipt,
-        _ => {
-            abort_sink(&mut sink).await;
-            return Err(OwnerActorError::Rejected);
-        }
-    };
-    if receipt.key() != request.key()
-        || receipt.source() != ArtifactContentSource::Generated
-        || receipt.size_bytes() != size
-        || size == 0
-        || size > request.max_bytes()
-        || receipt.checksum() != &ArtifactChecksum::new(checksum)
-        || receipt.detected_content_type() != request.content_type()
-        || receipt.scan_verdict().is_some()
-        || receipt
-            .object_generation()
-            .as_bytes()
-            .iter()
-            .all(|byte| *byte == 0)
-    {
-        abort_sink(&mut sink).await;
-        return Err(OwnerActorError::Rejected);
-    }
-    let result=serde_json::to_vec(&json!({"artifact_id":request.key().artifact_id(),"content_type":request.content_type(),"size_bytes":size,"capture":metadata}))
-        .map_err(|_|OwnerActorError::Rejected)?;
-    Ok(GeneratedCaptureResult {
-        result,
-        receipt: Some(receipt),
-        cleanup: Some(sink),
-    })
-}
-async fn store_bytes(
-    mut sink: Box<dyn GeneratedArtifactSink>,
-    request: GeneratedArtifactRequest,
-    bytes: &[u8],
-    metadata: Value,
-    deadline: Instant,
-) -> Result<GeneratedCaptureResult, OwnerActorError> {
-    if bytes.len() as u64 > request.max_bytes() {
-        abort_sink(&mut sink).await;
-        return Err(OwnerActorError::Rejected);
-    }
-    let chunk_limit = capture_chunk_limit(&mut sink).await?;
-    for chunk in bytes.chunks(chunk_limit) {
-        if write_sink(&mut sink, chunk, deadline).await.is_err() {
-            abort_sink(&mut sink).await;
-            return Err(OwnerActorError::Rejected);
-        }
-    }
-    finish_sink(
-        sink,
-        &request,
-        bytes.len() as u64,
-        Sha256::digest(bytes).into(),
-        metadata,
-        deadline,
-    )
-    .await
 }

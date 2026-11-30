@@ -32,6 +32,7 @@ mod fleet_worker_admission;
 
 fn session_options() -> WorkerSessionOptionsV1 {
     WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1_280,
@@ -222,6 +223,7 @@ impl ChromiumDriver for OptionsRecordingDriver {
     ) -> Result<browserd_worker::CreatedSessionContext, DependencyError> {
         let options = options.ok_or(DependencyError::Rejected)?;
         Ok(browserd_worker::CreatedSessionContext {
+            backend: options.backend.unwrap_or_default(),
             primary_page_id: self
                 .create_context_owned_with_options(tenant, session, fence, options)?,
             effective_isolation: self.placement.unwrap_or(self.effective_isolation()),
@@ -747,6 +749,47 @@ async fn create_session_rpc_forwards_valid_v1_options_to_the_owned_driver_bounda
             .lock()
             .map_err(|_| std::io::Error::other("options observation lock poisoned"))?,
         Some(session_options()),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_kitesurf_backend_reaches_the_driver_with_a_bound_v2_hash()
+-> Result<(), Box<dyn Error>> {
+    let driver = Arc::new(OptionsRecordingDriver::new(PageId::new()));
+    let fixture = action_rpc_fixture(Arc::clone(&driver), Arc::new(ReadySandbox), 19173).await?;
+    let options = WorkerSessionOptionsV1 {
+        backend: Some(browserd_core::SessionBackend::Kitesurf),
+        locale: "en-US".into(),
+        timezone: "UTC".into(),
+        ..session_options()
+    };
+    let isolation = WorkerIsolationProfile::SharedContext;
+    let response = fixture
+        .handler
+        .handle(WorkerRpcRequest::CreateSession(
+            WorkerCreateSessionRequest {
+                operation_id: OperationId::new(),
+                tenant_id: fixture.fence.tenant_id.clone(),
+                idempotency_key: "kitesurf-elected".to_owned(),
+                canonical_request_hash: options.canonical_request_hash(isolation),
+                expected_worker_epoch: fixture.fence.worker_epoch,
+                placement_version: 2,
+                session_incarnation: 1,
+                requested_isolation: isolation,
+                options_version: WorkerSessionOptionsV1::wire_version(options.backend),
+                options,
+                now_unix_millis: 2,
+            },
+        ))
+        .await;
+    assert!(
+        matches!(response, WorkerRpcResponse::SessionCreated(created) if created.backend == browserd_core::SessionBackend::Kitesurf)
+    );
+    assert_eq!(
+        driver.calls.load(Ordering::Acquire),
+        2,
+        "the new session reached the driver once"
     );
     Ok(())
 }

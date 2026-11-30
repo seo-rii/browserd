@@ -9,7 +9,7 @@ use super::{
     WorkerControlPlaneRpcHandler, WorkerRpcFailure, WorkerRpcFailureCode, WorkerRpcResponse,
     WorkerSessionFence, worker_failure,
 };
-use crate::{ChromiumDriver, SandboxClient};
+use crate::{BrowserDriver, SandboxClient};
 
 pub const MAX_VIEWER_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_VIEWER_JPEG_BYTES: usize = 1024 * 1024;
@@ -399,7 +399,7 @@ impl ViewerClientMessage {
     }
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
     pub(super) fn handle_viewer_open(
         &self,
         request: WorkerViewerOpenRequest,

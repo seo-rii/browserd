@@ -858,3 +858,6 @@ async fn context_route_close_preserves_sibling_and_final_retirement_requires_all
     );
     assert!(manager.prepare_context_route(third, digest(71)).is_err());
 }
+
+#[path = "kitesurf_read_tests.rs"]
+mod kitesurf_read_tests;

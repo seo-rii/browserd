@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>browserd trusted fixture</title>
+  <style>
+    body { margin: 0 }
+    #tile { width: 48px; height: 64px; background: #17498f; border-right: 48px solid #f1b935 }
+  </style>
+</head>
+<body>
+  <div id="tile"></div>
+  <h1>Probe case one</h1>
+  <input id="note" aria-label="Fixture note" type="text">
+  <output id="result">untouched</output>
+  <script>
+    const note = document.getElementById('note');
+    note.addEventListener('input', () => {
+      document.getElementById('result').textContent = 'observed ' + note.value;
+    });
+  </script>
+</body>
+</html>
