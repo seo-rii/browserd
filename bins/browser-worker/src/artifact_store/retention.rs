@@ -301,6 +301,9 @@ impl Retention {
         }
         Ok(())
     }
+    pub(super) fn recovery_artifact_count(&self, charges: &HashMap<ArtifactKey, u64>) -> usize {
+        self.entries.len() + charges.keys().filter(|key| !self.contains(key)).count()
+    }
     pub fn contains(&self, key: &ArtifactKey) -> bool {
         self.entries.contains_key(&index(key))
     }

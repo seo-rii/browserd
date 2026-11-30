@@ -1,5 +1,6 @@
 //! Durable publication authority, separate from storage completion and live browser ownership.
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::os::fd::AsFd;
 
@@ -422,11 +423,18 @@ impl Publications {
             now,
         )
     }
-    pub fn open(root: Arc<File>, maximum_entries: usize) -> Result<Self, DependencyError> {
+    pub fn open(
+        root: Arc<File>,
+        maximum_entries: usize,
+        recovered_artifacts: usize,
+    ) -> Result<Self, DependencyError> {
+        // A lower admission limit does not release the cleanup obligations already backed by
+        // the quota and retention journals. Keep enough byte and notification capacity to drain them.
+        let cleanup_entries = maximum_entries.max(recovered_artifacts);
         // The fixed budget holds the actual records and unacknowledged notifications. Every
         // configured artifact also backs its reserved worst-case cleanup frames, so reservations
         // alone cannot exhaust the journal below the configured maximum.
-        let max_bytes = maximum_entries
+        let max_bytes = cleanup_entries
             .checked_mul(CLEANUP_FRAMES)
             .and_then(|frames| (frames as u64).checked_mul(MAX_RECORD_BYTES as u64 + 1))
             .and_then(|reserved| reserved.checked_add(MAX_BYTES))
@@ -466,22 +474,19 @@ impl Publications {
         {
             return Err(DependencyError::Rejected);
         }
-        let mut bytes = Vec::with_capacity(
-            usize::try_from(metadata.len()).map_err(|_| DependencyError::Rejected)?,
-        );
         file.seek(SeekFrom::Start(0))
-            .and_then(|_| {
-                Read::by_ref(&mut file)
-                    .take(max_bytes + 1)
-                    .read_to_end(&mut bytes)
-            })
             .map_err(|_| DependencyError::Unavailable)?;
-        if bytes.len() as u64 != metadata.len()
-            || !bytes.starts_with(HEADER)
-            || !bytes.ends_with(b"\n")
-        {
+        let mut reader =
+            BufReader::new(file.try_clone().map_err(|_| DependencyError::Unavailable)?);
+        let mut line = Vec::new();
+        Read::by_ref(&mut reader)
+            .take(HEADER.len() as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| DependencyError::Unavailable)?;
+        if line != HEADER {
             return Err(DependencyError::Rejected);
         }
+        let mut consumed = HEADER.len() as u64;
         let mut registry = Self {
             file,
             root,
@@ -490,16 +495,30 @@ impl Publications {
             sequence: 0,
             digest: [0; 32],
             healthy: true,
-            maximum_entries: maximum_entries
-                .max(bytes.iter().filter(|byte| **byte == b'\n').count()),
+            // Only used while replaying. Every entry must have its own verified journal record.
+            maximum_entries: usize::try_from(metadata.len())
+                .map_err(|_| DependencyError::Rejected)?,
             entries: BTreeMap::new(),
             staged: HashMap::new(),
-            notifications: Notifications::with_cleanup_capacity(maximum_entries)?,
+            notifications: Notifications::with_cleanup_capacity(cleanup_entries)?,
             quarantine: BTreeMap::new(),
             quarantine_retired_before: 0,
         };
-        let body = &bytes[HEADER.len()..];
-        for line in body.split_inclusive(|byte| *byte == b'\n') {
+        loop {
+            line.clear();
+            let count = Read::by_ref(&mut reader)
+                .take(MAX_RECORD_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| DependencyError::Unavailable)?;
+            if count == 0 {
+                break;
+            }
+            consumed = consumed
+                .checked_add(count as u64)
+                .ok_or(DependencyError::Rejected)?;
+            if consumed > metadata.len() {
+                return Err(DependencyError::Rejected);
+            }
             let line = line.strip_suffix(b"\n").ok_or(DependencyError::Rejected)?;
             if line.is_empty() || line.len() > MAX_RECORD_BYTES {
                 return Err(DependencyError::Rejected);
@@ -521,6 +540,9 @@ impl Publications {
             registry.apply_record(&envelope.record)?;
             registry.sequence = envelope.record.sequence;
             registry.digest = envelope.digest;
+        }
+        if consumed != metadata.len() {
+            return Err(DependencyError::Rejected);
         }
         registry.ensure_healthy()?;
         registry.maximum_entries = maximum_entries
@@ -1377,7 +1399,7 @@ mod admission_tests {
         bytes.push(b'\n');
         fs::write(root.path().join(JOURNAL_NAME), &bytes).expect("legacy authority");
         let owner = Arc::new(File::open(root.path()).expect("root"));
-        let mut registry = Publications::open(owner, 4).expect("compatible old digest");
+        let mut registry = Publications::open(owner, 4, 0).expect("compatible old digest");
         assert_eq!(
             registry
                 .get(publication.key(), 1001)
@@ -1470,7 +1492,7 @@ mod admission_tests {
         let root = tempfile::tempdir().expect("root");
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("private root");
         let owner = Arc::new(File::open(root.path()).expect("root"));
-        let mut registry = Publications::open(owner.clone(), CONFIGURED).expect("authority");
+        let mut registry = Publications::open(owner.clone(), CONFIGURED, 0).expect("authority");
         let tenant = TenantId::new();
         let session = SessionId::new();
         let fence = OwnershipFence::new(WorkerId::new("capacity-test").expect("worker"), 1, 1, 1);
@@ -1529,9 +1551,17 @@ mod admission_tests {
             Err(DependencyError::Rejected)
         );
         drop(registry);
-        let reopened = Publications::open(owner, CONFIGURED).expect("restart");
+        // Lowering the configured admission limit cannot strand previously retained objects.
+        let mut reopened =
+            Publications::open(owner, 1, CONFIGURED).expect("restart at lower limit");
         assert_eq!(reopened.published().count(), CONFIGURED - 1);
         assert_eq!(reopened.records().len(), CONFIGURED);
+        reopened
+            .withdraw(&live[1], true, 1004)
+            .expect("drain after restart");
+        reopened
+            .deleted(live[1].key(), Some(live[1].object_generation()), 1005)
+            .expect("delete after restart");
     }
 
     #[test]
