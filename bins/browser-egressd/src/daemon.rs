@@ -69,6 +69,18 @@ impl DaemonLimits {
         self.max_plan_history = capacity;
         Ok(self)
     }
+
+    /// Relay limits derived from the daemon configuration. The configured idle
+    /// connection timeout is the relay idle timeout: a route's connection slot
+    /// is released only when its relay closes, so the idle relay close is what
+    /// enforces that timeout.
+    #[must_use]
+    pub(crate) fn data_plane_limits(&self, relay: DataPlaneLimits) -> DataPlaneLimits {
+        DataPlaneLimits {
+            idle_timeout: self.quotas.idle_connection_timeout,
+            ..relay
+        }
+    }
 }
 
 /// Immutable preparation command. All duplicated identity is derived from the
@@ -304,7 +316,7 @@ impl EgressDaemon {
             routes.clone(),
             TokioResolver,
             TcpConnector,
-            data_plane_limits,
+            limits.data_plane_limits(data_plane_limits),
         )
         .map_err(|_| DaemonControlError::InvalidLimits)?;
         Ok(Self::with_registry_and_handler(
@@ -330,7 +342,7 @@ impl EgressDaemon {
             routes.clone(),
             TokioResolver,
             TcpConnector,
-            data_plane_limits,
+            limits.data_plane_limits(data_plane_limits),
         )
         .map_err(|_| DaemonControlError::InvalidLimits)?;
         Ok(Self::with_registry_and_handler(
