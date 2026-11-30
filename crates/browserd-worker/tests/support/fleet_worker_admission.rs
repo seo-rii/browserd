@@ -145,11 +145,18 @@ fn fixture(capacity: u64, fail_create: bool, exclusive: bool) -> Result<Fixture,
     let policy = checked(WorkerAdmissionPolicy::new(
         [1; 32],
         ResourceVector::new(capacity, capacity, capacity, capacity, capacity, capacity),
-        vec![WorkerAdmissionBudget {
-            profile_digest: [2; 32],
-            isolation,
-            resources: ResourceVector::new(1, 1, 1, 1, 1, 1),
-        }],
+        vec![
+            WorkerAdmissionBudget {
+                profile_digest: [2; 32],
+                isolation,
+                resources: ResourceVector::new(1, 1, 1, 1, 1, 1),
+            },
+            WorkerAdmissionBudget {
+                profile_digest: [3; 32],
+                isolation: WorkerIsolationProfile::SharedContext,
+                resources: ResourceVector::new(1, 1, 1, 1, 1, 1),
+            },
+        ],
         64,
         assignment,
     ))?;
@@ -376,6 +383,33 @@ fn only_unexposed_reservations_expire_unknown_creation_stays_charged() -> Result
     assert_eq!(replay.phase, WorkerReservationPhase::ExposurePossible);
     assert_eq!(replay.capacity.raw_free.contexts, 0);
     assert_eq!(uncertain.driver.inner.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn kitesurf_cannot_debit_a_tenant_exclusive_worker() -> Result<(), Box<dyn Error>> {
+    let f = fixture(1, false, true)?;
+    let mut reservation = request(&f, 2_000)?;
+    reservation.profile_digest = [3; 32];
+    let create = &mut reservation.request;
+    create.requested_isolation = WorkerIsolationProfile::SharedContext;
+    create.options.backend = Some(browserd_core::SessionBackend::Kitesurf);
+    create.options.user_agent = None;
+    create.options_version = WorkerSessionOptionsV1::wire_version(create.options.backend);
+    create.canonical_request_hash = create
+        .options
+        .canonical_request_hash(create.requested_isolation);
+    assert!(create.is_valid());
+    assert!(matches!(
+        f.worker.reserve_session(&f.peer, reservation),
+        Err(WorkerError::InvalidConfiguration)
+    ));
+    assert_eq!(
+        checked(f.worker.capacity_status(&f.peer, 7))?
+            .raw_free
+            .contexts,
+        1
+    );
     Ok(())
 }
 
