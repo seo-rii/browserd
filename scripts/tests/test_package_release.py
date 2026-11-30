@@ -306,6 +306,38 @@ class PackageTests(unittest.TestCase):
         self.assertFalse(manifest["deployment"]["qualified"])
         self.assertEqual(manifest["candidate"], "development-unqualified")
 
+    def test_build_archives_the_executables_reported_by_cargo(self):
+        repo, binaries, wheel, artifact = self.payload_inputs()
+        bundle, _ = self.kitesurf_runtime(repo)
+        stale = repo / "target/release"
+        stale.mkdir(parents=True)
+        for name in release.BINARIES:
+            (stale / name).write_bytes(b"stale")
+            (stale / name).chmod(0o755)
+
+        def build(_tier, commands, _log_root, _env):
+            self.assertIn("--message-format=json-render-diagnostics", commands[0].argv)
+            wheel_args = commands[-1].argv
+            shutil.copy(wheel, Path(wheel_args[wheel_args.index("--wheel-dir") + 1]) / wheel.name)
+            log = self.root / "rust-release.log"
+            log.write_text("Compiling dependencies\n" + "\n".join(json.dumps({
+                "reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+                "executable": str(binaries / name),
+            }) for name in release.BINARIES))
+            return self.root, {"status": "passed", "commands": [{"name": "rust-release", "log": str(log)}]}
+
+        output = self.root / "release.tar.gz"
+        with patch.object(release, "ROOT", repo), \
+             patch.object(release.validation, "execute", side_effect=build), \
+             patch.object(release.validation, "source_identity", return_value={"source_revision": "a" * 40, "source_dirty": False}), \
+             patch.object(release.subprocess, "check_output", return_value="1700000000\n"):
+            code = release.main(["--build", "--chromium-artifact-root", str(artifact),
+                                 "--kitesurf-runtime", str(bundle), "--output", str(output)])
+        self.assertEqual(code, 0)
+        with tarfile.open(output) as archive:
+            for name in release.BINARIES:
+                self.assertEqual(archive.extractfile("bin/" + name).read(), (binaries / name).read_bytes())
+
     def test_payload_packages_the_current_deploy_tree_for_the_runbook(self):
         repo, binaries, wheel, artifact = self.payload_inputs()
         shutil.rmtree(repo / "deploy")
