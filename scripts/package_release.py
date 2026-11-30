@@ -254,6 +254,31 @@ def write_archive(output: Path, entries: dict[str, tuple[bytes, int]], epoch: in
         Path(temporary).unlink(missing_ok=True)
 
 
+def cargo_binary_directory(build_log: Path) -> Path:
+    """Locate the exact Linux release outputs reported by this Cargo invocation."""
+    executables = set()
+    with build_log.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if not line.startswith("{"):
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # Human-readable Cargo diagnostics share the private build log.
+            if not isinstance(message, dict) or message.get("reason") != "compiler-artifact":
+                continue
+            target = message["target"]
+            if target["name"] in BINARIES and "bin" in target["kind"] and message.get("executable"):
+                path = Path(message["executable"])
+                if not path.is_absolute() or path.name != target["name"]:
+                    raise PackageError(f"unexpected Linux executable path reported by Cargo: {path}")
+                executables.add(path)
+    directories = {path.parent for path in executables}
+    if len(directories) != 1 or {path.name for path in executables} != set(BINARIES):
+        raise PackageError("Cargo must report a complete set of release executables for a single target")
+    return directories.pop()
+
+
 def collect_payload(binary_dir: Path, wheel: Path, chromium: Path, epoch: int) -> tuple[dict, str]:
     entries, artifact_digest = chromium_entries(chromium)
     for name in BINARIES:
@@ -346,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.build:
                 wheels = Path(temporary) / "wheels"
                 wheels.mkdir()
-                build = [validation.Command("rust-release", tuple(["cargo", "build", "--locked", "--offline", "--release", "--workspace"] + [part for name in BINARIES for part in ("--bin", name)]), ROOT, 7200),
+                build = [validation.Command("rust-release", tuple(["cargo", "build", "--locked", "--offline", "--release", "--workspace", "--message-format=json-render-diagnostics"] + [part for name in BINARIES for part in ("--bin", name)]), ROOT, 7200),
                          validation.Command("typescript-install", ("npm", "ci", "--offline", "--ignore-scripts"), ROOT / "sdk/typescript"),
                          validation.Command("typescript-build", ("npm", "run", "build"), ROOT / "sdk/typescript"),
                          validation.Command("python-wheel", (sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--no-index", "--wheel-dir", str(wheels), "."), ROOT / "sdk/python")]
@@ -359,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
                 if len(candidates) != 1:
                     raise PackageError("Python build did not produce exactly one wheel")
                 wheel = candidates[0]
-                binary_dir = ROOT / "target/release"
+                binary_dir = cargo_binary_directory(Path(report["commands"][0]["log"]))
             if wheel is None:
                 raise PackageError("--python-wheel is required with supplied binaries")
             entries, artifact_digest = collect_payload(binary_dir, wheel, args.chromium_artifact_root, epoch)
