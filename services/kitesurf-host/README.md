@@ -30,6 +30,8 @@ Each session runs workerd inside a network namespace created by bubblewrap. The 
 
 Set `BROWSERD_WORKER_BACKENDS=kitesurf` in the worker environment. The default `mixed` mode serves both engines. For systemd, install `deploy/systemd/kitesurf-only/browser-worker.service` as `browser-worker.service` in place of the mixed unit. It uses the same state and socket paths and depends directly on `browser-egressd`. Keep the ordinary worker cgroup, journal, Redis safety and egress configuration. Chromium files, the Chromium shared-context policy and sandboxd are unnecessary on this host.
 
+To provision a host without Chromium files, verify the release archive in staging and copy its `kitesurf/`, `bin/browser-worker`, `bin/browser-egressd`, and worker/egress units and startup helpers to the same relative paths in the release root. Unset `BROWSERD_SHARED_CONTEXT_POLICY_FILE` when reusing a mixed worker's environment.
+
 In a fleet, set `version` to 2 in this worker's admission policy and use `{"backend":"kitesurf","engine_revision":"615b974a367b8a1751893c2e569330a447c84f97"}` for `artifact_identity`. Configure its egress digest, capacity and budgets as usual. Its capacity receipt advertises Kitesurf and its sessions use dedicated processes. A direct single-worker gateway must send only Kitesurf sessions to this worker. Use a mixed worker for Chromium requests.
 
 ## Local fixtures
