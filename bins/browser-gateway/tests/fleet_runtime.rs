@@ -45,6 +45,7 @@ impl GatewayWorkerPending for Never {
 }
 struct Peer {
     only_backend: Option<browserd_core::SessionBackend>,
+    assignment: Option<WorkerTenantAssignment>,
     id: WorkerId,
     boot: LeaseId,
     epoch: AtomicU64,
@@ -77,6 +78,7 @@ impl Peer {
     ) -> Self {
         Self {
             only_backend: None,
+            assignment: None,
             id: WorkerId::new(id).unwrap(),
             boot: LeaseId::new(),
             epoch: AtomicU64::new(7),
@@ -120,7 +122,7 @@ impl Peer {
                 .expect("fixture never overcommits its admitted capacity"),
             ready: self.ready.load(Ordering::SeqCst),
             draining: false,
-            exclusive_assignment: None,
+            exclusive_assignment: self.assignment.clone(),
         }
     }
     fn session(&self, fence: &WorkerSessionFence) -> Result<WorkerSessionReceipt, WorkerRpcError> {
@@ -342,7 +344,13 @@ fn config(peers: &[Arc<Peer>], cost: u16) -> GatewayFleetAdmissionConfig {
                     vec![[8; 32]],
                     vec![[7; 32]],
                     budget(8),
-                    None,
+                    p.assignment.as_ref().map(|a| {
+                        GatewayFleetExclusiveTenant::new(
+                            a.tenant_id().clone(),
+                            *a.assignment_digest(),
+                        )
+                        .unwrap()
+                    }),
                 )
                 .unwrap()
             })
@@ -524,6 +532,26 @@ fn fleet_places_on_a_worker_that_supports_the_admitted_engine() {
         assert_eq!(operation.state(), CreateOperationState::Succeeded);
         assert_eq!(fixture.peers[worker].commits.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn kitesurf_uses_the_shared_fleet_even_for_the_exclusive_workers_own_tenant() {
+    let tenant = TenantId::new();
+    let mut exclusive = Peer::new("exclusive", 8);
+    exclusive.assignment =
+        Some(WorkerTenantAssignment::new(exclusive.id.clone(), tenant.clone(), [5; 32]).unwrap());
+    let peers = vec![Arc::new(exclusive), Arc::new(Peer::new("mixed", 2))];
+    let config = config(&peers, 1);
+    let mut fixture = Fixture::configured(peers, config);
+    fixture.principal = principal(tenant);
+    let api = fixture.router(fixture.runtime());
+    let operation = fixture.create(&api, &Uuid::new_v4().to_string());
+    assert_eq!(
+        operation.session().unwrap().backend,
+        browserd_core::SessionBackend::Kitesurf
+    );
+    assert_eq!(fixture.peers[0].commits.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.peers[1].commits.load(Ordering::SeqCst), 1);
 }
 
 #[test]

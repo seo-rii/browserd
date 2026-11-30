@@ -574,10 +574,10 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             })
             || request.compatibility_digest != policy.compatibility_digest
             || !(1..=300_000).contains(&request.ttl_millis)
-            || policy
-                .exclusive
-                .as_ref()
-                .is_some_and(|a| a.tenant_id() != &request.request.tenant_id)
+            || policy.exclusive.as_ref().is_some_and(|assignment| {
+                assignment.tenant_id() != &request.request.tenant_id
+                    || request.request.options.backend == Some(SessionBackend::Kitesurf)
+            })
             || !self.driver.supports_requested_isolation(selected_isolation)
             || self
                 .config

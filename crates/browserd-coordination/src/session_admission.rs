@@ -826,10 +826,10 @@ pub(crate) fn eligible_worker(
         || observation.readiness != WorkerReadiness::Ready
         || observation.compatibility_digest != request.compatibility_digest
         || !worker.profile_digests.contains(&request.profile_digest)
-        || worker
-            .exclusive_tenant
-            .as_ref()
-            .is_some_and(|a| a.tenant_id != request.key.tenant_id)
+        || worker.exclusive_tenant.as_ref().is_some_and(|assignment| {
+            assignment.tenant_id != request.key.tenant_id
+                || request.backend == Some(SessionBackend::Kitesurf)
+        })
         || (request.isolation == GatewaySessionIsolation::DedicatedWorker
             && worker
                 .exclusive_tenant
