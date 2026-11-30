@@ -26,7 +26,6 @@ pub const WEBHOOK_REPLAY_WINDOW_SECONDS: u64 = 300;
 const SEND_BUDGET: Duration = Duration::from_secs(5);
 const MAX_DNS_CANDIDATES: usize = 16;
 const MAX_BODY_BYTES: usize = 512 * 1024;
-const MAX_RESPONSE_BYTES: usize = 4096;
 
 #[async_trait]
 pub trait WebhookTransport: Send + Sync {
@@ -41,7 +40,6 @@ pub trait WebhookTransport: Send + Sync {
 enum TransportError {
     PolicyDenied,
     Unavailable,
-    InvalidResponse,
 }
 
 #[async_trait]
@@ -145,39 +143,28 @@ impl PinnedWebhookPoster for ReqwestPinnedPoster {
             .map_err(|_| TransportError::Unavailable)?;
         // The URL keeps its original host for Host/SNI. The only DNS override is
         // numeric and already inspected; any fallback resolution fails closed.
-        let mut response = client
-            .post(&request.url)
-            .header("content-type", "application/json")
-            .header(WEBHOOK_TIMESTAMP_HEADER, &request.timestamp)
-            .header(WEBHOOK_SIGNATURE_HEADER, &request.signature)
-            .header(WEBHOOK_EVENT_ID_HEADER, request.event_id.to_string())
-            .header(WEBHOOK_KEY_ID_HEADER, request.key_id.to_string())
-            .body(request.body)
-            .send()
-            .await
-            .map_err(|_| TransportError::Unavailable)?;
-        let status = response.status().as_u16();
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(TransportError::InvalidResponse);
-        }
-        let mut total = 0_usize;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| TransportError::Unavailable)?
-        {
-            total = total
-                .checked_add(chunk.len())
-                .ok_or(TransportError::InvalidResponse)?;
-            if total > MAX_RESPONSE_BYTES {
-                return Err(TransportError::InvalidResponse);
-            }
-        }
-        Ok(status)
+        post_signed(&client, request).await
     }
+}
+
+async fn post_signed(
+    client: &reqwest::Client,
+    request: PreparedWebhook,
+) -> Result<u16, TransportError> {
+    let response = client
+        .post(&request.url)
+        .header("content-type", "application/json")
+        .header(WEBHOOK_TIMESTAMP_HEADER, &request.timestamp)
+        .header(WEBHOOK_SIGNATURE_HEADER, &request.signature)
+        .header(WEBHOOK_EVENT_ID_HEADER, request.event_id.to_string())
+        .header(WEBHOOK_KEY_ID_HEADER, request.key_id.to_string())
+        .body(request.body)
+        .send()
+        .await
+        .map_err(|_| TransportError::Unavailable)?;
+    // An acknowledged event may already have caused an effect at the receiver.
+    // Waiting for its body could time out and trigger a duplicate delivery.
+    Ok(response.status().as_u16())
 }
 
 pub struct ReqwestWebhookTransport {
@@ -228,7 +215,7 @@ impl ReqwestWebhookTransport {
             Ok(Err(TransportError::PolicyDenied)) => {
                 WebhookAttemptOutcome::PermanentFailure { status_code: None }
             }
-            Ok(Err(TransportError::InvalidResponse | TransportError::Unavailable)) | Err(_) => {
+            Ok(Err(TransportError::Unavailable)) | Err(_) => {
                 WebhookAttemptOutcome::TransportUnknown
             }
         }
