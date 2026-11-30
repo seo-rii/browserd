@@ -193,6 +193,73 @@ impl AttachmentManager {
             .map_err(AttachmentManagerError::Attachment)
     }
 
+    /// Bind a trusted read grant to an already installed tenant route.
+    pub fn kitesurf_read_grant(
+        &self,
+        active: &ActiveAttachmentReceipt,
+        tenant: &browserd_core::TenantId,
+        origin: crate::CanonicalUrl,
+    ) -> Result<crate::KitesurfReadGrant, crate::KitesurfReadError> {
+        let claim = {
+            let state = self.inner.lock_state();
+            if state.shutting_down {
+                return Err(crate::KitesurfReadError::Grant);
+            }
+            state
+                .records
+                .get(active.fence())
+                .filter(|r| r.phase == ManagedPhase::Active && r.active.as_ref() == Some(active))
+                .and_then(|r| r.claim.clone())
+                .ok_or(crate::KitesurfReadError::Grant)?
+        };
+        let identity = self
+            .inner
+            .routes
+            .binding(&claim, self.now())
+            .map_err(|_| crate::KitesurfReadError::Grant)?;
+        if identity.tenant_id() != tenant {
+            return Err(crate::KitesurfReadError::Grant);
+        }
+        crate::KitesurfReadGrant::new(
+            self.inner.routes.clone(),
+            claim,
+            self.inner.handler.clone(),
+            origin,
+            identity.expires_at(),
+        )
+    }
+
+    /// Create a native session route whose only ingress is a private in-process grant.
+    pub fn kitesurf_session_grant(
+        &self,
+        fence: EgressFence,
+        binding: RouteBinding,
+    ) -> Result<crate::KitesurfReadGrant, crate::KitesurfReadError> {
+        let claim = {
+            let mut state = self.inner.lock_state();
+            if state.shutting_down {
+                return Err(crate::KitesurfReadError::Grant);
+            }
+            RouteClaim::new(
+                state
+                    .allocate_endpoint()
+                    .map_err(|_| crate::KitesurfReadError::Grant)?,
+                fence,
+            )
+        };
+        let routes = &self.inner.routes;
+        let grant = crate::KitesurfReadGrant::with_scope(
+            routes.clone(),
+            claim.clone(),
+            self.inner.handler.clone(),
+            None,
+        )?;
+        routes
+            .bind_session_route(&claim, binding, self.now())
+            .map_err(|_| crate::KitesurfReadError::Grant)?;
+        Ok(grant)
+    }
+
     pub async fn install(
         &self,
         prepared: &PreparedAttachmentReceipt,

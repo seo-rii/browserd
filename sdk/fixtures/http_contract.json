@@ -20,6 +20,7 @@
             "state": "ready",
             "lifecycle": "ready",
             "incarnation": 3,
+            "backend": "chromium",
             "requested_isolation": "shared_context",
             "effective_isolation": "dedicated_process",
             "metadata": {
@@ -84,6 +85,7 @@
           "state": "ready",
           "lifecycle": "ready",
           "incarnation": 3,
+          "backend": "chromium",
           "requested_isolation": "shared_context",
           "effective_isolation": "dedicated_process",
           "metadata": {
@@ -101,6 +103,7 @@
             "state": "ready",
             "lifecycle": "ready",
             "incarnation": 3,
+            "backend": "chromium",
             "requested_isolation": "shared_context",
             "effective_isolation": "dedicated_process",
             "metadata": {

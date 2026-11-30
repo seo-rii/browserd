@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use browserd_session::SessionTime;
 use browserd_worker::{
-    AuthenticatedPeer, ChromiumDriver, DependencyError, SandboxClient, WorkerControlPlane,
+    AuthenticatedPeer, BrowserDriver, DependencyError, SandboxClient, WorkerControlPlane,
     WorkerControlPlaneRpcHandler, WorkerError, WorkerRpcConfig, WorkerRpcError, WorkerRpcServer,
 };
 use tokio_util::sync::CancellationToken;
@@ -70,7 +70,7 @@ pub struct ProductionWorkerRuntime<D, S> {
 
 impl<D, S> ProductionWorkerRuntime<D, S>
 where
-    D: ChromiumDriver,
+    D: BrowserDriver,
     S: SandboxClient,
 {
     pub fn new(
@@ -176,7 +176,7 @@ struct ActionJournalMaintenance<D, S> {
     peer: AuthenticatedPeer,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> ArtifactMaintenance for ActionJournalMaintenance<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> ArtifactMaintenance for ActionJournalMaintenance<D, S> {
     fn sweep_expired(&self, limit: usize, deadline: Instant) -> Result<usize, DependencyError> {
         self.worker
             .maintain_action_journals(&self.peer, limit, deadline)
@@ -241,7 +241,7 @@ struct ControlPlaneLifecycle<D, S> {
 #[async_trait]
 impl<D, S> WorkerLifecycleBackend for ControlPlaneLifecycle<D, S>
 where
-    D: ChromiumDriver,
+    D: BrowserDriver,
     S: SandboxClient,
 {
     async fn heartbeat(&self) -> Result<(), LifecycleBackendError> {

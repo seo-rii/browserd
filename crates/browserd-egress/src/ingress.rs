@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::socket::{SockType, getsockopt, sockopt};
+use tokio::io::DuplexStream;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::route::RouteIngressGuard;
@@ -85,7 +86,7 @@ impl RouteIngressListener {
             .begin_ingress(&self.claim, accepted_at)
             .map_err(RouteIngressError::Route)?;
         Ok(AcceptedRouteIngress {
-            stream,
+            stream: RouteIngressStream::Tcp(stream),
             guard,
             accepted_at,
         })
@@ -102,7 +103,7 @@ impl RouteIngressListener {
             .begin_live_ingress(&self.claim)
             .map_err(RouteIngressError::Route)?;
         Ok(AcceptedRouteIngress {
-            stream,
+            stream: RouteIngressStream::Tcp(stream),
             guard,
             accepted_at,
         })
@@ -110,14 +111,53 @@ impl RouteIngressListener {
 }
 
 #[derive(Debug)]
+pub(crate) enum RouteIngressStream {
+    Tcp(TcpStream),
+    InProcess(DuplexStream, ReadHopFence),
+}
+
+/// Checked at the DNS-to-connect boundary and before first upstream traffic.
+/// The caller also cancels the entire transfer at these same limits.
+#[derive(Debug)]
+pub(crate) struct ReadHopFence {
+    pub deadline: tokio::time::Instant,
+    pub revoked: tokio_util::sync::CancellationToken,
+}
+
+impl ReadHopFence {
+    pub fn check(&self) -> Result<(), crate::DataPlaneError> {
+        if self.revoked.is_cancelled() {
+            return Err(crate::DataPlaneError::RouteRevoked);
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(crate::DataPlaneError::Timeout("read hop"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 pub struct AcceptedRouteIngress {
-    stream: TcpStream,
+    stream: RouteIngressStream,
     guard: RouteIngressGuard,
     accepted_at: MonotonicMillis,
 }
 
 impl AcceptedRouteIngress {
-    pub(crate) fn into_parts(self) -> (TcpStream, RouteIngressGuard, MonotonicMillis) {
+    pub(crate) fn in_process(
+        stream: DuplexStream,
+        fence: ReadHopFence,
+        guard: RouteIngressGuard,
+        accepted_at: MonotonicMillis,
+    ) -> Self {
+        Self {
+            stream: RouteIngressStream::InProcess(stream, fence),
+            guard,
+            accepted_at,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (RouteIngressStream, RouteIngressGuard, MonotonicMillis) {
         (self.stream, self.guard, self.accepted_at)
     }
 }

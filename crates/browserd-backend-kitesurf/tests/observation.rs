@@ -1,0 +1,335 @@
+#![allow(clippy::expect_used)]
+
+use std::io::Cursor;
+
+use axum::{Router, response::Html, routing::get};
+use browserd_backend_kitesurf::{KitesurfPage, ObservationError};
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+use url::Url;
+
+#[derive(Clone, Copy)]
+enum LastReply {
+    Empty,
+    Cancelled,
+    Detached,
+    Disconnected,
+    WrongSession,
+}
+
+async fn request(socket: &mut WebSocketStream<TcpStream>, expected: &str) -> Value {
+    let raw = socket
+        .next()
+        .await
+        .expect("request")
+        .expect("message")
+        .into_text()
+        .expect("text");
+    let request: Value = serde_json::from_str(&raw).expect("JSON command");
+    assert_eq!(request["method"], expected);
+    request
+}
+
+async fn send(socket: &mut WebSocketStream<TcpStream>, reply: Value) {
+    socket
+        .send(Message::text(reply.to_string()))
+        .await
+        .expect("reply");
+}
+
+async fn open_mock(listener: TcpListener) -> WebSocketStream<TcpStream> {
+    let (stream, _) = listener.accept().await.expect("accept");
+    let mut socket = accept_async(stream).await.expect("handshake");
+    for (method, result) in [
+        ("Browser.getVersion", json!({"revision":"@kitesurf"})),
+        ("Target.createTarget", json!({"targetId":"page"})),
+        ("Target.attachToTarget", json!({"sessionId":"flat"})),
+        (
+            "Page.navigate",
+            json!({"frameId":"main","loaderId":"first"}),
+        ),
+    ] {
+        let request = request(&mut socket, method).await;
+        let mut reply = json!({"id":request["id"],"result":result});
+        if method == "Page.navigate" {
+            assert_eq!(request["sessionId"], "flat");
+            reply["sessionId"] = json!("flat");
+        } else {
+            assert!(request.get("sessionId").is_none());
+        }
+        send(&mut socket, reply).await;
+    }
+    socket
+}
+
+#[tokio::test]
+async fn session_capture_discards_a_png_if_the_document_changes_during_render() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use browserd_backend_kitesurf::{ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE};
+    let mut png = Vec::new();
+    {
+        let mut writer = png::Encoder::new(&mut png, 1, 1)
+            .write_header()
+            .expect("header");
+        writer.write_image_data(&[42]).expect("image");
+    }
+    let pin = json!({"token":"00000000-0000-0000-0000-000000000111","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":"https://fixture.browserd.test/read",
+        "viewportWidth":1,"viewportHeight":1,"epoch":1,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let data = STANDARD.encode(&png);
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        for changed in [false, true] {
+            let mut after = pin.clone();
+            if changed {
+                after["epoch"] = json!(2);
+            }
+            for (method, result) in [
+                ("Kitesurf.inspectBrowserdPage", pin.clone()),
+                ("Page.captureScreenshot", json!({"data":data})),
+                ("Kitesurf.inspectBrowserdPage", after),
+            ] {
+                let req = request(&mut socket, method).await;
+                assert_eq!(req["sessionId"], "flat");
+                send(
+                    &mut socket,
+                    json!({"id":req["id"],"sessionId":"flat","result":result}),
+                )
+                .await;
+            }
+        }
+    });
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    assert_eq!(
+        page.session_screenshot(&guard, None)
+            .await
+            .expect("unchanged document"),
+        png
+    );
+    assert!(matches!(
+        page.session_screenshot(&guard, None).await,
+        Err(ObservationError::Rejected)
+    ));
+    server.await.expect("server");
+}
+
+async fn exercise_mock(last: LastReply) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("socket");
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        let read = request(&mut socket, "Runtime.evaluate").await;
+        assert_eq!(read["sessionId"], "flat");
+        send(&mut socket, json!({"id":read["id"],"sessionId":"flat","result":{
+          "result":{"type":"object","value":{"url":"https://fixture.browserd.test/read","title":"Fixture","text":"fixture body"}}
+        }})).await;
+        let capture = request(&mut socket, "Page.captureScreenshot").await;
+        assert_eq!(capture["sessionId"], "flat");
+        let mut reply = json!({"id":capture["id"],"sessionId":"flat","result":{}});
+        match last {
+            LastReply::Empty => {}
+            LastReply::Cancelled => {
+                // Dropping the pending request must close its socket.
+                let _ = socket.next().await;
+                return;
+            }
+            LastReply::Detached => {
+                reply = json!({"method":"Target.detachedFromTarget","params":{"sessionId":"flat"}});
+            }
+            LastReply::Disconnected => return,
+            LastReply::WrongSession => reply["sessionId"] = json!("other-target-session"),
+        }
+        send(&mut socket, reply).await;
+    });
+    let fixture = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &fixture)
+        .await
+        .expect("open");
+    let observation = page.document().await.expect("matched result");
+    assert_eq!(observation.url, fixture.as_str());
+    assert_eq!(observation.title, "Fixture");
+    assert_eq!(observation.text, "fixture body");
+    if matches!(last, LastReply::Cancelled) {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), page.screenshot(8, 8))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            page.document().await,
+            Err(ObservationError::Disconnected)
+        ));
+        server.await.expect("cancelled connection closed");
+        return;
+    }
+    let screenshot = page.screenshot(8, 8).await;
+    match last {
+        LastReply::Empty => assert!(matches!(screenshot, Err(ObservationError::InvalidResult))),
+        LastReply::WrongSession => assert!(matches!(screenshot, Err(ObservationError::Protocol))),
+        _ => assert!(matches!(screenshot, Err(ObservationError::Disconnected))),
+    }
+    if !matches!(last, LastReply::Empty) {
+        assert!(matches!(
+            page.document().await,
+            Err(ObservationError::Disconnected)
+        ));
+    }
+    server.await.expect("mock completed");
+}
+
+#[tokio::test]
+async fn replies_are_bound_to_the_assigned_page_and_socket() {
+    for last in [
+        LastReply::Empty,
+        LastReply::Cancelled,
+        LastReply::Detached,
+        LastReply::Disconnected,
+        LastReply::WrongSession,
+    ] {
+        exercise_mock(last).await;
+    }
+}
+
+#[tokio::test]
+async fn close_requires_ack_and_delisting_on_the_same_connection() {
+    for (ack, inventory, confirmed) in [
+        (None, None, false),
+        (Some(json!({})), None, false),
+        (Some(json!({"success":false})), None, false),
+        (Some(json!({"success":true})), None, false),
+        (Some(json!({"success":true})), Some(json!({})), false),
+        (
+            Some(json!({"success":true})),
+            Some(json!({"targetInfos":[{}]})),
+            false,
+        ),
+        (
+            Some(json!({"success":true})),
+            Some(json!({"targetInfos":[{"targetId":"page"}]})),
+            false,
+        ),
+        (
+            Some(json!({"success":true})),
+            Some(json!({"targetInfos":[{"targetId":"unrelated"}]})),
+            true,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let endpoint = listener.local_addr().expect("socket");
+        let server = tokio::spawn(async move {
+            let mut socket = open_mock(listener).await;
+            let close = request(&mut socket, "Target.closeTarget").await;
+            assert_eq!(close["params"]["targetId"], "page");
+            assert!(close.get("sessionId").is_none());
+            let Some(ack) = ack else { return };
+            send(
+                &mut socket,
+                json!({"method":"Target.detachedFromTarget","params":{"sessionId":"flat"}}),
+            )
+            .await;
+            send(&mut socket, json!({"id":close["id"],"result":ack})).await;
+            if ack["success"] == true {
+                let list = request(&mut socket, "Target.getTargets").await;
+                assert!(list.get("sessionId").is_none());
+                let Some(inventory) = inventory else { return };
+                send(
+                    &mut socket,
+                    json!({"method":"Target.targetDestroyed","params":{"targetId":"page"}}),
+                )
+                .await;
+                send(&mut socket, json!({"id":list["id"],"result":inventory})).await;
+            }
+            // A negative or uncertain result consumes the handle without another command.
+            assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        });
+        let fixture = Url::parse("https://fixture.browserd.test/read").expect("URL");
+        let page = KitesurfPage::open_fixture(endpoint, None, &fixture)
+            .await
+            .expect("open");
+        let closed = page.close().await;
+        if confirmed {
+            closed.expect("confirmed close");
+        } else {
+            assert!(matches!(closed, Err(ObservationError::CloseUnconfirmed)));
+        }
+        server.await.expect("close mock");
+    }
+}
+
+#[tokio::test]
+async fn rejects_untrusted_endpoints_and_fixtures_before_connect() {
+    let local = "127.0.0.1:1".parse().expect("socket");
+    let external = "192.0.2.1:1".parse().expect("socket");
+    for (endpoint, fixture, ticket) in [
+        (external, "http://127.0.0.1/read", None),
+        (local, "https://example.com/read", None),
+        (local, "https://user@fixture.browserd.test/read", None),
+        (local, "http://127.0.0.1/read", Some("invalid ticket")),
+    ] {
+        assert!(matches!(
+            KitesurfPage::open_fixture(endpoint, ticket, &Url::parse(fixture).expect("URL")).await,
+            Err(ObservationError::InvalidConfiguration)
+        ));
+    }
+}
+
+/// Run explicitly against a source-pinned, local stock Kitesurf on the same network namespace:
+/// BROWSERD_KITESURF_ENDPOINT=127.0.0.1:8787 cargo test -p browserd-backend-kitesurf --test observation -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "requires a dedicated stock Kitesurf endpoint in the fixture network namespace"]
+async fn live_local_kitesurf_document_and_png() {
+    let endpoint = std::env::var("BROWSERD_KITESURF_ENDPOINT")
+        .expect("set BROWSERD_KITESURF_ENDPOINT to the dedicated loopback socket")
+        .parse()
+        .expect("IP:port");
+    let fixture = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fixture listener");
+    let url = Url::parse(&format!(
+        "http://{}/fixture",
+        fixture.local_addr().expect("address")
+    ))
+    .expect("URL");
+    let app = Router::new().route("/fixture", get(|| async {
+        Html("<!doctype html><title>Rust observation fixture</title><body style='margin:0'><div style='width:8px;height:8px;background:#17498f'></div><main>owned fixture document</main></body>")
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(fixture, app).await.expect("fixture server");
+    });
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("dedicated Kitesurf page");
+    let doc = page.document().await.expect("document");
+    assert_eq!(doc.url, url.as_str());
+    assert_eq!(doc.title, "Rust observation fixture");
+    assert!(doc.text.contains("owned fixture document"));
+
+    let png = page.screenshot(8, 8).await.expect("screenshot");
+    let mut decoder = png::Decoder::new(Cursor::new(&png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().expect("PNG metadata");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("small image")];
+    let frame = reader.next_frame(&mut pixels).expect("pixels");
+    assert_eq!((frame.width, frame.height), (8, 8));
+    assert!(matches!(
+        frame.color_type,
+        png::ColorType::Rgb | png::ColorType::Rgba
+    ));
+    let offset = 4 * frame.line_size + 4 * frame.color_type.samples();
+    assert_eq!(&pixels[offset..offset + 3], &[23, 73, 143]);
+    page.close()
+        .await
+        .expect("target closed and absent from inventory");
+    println!(
+        "Kitesurf matched the owned fixture URL, title, body text and 8x8 PNG pixel [23, 73, 143], acknowledged closing the target and removed it from inventory."
+    );
+    server.abort();
+}

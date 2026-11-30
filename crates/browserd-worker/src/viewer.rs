@@ -53,7 +53,7 @@ fn dependency(_: DependencyError) -> WorkerError {
     WorkerError::DependencyUnavailable
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     fn viewer_scope(
         &self,
         peer: &AuthenticatedPeer,

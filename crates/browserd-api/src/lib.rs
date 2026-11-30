@@ -27,7 +27,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browserd_actions::{
     AcceptDecision, ActionKind, ActionLedger, ActionLedgerError, ActionRequest, ActionSnapshot,
     CanonicalRequestHash as ActionCanonicalRequestHash, DurableActionJournal,
-    IdempotencyKey as ActionIdempotencyKey, ResolutionKind,
+    IdempotencyKey as ActionIdempotencyKey, ResolutionAnnotation, ResolutionKind,
 };
 use browserd_artifacts::{ArtifactKey, ArtifactState, DownloadToken};
 use browserd_auth::AuthenticatedPrincipal;
@@ -177,6 +177,12 @@ impl From<IsolationRequest> for IsolationProfile {
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateRequest {
     pub isolation: IsolationRequest,
+    #[serde(
+        default,
+        deserialize_with = "browserd_core::SessionBackend::deserialize_request",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backend: Option<browserd_core::SessionBackend>,
     pub workload_class_hint: String,
     pub viewport: ViewportRequest,
     pub locale: String,
@@ -263,6 +269,68 @@ impl CreateAuthority {
 }
 
 impl SessionCreateRequest {
+    /// Select once, before allocating a browser. Explicit engine requests never fall back.
+    fn backend_for_new_session(&self) -> Option<browserd_core::SessionBackend> {
+        use browserd_core::SessionBackend::{Chromium, Kitesurf};
+
+        let supports_options = browserd_core::KitesurfSessionOptions {
+            width: self.viewport.width,
+            height: self.viewport.height,
+            device_scale_factor: self.viewport.device_scale_factor,
+            locale: &self.locale,
+            timezone: &self.timezone,
+            user_agent: self.user_agent.as_deref(),
+            checkpoint_ref: self.checkpoint_ref.as_deref(),
+            feature_profile: &self.feature_profile,
+            dialog_policy: &self.dialog_policy,
+            network_class: &self.network_class,
+            network_policy_id: &self.network_policy_id,
+        }
+        .supported()
+            && self.isolation != IsolationRequest::DedicatedWorker;
+        match self.backend {
+            Some(Kitesurf) if !supports_options => None,
+            Some(backend) => Some(backend),
+            None if supports_options => Some(Kitesurf),
+            None => Some(Chromium),
+        }
+    }
+
+    /// Recover the original election for operation dispatch and fleet reservation replay.
+    pub fn from_admitted_intent(intent: &RecoverableCreateIntent) -> Result<Self, ApiError> {
+        let mut body: Self = serde_json::from_value(intent.canonical_request().clone())
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "stored create intent is invalid"))?;
+        // Records written before backend selection always refer to Chromium. A stored explicit
+        // selection requires a matching admission result, including after a gateway restart.
+        let selected_backend: browserd_core::SessionBackend =
+            match intent.policy_context().get("backend") {
+                Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                    ApiError::new(ErrorCode::Internal, "invalid stored session backend")
+                })?,
+                None if body.backend.is_none() => browserd_core::SessionBackend::Chromium,
+                None => {
+                    return Err(ApiError::new(
+                        ErrorCode::Internal,
+                        "missing stored session backend",
+                    ));
+                }
+            };
+        if body
+            .backend
+            .is_some_and(|requested| requested != selected_backend)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "stored session backend is unavailable",
+            ));
+        }
+        // Old implicit Chromium admissions must replay the original v1 worker request and hash.
+        if selected_backend == browserd_core::SessionBackend::Kitesurf {
+            body.backend = Some(selected_backend);
+        }
+        Ok(body)
+    }
+
     pub fn validate(&self) -> Result<(), ApiError> {
         let metadata_bytes = self
             .metadata
@@ -671,7 +739,7 @@ pub struct ActionResolveBody {
 pub fn decode_action_resolve(json: &str) -> Result<ActionResolveBody, ApiError> {
     let request: ActionResolveBody = serde_json::from_str(json)
         .map_err(|_| ApiError::invalid_request("invalid action resolution body"))?;
-    if request.basis.trim().is_empty() || request.basis.len() > 4_096 {
+    if !ResolutionAnnotation::is_valid_basis(&request.basis) {
         return Err(ApiError::invalid_request("resolution basis is invalid"));
     }
     Ok(request)
@@ -966,6 +1034,7 @@ impl SessionCreateResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionResource {
+    pub backend: browserd_core::SessionBackend,
     pub id: SessionId,
     pub lifecycle: SessionLifecycle,
     pub incarnation: u64,
@@ -994,6 +1063,7 @@ impl SessionResource {
         };
         serde_json::json!({
             "id": self.id,
+            "backend": self.backend,
             "state": lifecycle,
             "lifecycle": lifecycle,
             "incarnation": self.incarnation,
@@ -2345,7 +2415,7 @@ impl ApiRequest {
                 body.validate()?;
             }
             Self::ResolveAction(command) => {
-                if command.body.basis.trim().is_empty() || command.body.basis.len() > 4_096 {
+                if !ResolutionAnnotation::is_valid_basis(&command.body.basis) {
                     return Err(ApiError::invalid_request("resolution basis is invalid"));
                 }
             }
@@ -2716,7 +2786,7 @@ where
         let parsed_key = validate_idempotency_key(idempotency_key)?;
         let request_json = serde_json::to_value(&body)
             .map_err(|_| ApiError::new(ErrorCode::Internal, "request canonicalization failed"))?;
-        let request_hash = CanonicalRequestHash::from_json(&request_json);
+        let request_hash = CanonicalRequestHash::from_session_create(&request_json);
         let now = Utc::now();
         let deadline = now
             .checked_add_signed(ChronoDuration::seconds(30))
@@ -2727,7 +2797,11 @@ where
             request_json,
             now,
             deadline,
-            serde_json::json!({}),
+            if let Some(selected) = body.backend_for_new_session() {
+                serde_json::json!({"backend": selected})
+            } else {
+                serde_json::json!({"backend_admitted": false})
+            },
         )
         .map_err(Self::map_coordination_error)?;
         let claim = ClaimCreateOperation::new(
@@ -2802,6 +2876,17 @@ where
                 }
             }
             let mutation = match snapshot.state() {
+                CreateOperationState::Accepted
+                    if snapshot.intent().policy_context().get("backend_admitted")
+                        == Some(&serde_json::Value::Bool(false)) =>
+                {
+                    OperationMutation::fail(CreateOperationError::new(
+                        "invalid_request",
+                        "requested session backend cannot provide the session options",
+                        false,
+                        serde_json::json!({}),
+                    ))
+                }
                 CreateOperationState::Accepted => {
                     OperationMutation::transition(CreateOperationState::Queued)
                 }
@@ -2911,10 +2996,7 @@ where
                 )
                 .map_err(Self::map_coordination_error);
         }
-        let body: SessionCreateRequest = serde_json::from_value(
-            snapshot.intent().canonical_request().clone(),
-        )
-        .map_err(|_| ApiError::new(ErrorCode::Internal, "stored create intent is invalid"))?;
+        let body = SessionCreateRequest::from_admitted_intent(snapshot.intent())?;
         let authority = CreateAuthority {
             tenant_id: snapshot.tenant_id().clone(),
             principal_id: snapshot.principal_id().clone(),
@@ -2976,7 +3058,17 @@ where
                     "dispatch lease renewer unavailable",
                 )
             })?;
-        let runtime_result = self.runtime.create_session(&authority, &dispatch, &body);
+        let runtime_result = match self.runtime.create_session(&authority, &dispatch, &body) {
+            RuntimeCreateResult::Succeeded(session)
+                if session.backend != body.backend.unwrap_or_default() =>
+            {
+                RuntimeCreateResult::OutcomeUnknown(ApiError::new(
+                    ErrorCode::PlacementMismatch,
+                    "session backend differs from its create intent",
+                ))
+            }
+            result => result,
+        };
         let _ = stop_sender.send(());
         let _ = renewer.join();
         let snapshot = self
@@ -3034,6 +3126,7 @@ where
                     "id": session.id,
                     "lifecycle": lifecycle,
                     "incarnation": session.incarnation,
+                    "backend": session.backend,
                     "requested_isolation": requested_isolation,
                     "effective_isolation": effective_isolation,
                     "metadata": session.metadata,
@@ -3227,6 +3320,19 @@ where
                     ));
                 }
             };
+            let backend = object
+                .get("backend")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| ApiError::new(ErrorCode::Internal, "stored backend is invalid"))?
+                .unwrap_or(browserd_core::SessionBackend::Chromium);
+            let admitted = SessionCreateRequest::from_admitted_intent(snapshot.intent())?;
+            if backend != admitted.backend.unwrap_or_default() {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "stored session result contradicts backend admission",
+                ));
+            }
             let requested_isolation = match object
                 .get("requested_isolation")
                 .and_then(serde_json::Value::as_str)
@@ -3274,6 +3380,7 @@ where
                     })
                 })?;
             Some(SessionResource {
+                backend,
                 id: stored_id,
                 lifecycle,
                 incarnation,
@@ -3680,6 +3787,10 @@ impl InMemoryApiService {
         let (operation, dispatch, created) =
             self.claim_session_creation(tenant_id, &request, idempotency_key, now)?;
         if created {
+            let mut request = request;
+            if request.backend_for_new_session() == Some(browserd_core::SessionBackend::Kitesurf) {
+                request.backend = Some(browserd_core::SessionBackend::Kitesurf);
+            }
             operation
                 .begin_reservation()
                 .map_err(|_| ApiError::new(ErrorCode::Internal, "operation reservation failed"))?;
@@ -3687,7 +3798,7 @@ impl InMemoryApiService {
                 .commit_creation()
                 .map_err(|_| ApiError::new(ErrorCode::Internal, "operation commit failed"))?;
             match create(&dispatch, &request) {
-                Ok(session) => {
+                Ok(session) if session.backend == request.backend.unwrap_or_default() => {
                     self.operation_sessions
                         .lock()
                         .map_err(|_| {
@@ -3700,6 +3811,12 @@ impl InMemoryApiService {
                     operation.succeed().map_err(|_| {
                         ApiError::new(ErrorCode::Internal, "operation completion failed")
                     })?;
+                }
+                Ok(_) => {
+                    return Err(ApiError::new(
+                        ErrorCode::PlacementMismatch,
+                        "created session backend differs from its admission; outcome uncertain",
+                    ));
                 }
                 Err(_) => {
                     operation.fail().map_err(|_| {
@@ -3722,7 +3839,7 @@ impl InMemoryApiService {
         let parsed_key = validate_idempotency_key(idempotency_key)?;
         let request_json = serde_json::to_value(request)
             .map_err(|_| ApiError::new(ErrorCode::Internal, "request canonicalization failed"))?;
-        let request_hash = CanonicalRequestHash::from_json(&request_json);
+        let request_hash = CanonicalRequestHash::from_session_create(&request_json);
         let _coordination = self
             .create_coordination
             .lock()
@@ -3745,7 +3862,8 @@ impl InMemoryApiService {
                 }
             })?;
         let operation_id = claim.operation_id().clone();
-        let created = matches!(&claim, IdempotencyClaim::Created(_));
+        let created = matches!(&claim, IdempotencyClaim::Created(_))
+            && request.backend_for_new_session().is_some();
         let operation = match claim {
             IdempotencyClaim::Created(_) => {
                 let operation = Arc::new(CreateSessionOperation::new(
@@ -3756,6 +3874,11 @@ impl InMemoryApiService {
                 operation
                     .enqueue()
                     .map_err(|_| ApiError::new(ErrorCode::Internal, "operation enqueue failed"))?;
+                if !created {
+                    operation.fail().map_err(|_| {
+                        ApiError::new(ErrorCode::Internal, "backend rejection recording failed")
+                    })?;
+                }
                 self.operations
                     .lock()
                     .map_err(|_| {

@@ -25,7 +25,7 @@ use crate::{
     APPROVED_DISPATCH_AUTHORIZATION_REJECTED, APPROVED_DISPATCH_AUTHORIZING,
     APPROVED_DISPATCH_DRIVER_PENDING, APPROVED_DISPATCH_INSPECTING,
     APPROVED_DISPATCH_RETURNED_UNCERTAIN, APPROVED_DISPATCH_STARTED, APPROVED_DISPATCH_STOPPED,
-    ActionExecutionResult, ActionStatus, ChromiumDriver, SandboxClient, SessionExecution,
+    ActionExecutionResult, ActionStatus, BrowserDriver, SandboxClient, SessionExecution,
     SessionExecutor, SessionLifecycle, WorkerActionCommand, WorkerControlPlane, validate_fence,
 };
 
@@ -503,7 +503,7 @@ fn read_bounded(
     Ok(bytes)
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_secret_fill(
         &self,
