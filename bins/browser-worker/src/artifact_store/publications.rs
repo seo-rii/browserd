@@ -1530,7 +1530,9 @@ mod admission_tests {
     fn legacy_clean_only_journal_stays_hidden_charged_and_expires_without_scanner_or_fake_publication()
      {
         let (root, runtime, original, _) = fixture();
-        let config = original.shared.config.clone();
+        let mut config = original.shared.config.clone();
+        // This compatibility fixture writes and syncs real files before testing recovery.
+        config.operation_timeout = Duration::from_secs(5);
         drop(original);
         let clock = Arc::new(Clock(std::sync::atomic::AtomicU64::new(1000)));
         let store = ProductionArtifactStore::open_with_retention(
