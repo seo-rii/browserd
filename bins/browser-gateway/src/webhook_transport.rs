@@ -26,7 +26,6 @@ pub const WEBHOOK_REPLAY_WINDOW_SECONDS: u64 = 300;
 const SEND_BUDGET: Duration = Duration::from_secs(5);
 const MAX_DNS_CANDIDATES: usize = 16;
 const MAX_BODY_BYTES: usize = 512 * 1024;
-const MAX_RESPONSE_BYTES: usize = 4096;
 
 #[async_trait]
 pub trait WebhookTransport: Send + Sync {
@@ -152,7 +151,7 @@ async fn post_signed(
     client: &reqwest::Client,
     request: PreparedWebhook,
 ) -> Result<u16, TransportError> {
-    let mut response = client
+    let response = client
         .post(&request.url)
         .header("content-type", "application/json")
         .header(WEBHOOK_TIMESTAMP_HEADER, &request.timestamp)
@@ -163,18 +162,9 @@ async fn post_signed(
         .send()
         .await
         .map_err(|_| TransportError::Unavailable)?;
-    // The status line is the receiver's answer. The reply body carries no meaning, so
-    // it is drained only up to the cap and its size or a read error never reclassifies
-    // an accepted delivery as a retry.
-    let status = response.status().as_u16();
-    let mut drained = 0_usize;
-    while drained <= MAX_RESPONSE_BYTES {
-        let Ok(Some(chunk)) = response.chunk().await else {
-            break;
-        };
-        drained = drained.saturating_add(chunk.len());
-    }
-    Ok(status)
+    // An acknowledged event may already have caused an effect at the receiver.
+    // Waiting for its body could time out and trigger a duplicate delivery.
+    Ok(response.status().as_u16())
 }
 
 pub struct ReqwestWebhookTransport {

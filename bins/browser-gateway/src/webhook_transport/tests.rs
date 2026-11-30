@@ -70,6 +70,7 @@ enum ReplyBody {
     Chunked(usize),
     /// Declares the length but closes the connection after the first KiB.
     Truncated(usize),
+    Stalled,
 }
 
 /// Answers one webhook request and yields the raw request bytes it received.
@@ -111,13 +112,18 @@ async fn local_receiver(status: u16, body: ReplyBody) -> (String, tokio::task::J
                 }
                 reply.extend(b"0\r\n\r\n");
             }
+            ReplyBody::Stalled => reply.extend(b"content-length: 1\r\n\r\n"),
             ReplyBody::Truncated(len) => {
                 reply.extend(format!("content-length: {len}\r\n\r\n").bytes());
                 reply.extend([b'x'; 1024]);
             }
         }
-        // The sender may stop reading once its cap is reached, so the tail is best effort.
+        // The client can close immediately after receiving the status.
         let _ = stream.write_all(&reply).await;
+        if matches!(body, ReplyBody::Stalled) {
+            // Keep the body pending until the client drops the connection.
+            let _ = stream.read(&mut buffer).await;
+        }
         let _ = stream.shutdown().await;
         String::from_utf8(received).unwrap()
     });
@@ -430,6 +436,11 @@ async fn the_status_line_alone_classifies_a_reply_whatever_its_body() {
             200,
             ReplyBody::Chunked(LARGE),
             WebhookAttemptOutcome::Delivered { status_code: 200 },
+        ),
+        (
+            202,
+            ReplyBody::Stalled,
+            WebhookAttemptOutcome::Delivered { status_code: 202 },
         ),
         (
             202,
