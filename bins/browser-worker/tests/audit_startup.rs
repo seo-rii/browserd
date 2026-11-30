@@ -183,6 +183,7 @@ fn production_requires_control_journal_before_epoch_mutation() -> Result<(), Box
 fn kitesurf_only_reaches_egress_configuration_without_sandbox_or_chromium()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("actions"))?;
     let output = startup(dir.path())
         .env("BROWSERD_WORKER_BACKENDS", "kitesurf")
         .env_remove("BROWSERD_SANDBOX_SOCKET")
@@ -195,8 +196,10 @@ fn kitesurf_only_reaches_egress_configuration_without_sandbox_or_chromium()
         )
         .output()?;
     assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
     assert!(
-        String::from_utf8(output.stderr)?.contains("BROWSERD_EGRESS_POLICY_PROFILE is required")
+        stderr.contains("BROWSERD_EGRESS_POLICY_PROFILE is required"),
+        "{stderr}"
     );
     Ok(())
 }
