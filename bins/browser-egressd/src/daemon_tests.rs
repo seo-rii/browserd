@@ -977,15 +977,25 @@ fn configured_idle_timeout_is_the_data_plane_relay_idle_timeout() {
         )
         .expect("daemon limits are valid");
 
+        let relay = DataPlaneLimits {
+            header_timeout: Duration::from_secs(3),
+            ..DataPlaneLimits::default()
+        };
         assert_eq!(
-            limits.data_plane_limits(),
+            limits.data_plane_limits(relay),
             DataPlaneLimits {
                 idle_timeout: idle,
-                ..DataPlaneLimits::default()
+                ..relay
             }
         );
-        EgressDaemon::new(epoch(), limits.clone()).expect("derived data plane limits are valid");
-        EgressDaemon::with_runtime_safety(epoch(), limits, Arc::new(RuntimeSafetyCache::new()))
+        EgressDaemon::new(epoch(), limits.clone(), relay)
             .expect("derived data plane limits are valid");
+        EgressDaemon::with_runtime_safety(
+            epoch(),
+            limits,
+            relay,
+            Arc::new(RuntimeSafetyCache::new()),
+        )
+        .expect("derived data plane limits are valid");
     }
 }

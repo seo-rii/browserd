@@ -75,10 +75,10 @@ impl DaemonLimits {
     /// is released only when its relay closes, so the idle relay close is what
     /// enforces that timeout.
     #[must_use]
-    pub(crate) fn data_plane_limits(&self) -> DataPlaneLimits {
+    pub(crate) fn data_plane_limits(&self, relay: DataPlaneLimits) -> DataPlaneLimits {
         DataPlaneLimits {
             idle_timeout: self.quotas.idle_connection_timeout,
-            ..DataPlaneLimits::default()
+            ..relay
         }
     }
 }
@@ -306,6 +306,7 @@ impl EgressDaemon {
     pub fn new(
         daemon_epoch: DaemonEpoch,
         limits: DaemonLimits,
+        data_plane_limits: DataPlaneLimits,
     ) -> Result<Self, DaemonControlError> {
         let routes = RouteRegistry::with_limits(
             limits.max_lease,
@@ -315,7 +316,7 @@ impl EgressDaemon {
             routes.clone(),
             TokioResolver,
             TcpConnector,
-            limits.data_plane_limits(),
+            limits.data_plane_limits(data_plane_limits),
         )
         .map_err(|_| DaemonControlError::InvalidLimits)?;
         Ok(Self::with_registry_and_handler(
@@ -329,6 +330,7 @@ impl EgressDaemon {
     pub fn with_runtime_safety(
         daemon_epoch: DaemonEpoch,
         limits: DaemonLimits,
+        data_plane_limits: DataPlaneLimits,
         cache: Arc<browserd_core::RuntimeSafetyCache>,
     ) -> Result<Self, DaemonControlError> {
         let routes = RouteRegistry::with_limits(
@@ -340,7 +342,7 @@ impl EgressDaemon {
             routes.clone(),
             TokioResolver,
             TcpConnector,
-            limits.data_plane_limits(),
+            limits.data_plane_limits(data_plane_limits),
         )
         .map_err(|_| DaemonControlError::InvalidLimits)?;
         Ok(Self::with_registry_and_handler(
