@@ -199,8 +199,9 @@ def inventory(root: Path) -> dict[tuple[str, str], str]:
                 tier = "process"
             else:
                 tier = "fast"
-                # Live suites read their browser through shared helpers, so the name marks them.
-                if source.stem.startswith("live_") or re.search(r'env::var\("BROWSERD_[A-Z_]*TEST_[A-Z_]*"', source.read_text()):
+                # Worker Chromium suites may read the browser from a shared helper.
+                live_chromium = package == "browserd-worker" and source.stem.startswith("live_chromium_")
+                if live_chromium or re.search(r'env::var\("BROWSERD_[A-Z_]*TEST_[A-Z_]*"', source.read_text()):
                     raise GateError(f"classify new infrastructure-dependent suite: {package}/{source.stem}")
             result[target] = tier
     if not result:

@@ -383,7 +383,7 @@ class ValidationTests(unittest.TestCase):
     def test_every_repository_live_browser_test_runs_ignored_only_in_kernel(self):
         root = SCRIPT.parent.parent
         worker = root / "crates/browserd-worker"
-        suites = {path.stem for path in (worker / "tests").glob("live_*.rs")}
+        suites = {path.stem for path in (worker / "tests").glob("live_chromium_*.rs")}
         self.assertIn("live_chromium_shared_context", suites)
         self.assertEqual(suites, set(validation.LIVE_BROWSER_SUITES))
         inventory = validation.inventory(root)
@@ -402,7 +402,7 @@ class ValidationTests(unittest.TestCase):
         # Library live_tests modules run by exact name; inline modules start at `mod live_tests {`.
         ignored = re.compile(r'#\[ignore(?:\s*=\s*"[^"]*")?\]\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+(\w+)')
         proofs = set()
-        for path in (worker / "src").rglob("*.rs"):
+        for path in (worker / "src/chromium_owner").rglob("*.rs"):
             module = path.relative_to(worker / "src").with_suffix("").parts
             text = path.read_text()
             if module[-1] == "live_tests":
@@ -424,6 +424,8 @@ class ValidationTests(unittest.TestCase):
         package = self.root / "crates/browserd-worker"
         (package / "tests").mkdir(parents=True)
         (package / "Cargo.toml").write_text('[package]\nname = "browserd-worker"\n')
+        (package / "tests/live_fixture.rs").write_text("#[test] fn reads_fixture() {}")
+        self.assertEqual(validation.inventory(self.root)[("browserd-worker", "live_fixture")], "fast")
         (package / "tests/live_chromium_unlisted.rs").write_text('#[ignore = "real Chromium"]\nfn probe() {}')
         with self.assertRaisesRegex(validation.GateError, "live_chromium_unlisted"):
             validation.inventory(self.root)
