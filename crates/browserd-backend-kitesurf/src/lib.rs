@@ -46,6 +46,9 @@ pub struct FixtureReadGuard {
     pub generation: String,
     pub engine: String,
     pub profile: String,
+    /// English/UTC hosts predating localized sessions omit both fields.
+    pub locale: Option<String>,
+    pub timezone: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default, rename = "frameId")]

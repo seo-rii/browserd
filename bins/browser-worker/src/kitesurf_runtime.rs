@@ -126,6 +126,7 @@ impl KitesurfRuntime {
                         request.directory,
                         request.relay,
                         request.group,
+                        request.korean,
                     );
                     let _ = request.reply.send(result);
                 }
@@ -257,6 +258,7 @@ impl KitesurfRuntime {
             .map_err(|_| DependencyError::Unavailable)?;
         let (reply, result) = mpsc::sync_channel(1);
         if let Err(error) = self.launcher.try_send(Launch {
+            korean: options.locale == "ko-KR",
             directory,
             relay,
             reply,
@@ -305,6 +307,8 @@ impl KitesurfRuntime {
                 || guard.generation != "1"
                 || guard.lease_id != lease.scope.lease_id
                 || guard.url.as_deref() != Some("about:blank")
+                || guard.locale.as_deref().unwrap_or("en-US") != options.locale
+                || guard.timezone.as_deref().unwrap_or("UTC") != options.timezone
                 || guard.viewport_width != Some(options.viewport.width)
                 || guard.viewport_height != Some(options.viewport.height)
             {
@@ -369,6 +373,7 @@ async fn start_relay(
 }
 
 struct Launch {
+    korean: bool,
     group: Option<Group>,
     directory: tempfile::TempDir,
     relay: JoinHandle<()>,
@@ -390,8 +395,9 @@ impl EngineProcess {
         directory: tempfile::TempDir,
         relay: JoinHandle<()>,
         group: Option<Group>,
+        korean: bool,
     ) -> io::Result<Self> {
-        let result = Self::launch(executable, config, &directory, group.as_ref());
+        let result = Self::launch(executable, config, &directory, group.as_ref(), korean);
         match result {
             Ok((launcher, engine)) => Ok(Self {
                 group,
@@ -412,6 +418,7 @@ impl EngineProcess {
         config: &Path,
         directory: &tempfile::TempDir,
         group: Option<&Group>,
+        korean: bool,
     ) -> io::Result<(Child, OwnedFd)> {
         let (info, writer) = StdUnixStream::pair()?;
         info.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -452,6 +459,11 @@ impl EngineProcess {
                 command.args(["--ro-bind", libs, libs]);
             }
         }
+        if korean {
+            // libc uses the IANA zone file for local time; workerd uses ICU for Intl.
+            let zone = "/usr/share/zoneinfo/Asia/Seoul";
+            command.args(["--ro-bind", zone, zone]);
+        }
         command
             .args([
                 "--proc",
@@ -475,10 +487,10 @@ impl EngineProcess {
                 "/bundle",
                 "--setenv",
                 "TZ",
-                "UTC",
+                if korean { "Asia/Seoul" } else { "UTC" },
                 "--setenv",
-                "LANG",
-                "en_US.UTF-8",
+                "LC_ALL",
+                if korean { "ko_KR.UTF-8" } else { "en_US.UTF-8" },
                 "/workerd",
                 "serve",
                 "--experimental",

@@ -35,7 +35,7 @@ const CREATE_JSON: &str = r#"{
   "isolation":"shared_context",
   "workload_class_hint":"interactive",
   "viewport":{"width":1280,"height":720,"device_scale_factor":1},
-  "locale":"ko-KR",
+  "locale":"fr-FR",
   "timezone":"Asia/Seoul",
   "user_agent":null,
   "network_policy_id":"public-web-default",
@@ -1167,7 +1167,8 @@ fn stored_backend_is_fixed_and_legacy_intents_recover_as_chromium()
 -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::json;
 
-    let legacy: serde_json::Value = serde_json::from_str(CREATE_JSON)?;
+    let mut legacy: serde_json::Value = serde_json::from_str(CREATE_JSON)?;
+    legacy["locale"] = json!("ko-KR");
     let mut explicit = legacy.clone();
     explicit["backend"] = json!("chromium");
     let now = Utc::now();
@@ -1238,8 +1239,7 @@ fn compatible_implicit_session_pins_kitesurf_and_replays_without_a_second_dispat
     let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
     let key = Uuid::new_v4().to_string();
     let mut body = decode_session_create(CREATE_JSON)?;
-    body.locale = "en-US".into();
-    body.timezone = "UTC".into();
+    body.locale = "ko-KR".into();
     let submit = || {
         let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
         router

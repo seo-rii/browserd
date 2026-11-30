@@ -45,8 +45,10 @@ impl KitesurfSessionOptions<'_> {
             && (16..=2560).contains(&self.height)
             && u64::from(self.width) * u64::from(self.height) <= 2560 * 1440
             && self.device_scale_factor == 1
-            && self.locale == "en-US"
-            && self.timezone == "UTC"
+            && matches!(
+                (self.locale, self.timezone),
+                ("en-US", "UTC") | ("ko-KR", "Asia/Seoul")
+            )
             && self.user_agent.is_none()
             && self.checkpoint_ref.is_none()
             && self.feature_profile == "standard"

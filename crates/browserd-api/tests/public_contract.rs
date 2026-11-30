@@ -33,6 +33,7 @@ use jsonwebtoken::Algorithm;
 use uuid::{Uuid, Version};
 
 const CREATE_JSON: &str = r#"{
+  "backend":"chromium",
   "isolation":"shared_context",
   "workload_class_hint":"interactive",
   "viewport":{"width":1280,"height":720,"device_scale_factor":1},

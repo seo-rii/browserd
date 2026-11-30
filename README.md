@@ -9,8 +9,8 @@ The authoritative product and architecture contract is [SPEC.md](SPEC.md).
 ## Session backend selection
 
 New sessions use Kitesurf by default for the `standard` feature profile with
-`public-web-default` network policy, `public` network class, `en-US` locale,
-`UTC` timezone, `auto_dismiss` dialogs and a device scale factor of 1.
+`public-web-default` network policy, `public` network class, either `en-US` with
+`UTC` or `ko-KR` with `Asia/Seoul`, `auto_dismiss` dialogs and a device scale factor of 1.
 The viewport can be 16 to 2560 CSS pixels per side, up to 3,686,400 pixels in
 total. A custom user agent, a checkpoint restore, `dedicated_worker` isolation
 or other settings outside this profile select Chromium when `backend` is omitted.
