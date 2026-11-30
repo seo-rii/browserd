@@ -43,6 +43,7 @@ fn fixture() -> Value {
 
 fn session() -> SessionResource {
     SessionResource {
+        backend: browserd_core::SessionBackend::Chromium,
         id: fixture()["ids"]["session"]
             .as_str()
             .expect("session ID")

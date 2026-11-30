@@ -51,6 +51,7 @@ use uuid::Uuid;
 const SUCCEEDED_RESULT_BODY: &[u8] = br#"{"title":"durable result body"}"#;
 
 const CREATE_JSON: &str = r#"{
+  "backend":"chromium",
   "isolation":"shared_context",
   "workload_class_hint":"interactive",
   "viewport":{"width":1280,"height":720,"device_scale_factor":1},
@@ -211,6 +212,7 @@ impl GatewayWorkerClient for ActionWorker {
             return Err(WorkerRpcError::Protocol);
         }
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session_id.clone(),

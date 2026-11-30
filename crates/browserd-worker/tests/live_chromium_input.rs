@@ -201,6 +201,7 @@ async fn live_owner_oopif_children_are_not_exposed_as_top_document_handles() {
         ),
     );
     let live = LiveChromium::start_with_options(WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1440,

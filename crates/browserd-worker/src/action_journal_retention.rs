@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     /// Read original terminal proof through the current authenticated serving incarnation.
     /// A missing pool or failed projection is unavailable evidence, never an unsupported origin.
     #[allow(clippy::too_many_arguments)]

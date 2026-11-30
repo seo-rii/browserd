@@ -24,6 +24,7 @@ pub mod evaluate_policy;
 mod file_attachments;
 #[cfg(test)]
 mod file_attachments_tests;
+pub mod generated_capture;
 mod notifications;
 mod production_sandbox;
 mod rpc;
@@ -151,7 +152,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use browserd_core::ApprovalId;
+pub use browserd_core::{ApprovalId, EngineInstance};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerError {
@@ -212,6 +213,7 @@ pub enum DependencyError {
 /// The actual placement returned by the trusted context factory, fixed for this session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreatedSessionContext {
+    pub backend: browserd_core::SessionBackend,
     pub primary_page_id: PageId,
     pub effective_isolation: WorkerIsolationProfile,
 }
@@ -306,7 +308,13 @@ enum ApprovalAdmissionClockError {
     PlacementOwnershipInvalid(SessionTime),
 }
 
-pub trait ChromiumDriver: Send + Sync + 'static {
+/// Compatibility name for existing Chromium drivers and callers.
+pub use BrowserDriver as ChromiumDriver;
+
+/// The browser effects available to the fenced worker control plane.
+/// Implementations provide the effects for the session assigned by the factory and must
+/// honor the authorization, cancellation, and outcome contracts on each operation.
+pub trait BrowserDriver: Send + Sync + 'static {
     #[allow(clippy::too_many_arguments)]
     fn inspect_typed_approval_until(
         &self,
@@ -598,7 +606,9 @@ pub trait ChromiumDriver: Send + Sync + 'static {
         requested: WorkerIsolationProfile,
     ) -> Result<CreatedSessionContext, DependencyError> {
         let effective_isolation = self.effective_isolation();
-        if !requested.satisfied_by(effective_isolation) {
+        if !requested.satisfied_by(effective_isolation)
+            || options.and_then(|o| o.backend) == Some(browserd_core::SessionBackend::Kitesurf)
+        {
             return Err(DependencyError::Rejected);
         }
         let primary_page_id = match options {
@@ -608,6 +618,7 @@ pub trait ChromiumDriver: Send + Sync + 'static {
             None => self.create_context_owned(tenant_id, session_id, fence)?,
         };
         Ok(CreatedSessionContext {
+            backend: browserd_core::SessionBackend::Chromium,
             primary_page_id,
             effective_isolation,
         })
@@ -1119,6 +1130,7 @@ pub struct CreateSessionCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateSessionOutcome {
+    pub backend: browserd_core::SessionBackend,
     pub operation_id: OperationId,
     pub session_id: SessionId,
     pub primary_page_id: PageId,
@@ -1817,6 +1829,7 @@ type ActionIdempotencyRecord = (
 );
 
 struct SessionState {
+    backend: browserd_core::SessionBackend,
     tenant_id: TenantId,
     effective_isolation: WorkerIsolationProfile,
     /// Effective feature profile fixed at session creation from the trusted create options.
@@ -1958,7 +1971,7 @@ pub struct WorkerControlPlane<D, S> {
     session_event_journal: Option<Arc<SessionEventJournal>>,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
+impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     #[must_use]
     pub fn new(config: WorkerConfig, driver: Arc<D>, sandbox: Arc<S>) -> Self {
         Self::new_with_emergency_policy(
@@ -2642,7 +2655,11 @@ impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                     };
                 }
             };
-            if !requested.satisfied_by(context.effective_isolation)
+            if options
+                .and_then(|options| options.backend)
+                .unwrap_or_default()
+                != context.backend
+                || !requested.satisfied_by(context.effective_isolation)
                 || self
                     .runtime_verify_create(&command.tenant_id, options, context.effective_isolation)
                     .is_err()
@@ -2746,6 +2763,7 @@ impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             let executor = Arc::new(SessionExecutor {
                 viewer: Mutex::new(None),
                 state: Mutex::new(SessionState {
+                    backend: context.backend,
                     tenant_id: command.tenant_id,
                     effective_isolation,
                     feature_profile,
@@ -2777,6 +2795,7 @@ impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             });
             Ok((
                 CreateSessionOutcome {
+                    backend: context.backend,
                     operation_id: operation_id.clone(),
                     session_id,
                     primary_page_id,
@@ -4746,7 +4765,7 @@ impl<D: ChromiumDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         now: SessionTime,
     ) -> Result<WorkerActionSnapshot, WorkerError> {
         self.authorize(peer)?;
-        if basis.trim().is_empty() || basis.len() > 4_096 {
+        if !ResolutionAnnotation::is_valid_basis(basis) {
             return Err(WorkerError::InvalidActionTransition);
         }
         let executor = self.session(session_id)?;
@@ -6063,7 +6082,7 @@ struct WorkerCleanup<'a, D, S> {
     fence: &'a OwnershipFence,
 }
 
-impl<D: ChromiumDriver, S: SandboxClient> CleanupBackend for WorkerCleanup<'_, D, S> {
+impl<D: BrowserDriver, S: SandboxClient> CleanupBackend for WorkerCleanup<'_, D, S> {
     fn run_stage(
         &mut self,
         stage: CleanupStage,
@@ -6457,7 +6476,7 @@ impl DurableWorkerEpoch {
 #[derive(Default)]
 pub struct UnavailableChromiumDriver;
 
-impl ChromiumDriver for UnavailableChromiumDriver {
+impl BrowserDriver for UnavailableChromiumDriver {
     fn qualify(&self) -> Result<(), DependencyError> {
         Err(DependencyError::Unavailable)
     }
@@ -6568,7 +6587,7 @@ mod tests {
     #[derive(Default)]
     struct DecisionDriver;
 
-    impl ChromiumDriver for DecisionDriver {
+    impl BrowserDriver for DecisionDriver {
         fn qualify(&self) -> Result<(), DependencyError> {
             Ok(())
         }

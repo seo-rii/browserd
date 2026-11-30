@@ -212,7 +212,15 @@ fn force_dedicated_new_admission_charges_actual_profile_without_rewriting_client
     assert_eq!(fixture.peers[1].commits.load(Ordering::SeqCst), 1);
     let rows = fixture.peers[1].rows.lock().unwrap();
     let token = &rows.values().next().unwrap().token;
-    assert_eq!(token.request.request.canonical_request_hash, hash);
+    let mut expected_dispatch = shared_body();
+    expected_dispatch.backend = Some(browserd_core::SessionBackend::Kitesurf);
+    let dispatch_hash = CanonicalRequestHash::from_session_create(
+        &serde_json::to_value(expected_dispatch).unwrap(),
+    );
+    assert_eq!(
+        &token.request.request.canonical_request_hash,
+        dispatch_hash.as_bytes()
+    );
     assert_eq!(token.request.profile_digest, DEDICATED_PROFILE);
     assert_eq!(token.request.resources, vector(3));
     assert_eq!(

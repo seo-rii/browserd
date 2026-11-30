@@ -198,6 +198,7 @@ async fn production_runtime_serves_the_real_control_plane_and_drains_owned_shard
     )
     .expect("current Unix time should fit in u64");
     let options = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1_280,

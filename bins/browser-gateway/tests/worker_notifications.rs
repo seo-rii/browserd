@@ -113,6 +113,7 @@ impl GatewayWorkerClient for Worker {
         match request {
             WorkerRpcRequest::CapacityStatus { .. } => {
                 Ok(WorkerRpcResponse::Capacity(WorkerCapacityReceipt {
+                    only_backend: None,
                     worker_id: self.id.clone(),
                     worker_epoch: 7,
                     worker_boot_nonce: self.boot.clone(),
