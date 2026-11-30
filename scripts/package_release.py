@@ -294,7 +294,7 @@ def collect_payload(binary_dir: Path, wheel: Path, chromium: Path, epoch: int) -
                 and parts[0] not in DEPLOY_REPOSITORY_ONLY):
             relative = path.relative_to(ROOT).as_posix()
             safe_name(relative)
-            if "/".join(parts) not in DEPLOY_RUNTIME and not (parts[:-1] == ("systemd",) and path.suffix == ".service"):
+            if "/".join(parts) not in DEPLOY_RUNTIME and parts != ("systemd", "kitesurf-only", "browser-worker.service") and not (parts[:-1] == ("systemd",) and path.suffix == ".service"):
                 raise PackageError(f"unexpected deployment input: {relative}")
             value = read_input(path)
             if path.name == ".env.example":

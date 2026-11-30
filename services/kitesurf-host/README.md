@@ -26,6 +26,12 @@ Pass the output directory to `scripts/package_release.py --kitesurf-runtime "$KI
 
 Each session runs workerd inside a network namespace created by bubblewrap. The worker requires Linux user namespaces and `/usr/bin/bwrap`. The browser-worker systemd unit delegates the cgroup v2 CPU, memory and PID controllers. With another service manager, set `BROWSERD_KITESURF_CGROUP_ROOT` to a writable subtree with those controllers delegated. The worker applies the configured browserd sandbox limits to each session process. It mounts `host/` read-only as `/bundle` and starts workerd there. CDP and the private egress broker use Unix sockets. The engine reads its static assets locally and sends origin traffic through the session's private policy binding. See the [broker setup and protocol](private-policy.md).
 
+### Kitesurf-only workers
+
+Set `BROWSERD_WORKER_BACKENDS=kitesurf` in the worker environment. The default `mixed` mode serves both engines. For systemd, install `deploy/systemd/kitesurf-only/browser-worker.service` as `browser-worker.service` in place of the mixed unit. It uses the same state and socket paths and depends directly on `browser-egressd`. Keep the ordinary worker cgroup, journal, Redis safety and egress configuration. Chromium files, the Chromium shared-context policy and sandboxd are unnecessary on this host.
+
+In a fleet, set `version` to 2 in this worker's admission policy and use `{"backend":"kitesurf","engine_revision":"615b974a367b8a1751893c2e569330a447c84f97"}` for `artifact_identity`. Configure its egress digest, capacity and budgets as usual. Its capacity receipt advertises Kitesurf and its sessions use dedicated processes. A direct single-worker gateway must send only Kitesurf sessions to this worker. Use a mixed worker for Chromium requests.
+
 ## Local fixtures
 
 From this directory, run the workerd hook and private RPC contract test.

@@ -321,7 +321,8 @@ class PackageTests(unittest.TestCase):
         units = sorted((repo / "deploy/systemd").glob("*.service"))
         self.assertEqual({name for name in entries if name.startswith("deploy/")},
                          {"deploy/" + name for name in release.DEPLOY_RUNTIME}
-                         | {"deploy/systemd/" + unit.name for unit in units})
+                         | {"deploy/systemd/" + unit.name for unit in units}
+                         | {"deploy/systemd/kitesurf-only/browser-worker.service"})
         runbook = (SCRIPT.parents[1] / "README.md").read_text()
         runbook = runbook.split("## Single-host operating procedure", 1)[1].split("\n## ", 1)[0]
         required = set(re.findall(r"\bdeploy/[\w.-]+(?:/[\w.-]+)*", runbook))

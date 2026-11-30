@@ -12,7 +12,7 @@ mod production_runtime;
 mod production_shard_factory;
 mod session_shard_router;
 mod shared_context_qualification;
-pub use fleet_worker_policy::load_worker_admission_policy;
+pub use fleet_worker_policy::{load_kitesurf_admission_policy, load_worker_admission_policy};
 pub use shared_context_qualification::{
     SharedContextPlacementConfig, SharedContextPlacementPolicy, SharedContextPolicyError,
     TenantShardReusePolicy, load_shared_context_policy,
@@ -34,6 +34,7 @@ pub use session_shard_router::{
     SessionShardLifecycle, SessionShardRouter,
 };
 mod artifact_store;
+mod kitesurf_factory;
 mod kitesurf_read_fixture;
 mod kitesurf_runtime;
 pub use artifact_scanner::{
@@ -43,5 +44,6 @@ pub use artifact_store::{
     ArtifactMaintenanceReport, ArtifactQuarantineConfig, ArtifactRetentionConfig,
     ArtifactStoreConfig, ProductionArtifactStore,
 };
+pub use kitesurf_factory::KitesurfSessionShardFactory;
 pub use kitesurf_read_fixture::KitesurfReadFixtureFactory;
 pub use kitesurf_runtime::{KitesurfCredential, KitesurfRuntime};
