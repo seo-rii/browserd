@@ -10,8 +10,9 @@ use std::time::Duration;
 use browser_worker::{
     ArtifactQuarantineConfig, ArtifactRetentionConfig, ArtifactScanner, ArtifactStoreConfig,
     ClamAvFreshnessPolicy, LifecycleBounds, ProductionArtifactStore, ProductionSessionShardConfig,
-    ProductionSessionShardFactory, ProductionWorkerRuntime, SessionShardRouter, UnixClamAvScanner,
-    load_shared_context_policy, load_worker_admission_policy,
+    ProductionSessionShardFactory, ProductionWorkerRuntime, SessionShardFactory,
+    SessionShardRouter, UnixClamAvScanner, load_shared_context_policy,
+    load_worker_admission_policy,
 };
 use browserd_chromium::CompatibilityArtifact;
 use browserd_core::WorkerId;
@@ -47,6 +48,91 @@ fn main() -> ExitCode {
     }
 }
 
+fn open_kitesurf_runtime() -> Result<browser_worker::KitesurfRuntime, String> {
+    let workerd = env::var_os("BROWSERD_KITESURF_WORKERD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/browserd/kitesurf/workerd"));
+    let config = env::var_os("BROWSERD_KITESURF_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/browserd/kitesurf/host/runtime.capnp"));
+    let broker = if let Some(value) = env::var_os("BROWSERD_KITESURF_BROKER")
+        .or_else(|| env::var_os("BROWSER_EGRESS_CONTROL_BIND"))
+    {
+        value
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or("invalid Kitesurf broker socket address")?
+    } else {
+        let address = env::var("BROWSERD_EGRESS_CONTROL_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9081".into());
+        let url = url::Url::parse(&address).map_err(|_| "invalid native egress control URL")?;
+        if url.scheme() != "http"
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("invalid native egress control URL".into());
+        }
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+            _ => return Err("native egress control URL requires a loopback IP".into()),
+        };
+        SocketAddr::new(
+            ip,
+            url.port_or_known_default()
+                .ok_or("missing egress control port")?,
+        )
+    };
+    let token_path = env::var_os("BROWSERD_KITESURF_TOKEN_FILE").map(PathBuf::from);
+    let secret;
+    let credential = match token_path.as_deref() {
+        Some(file) => browser_worker::KitesurfCredential::File(file),
+        None => {
+            secret = env::var("BROWSERD_EGRESS_WORKER_TOKEN").map_err(
+                |_| "configure BROWSERD_EGRESS_WORKER_TOKEN or BROWSERD_KITESURF_TOKEN_FILE",
+            )?;
+            browser_worker::KitesurfCredential::Bearer(&secret)
+        }
+    };
+    let runtime = browser_worker::KitesurfRuntime::new(&workerd, &config, broker, credential)
+        .map_err(|err| {
+            format!(
+                "Kitesurf runtime unavailable (workerd {}, bundle {}): {err}",
+                workerd.display(),
+                config.display()
+            )
+        })?;
+    let cgroup=env::var_os("BROWSERD_KITESURF_CGROUP_ROOT").map(PathBuf::from)
+        .ok_or("provide a delegated BROWSERD_KITESURF_CGROUP_ROOT or start the browser-worker systemd unit")?;
+    fn limit<T: std::str::FromStr>(name: &str) -> Result<T, String> {
+        env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("invalid or missing {name}"))
+    }
+    let limits = browserd_sandbox::CgroupLimits::new(
+        limit("BROWSERD_SANDBOX_MEMORY_MAX_BYTES")?,
+        limit("BROWSERD_SANDBOX_MEMORY_HIGH_BYTES")?,
+        limit("BROWSERD_SANDBOX_PIDS_MAX")?,
+        limit("BROWSERD_SANDBOX_CPU_QUOTA")?,
+        limit("BROWSERD_SANDBOX_CPU_PERIOD")?,
+    )
+    .map_err(|_| "invalid Kitesurf process resource limits")?;
+    runtime
+        .with_resource_limits(&cgroup, limits)
+        .map_err(|e| format!("Kitesurf cgroup delegation unavailable: {e}"))
+}
+
+struct ChromiumWorker {
+    identity: browserd_chromium::ChromiumArtifactIdentity,
+    native_profiles: browserd_chromium::VerifiedNativeProfileCatalog,
+    sandbox_epoch: u64,
+    sandbox: Arc<SandboxRpcClient>,
+}
+
 fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     let worker_id = env::var("BROWSERD_WORKER_ID")
         .map_err(|_| "BROWSERD_WORKER_ID is required".to_owned())
@@ -78,23 +164,17 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
             return Err("worker RPC endpoint must be unix".to_owned());
         }
     };
-    let sandbox_socket = env::var_os("BROWSERD_SANDBOX_SOCKET")
-        .map(PathBuf::from)
-        .ok_or_else(|| "BROWSERD_SANDBOX_SOCKET is required".to_owned())?;
-    if !sandbox_socket.is_absolute() || sandbox_socket.as_os_str().is_empty() {
-        return Err("BROWSERD_SANDBOX_SOCKET must be absolute".to_owned());
-    }
-    let sandbox_uid = env::var("BROWSERD_SANDBOX_EXPECTED_SERVER_UID")
-        .map_err(|_| "BROWSERD_SANDBOX_EXPECTED_SERVER_UID is required".to_owned())?
-        .parse::<u32>()
-        .map_err(|_| "BROWSERD_SANDBOX_EXPECTED_SERVER_UID is invalid".to_owned())?;
-    let sandbox_epoch = env::var("BROWSERD_SANDBOXD_EPOCH")
-        .map_err(|_| "BROWSERD_SANDBOXD_EPOCH is required".to_owned())?
-        .parse::<u64>()
-        .map_err(|_| "BROWSERD_SANDBOXD_EPOCH is invalid".to_owned())?;
-    if sandbox_epoch == 0 {
-        return Err("BROWSERD_SANDBOXD_EPOCH is invalid".to_owned());
-    }
+    let kitesurf_only = match env::var("BROWSERD_WORKER_BACKENDS") {
+        Err(env::VarError::NotPresent) => false,
+        Ok(value) if value == "mixed" => false,
+        Ok(value) if value == "kitesurf" => true,
+        _ => return Err("BROWSERD_WORKER_BACKENDS must be mixed or kitesurf".into()),
+    };
+    let sandbox = if kitesurf_only {
+        None
+    } else {
+        Some(open_sandbox()?)
+    };
     let audit_wal_path = env::var_os("BROWSERD_AUDIT_WAL_FILE")
         .map(PathBuf::from)
         .ok_or_else(|| "BROWSERD_AUDIT_WAL_FILE is required".to_owned())?;
@@ -154,13 +234,25 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     if !control_event_path.is_absolute() {
         return Err("BROWSERD_CONTROL_EVENT_JOURNAL_FILE must be absolute".to_owned());
     }
-    let artifact_root = env::var_os("BROWSERD_CHROMIUM_ARTIFACT_ROOT")
-        .map(PathBuf::from)
-        .ok_or_else(|| "BROWSERD_CHROMIUM_ARTIFACT_ROOT is required".to_owned())?;
-    let chromium_artifact = load_compatibility_artifact(&artifact_root)?;
-    let native_profiles =
-        browserd_chromium::VerifiedNativeProfileCatalog::load(&artifact_root, &chromium_artifact)
-            .map_err(|_| "Chromium native process profile catalog is invalid".to_owned())?;
+    let chromium = if let Some((epoch, sandbox)) = sandbox {
+        let artifact_root = env::var_os("BROWSERD_CHROMIUM_ARTIFACT_ROOT")
+            .map(PathBuf::from)
+            .ok_or_else(|| "BROWSERD_CHROMIUM_ARTIFACT_ROOT is required".to_owned())?;
+        let chromium_artifact = load_compatibility_artifact(&artifact_root)?;
+        let native_profiles = browserd_chromium::VerifiedNativeProfileCatalog::load(
+            &artifact_root,
+            &chromium_artifact,
+        )
+        .map_err(|_| "Chromium native process profile catalog is invalid".to_owned())?;
+        Some(ChromiumWorker {
+            identity: chromium_artifact.identity,
+            native_profiles,
+            sandbox_epoch: epoch,
+            sandbox,
+        })
+    } else {
+        None
+    };
     let egress_profile = env::var("BROWSERD_EGRESS_POLICY_PROFILE")
         .map_err(|_| "BROWSERD_EGRESS_POLICY_PROFILE is required".to_owned())?;
     let egress_digest = env::var("BROWSERD_EGRESS_POLICY_DIGEST")
@@ -176,16 +268,6 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     let process_uid = fs::metadata("/proc/self")
         .map_err(|_| "process credentials unavailable".to_owned())?
         .uid();
-    let sandbox = Arc::new(
-        SandboxRpcClient::new(
-            sandbox_socket,
-            MAX_SANDBOX_RPC_FRAME_BYTES,
-            Duration::from_secs(5),
-            sandbox_uid,
-            sandbox_epoch,
-        )
-        .map_err(|_| "sandbox RPC configuration is invalid".to_owned())?,
-    );
     let rpc_config = WorkerRpcConfig::new(
         worker_socket,
         MAX_WORKER_RPC_FRAME_BYTES,
@@ -275,18 +357,25 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
         .bind_worker(&worker_id)
         .map_err(|_| "session event journal belongs to another worker".to_owned())?;
     let shared_policy_path = env::var_os("BROWSERD_SHARED_CONTEXT_POLICY_FILE").map(PathBuf::from);
-    let shared_policy =
-        load_shared_context_policy(shared_policy_path.as_deref(), &chromium_artifact.identity)
-            .map_err(|_| "shared context policy could not be loaded".to_owned())?;
+    let shared_policy = match (&chromium, shared_policy_path.as_deref()) {
+        (Some(ChromiumWorker { identity, .. }), path) => load_shared_context_policy(path, identity)
+            .map_err(|_| "shared context policy could not be loaded".to_owned())?,
+        (None, Some(_)) => {
+            return Err(
+                "a Kitesurf-only worker cannot serve a Chromium shared-context policy".into(),
+            );
+        }
+        (None, None) => None,
+    };
     let admission_policy = env::var_os("BROWSERD_FLEET_WORKER_POLICY_FILE")
         .map(PathBuf::from)
-        .map(|path| {
-            load_worker_admission_policy(
-                &path,
-                &worker_id,
-                &chromium_artifact.identity,
-                &egress_policy,
-            )
+        .map(|path| match &chromium {
+            Some(ChromiumWorker { identity, .. }) => {
+                load_worker_admission_policy(&path, &worker_id, identity, &egress_policy)
+            }
+            None => {
+                browser_worker::load_kitesurf_admission_policy(&path, &worker_id, &egress_policy)
+            }
         })
         .transpose()?;
     let tenant_assignment = admission_policy
@@ -323,7 +412,9 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     );
     // Missing initial authority leaves admission unavailable while metadata RPC can bootstrap it.
     let _initial_safety = runtime.block_on(safety_observer.refresh());
-    let chromium_safety_digest = chromium_artifact.identity.binary_digest.to_string();
+    let chromium_safety_digest = chromium
+        .as_ref()
+        .map(|chromium| chromium.identity.binary_digest.to_string());
     let worker_epoch = DurableWorkerEpoch::increment(epoch_path)
         .map_err(|_| "durable worker epoch unavailable".to_owned())?;
     let ownership_ttl_secs = if admission_policy.is_some() { 60 } else { 15 };
@@ -355,35 +446,57 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
             .with_fleet_admission_policy(policy)
             .map_err(|_| "worker admission policy does not match capacity".to_owned())?;
     }
-    let mut shard_config = ProductionSessionShardConfig::new(
-        worker_id.clone(),
-        worker_epoch,
-        sandbox_epoch,
-        chromium_artifact.identity,
-        browserd_chromium::ChromiumConnectionConfig::default(),
-        egress_policy,
-        Duration::from_secs(30),
-    )
-    .map_err(|_| "production shard configuration is invalid".to_owned())?
-    .with_native_profiles(native_profiles)
-    .map_err(|_| "Chromium native process profile binding is invalid".to_owned())?
-    .with_browser_downloads(browser_downloads)
-    .with_privileged_evaluate(privileged_evaluate_enabled);
-    if let Some(assignment) = tenant_assignment {
-        shard_config = shard_config
-            .with_worker_tenant_assignment(assignment)
-            .map_err(|_| "worker tenant assignment does not match this worker".to_owned())?;
-    }
-    if let Some(policy) = shared_policy {
-        shard_config = shard_config
-            .with_shared_context_policy(policy)
-            .map_err(|_| "shared context policy does not match the Chromium artifact".to_owned())?;
-    }
-    let factory = Arc::new(
-        ProductionSessionShardFactory::new(shard_config, sandbox, runtime.handle().clone())
-            .map_err(|_| "production shard runtime is unsupported".to_owned())?
-            .with_runtime_safety(Arc::clone(&safety_cache)),
-    );
+    let kitesurf = open_kitesurf_runtime()?;
+    let factory: Arc<dyn SessionShardFactory> = match chromium {
+        Some(ChromiumWorker {
+            identity,
+            native_profiles,
+            sandbox_epoch,
+            sandbox,
+        }) => {
+            let mut shard_config = ProductionSessionShardConfig::new(
+                worker_id.clone(),
+                worker_epoch,
+                sandbox_epoch,
+                identity,
+                browserd_chromium::ChromiumConnectionConfig::default(),
+                egress_policy,
+                Duration::from_secs(30),
+            )
+            .map_err(|_| "production shard configuration is invalid".to_owned())?
+            .with_native_profiles(native_profiles)
+            .map_err(|_| "Chromium native process profile binding is invalid".to_owned())?
+            .with_browser_downloads(browser_downloads)
+            .with_privileged_evaluate(privileged_evaluate_enabled);
+            if let Some(assignment) = tenant_assignment {
+                shard_config = shard_config
+                    .with_worker_tenant_assignment(assignment)
+                    .map_err(|_| {
+                        "worker tenant assignment does not match this worker".to_owned()
+                    })?;
+            }
+            if let Some(policy) = shared_policy {
+                shard_config = shard_config
+                    .with_shared_context_policy(policy)
+                    .map_err(|_| {
+                        "shared context policy does not match the Chromium artifact".to_owned()
+                    })?;
+            }
+            let factory =
+                ProductionSessionShardFactory::new(shard_config, sandbox, runtime.handle().clone())
+                    .map_err(|_| "production shard runtime is unsupported".to_owned())?
+                    .with_runtime_safety(Arc::clone(&safety_cache));
+            Arc::new(factory.with_kitesurf(kitesurf))
+        }
+        None => Arc::new(browser_worker::KitesurfSessionShardFactory::new(
+            worker_id.clone(),
+            worker_epoch,
+            egress_policy,
+            Duration::from_secs(30),
+            runtime.handle().clone(),
+            kitesurf,
+        )),
+    };
     let router = Arc::new(
         SessionShardRouter::new(
             worker_id,
@@ -401,9 +514,12 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
             .with_action_approval_policy(action_approval_policy)
             .with_action_journal_pool(action_journal_pool)
             .with_control_event_journal(control_event_journal)
-            .with_session_event_journal(session_event_journal)
-            .with_runtime_safety_cache(Arc::clone(&safety_cache), chromium_safety_digest)
-            .map_err(|_| "runtime safety cache configuration invalid".to_owned())?;
+            .with_session_event_journal(session_event_journal);
+    worker = match chromium_safety_digest {
+        Some(digest) => worker.with_runtime_safety_cache(Arc::clone(&safety_cache), digest),
+        None => worker.with_runtime_safety_cache_without_chromium(Arc::clone(&safety_cache)),
+    }
+    .map_err(|_| "runtime safety cache configuration invalid".to_owned())?;
     if let Some(resolver) = secret_resolver {
         worker = worker.with_secret_resolver(resolver);
     }
@@ -457,6 +573,37 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
         signal.abort();
         result.map_err(|error| format!("production worker runtime failed: {error}"))
     })
+}
+
+fn open_sandbox() -> Result<(u64, Arc<SandboxRpcClient>), String> {
+    let sandbox_socket = env::var_os("BROWSERD_SANDBOX_SOCKET")
+        .map(PathBuf::from)
+        .ok_or_else(|| "BROWSERD_SANDBOX_SOCKET is required".to_owned())?;
+    if !sandbox_socket.is_absolute() || sandbox_socket.as_os_str().is_empty() {
+        return Err("BROWSERD_SANDBOX_SOCKET must be absolute".to_owned());
+    }
+    let sandbox_uid = env::var("BROWSERD_SANDBOX_EXPECTED_SERVER_UID")
+        .map_err(|_| "BROWSERD_SANDBOX_EXPECTED_SERVER_UID is required".to_owned())?
+        .parse::<u32>()
+        .map_err(|_| "BROWSERD_SANDBOX_EXPECTED_SERVER_UID is invalid".to_owned())?;
+    let sandbox_epoch = env::var("BROWSERD_SANDBOXD_EPOCH")
+        .map_err(|_| "BROWSERD_SANDBOXD_EPOCH is required".to_owned())?
+        .parse::<u64>()
+        .map_err(|_| "BROWSERD_SANDBOXD_EPOCH is invalid".to_owned())?;
+    if sandbox_epoch == 0 {
+        return Err("BROWSERD_SANDBOXD_EPOCH is invalid".to_owned());
+    }
+    let sandbox = Arc::new(
+        SandboxRpcClient::new(
+            sandbox_socket,
+            MAX_SANDBOX_RPC_FRAME_BYTES,
+            Duration::from_secs(5),
+            sandbox_uid,
+            sandbox_epoch,
+        )
+        .map_err(|_| "sandbox RPC configuration is invalid".to_owned())?,
+    );
+    Ok((sandbox_epoch, sandbox))
 }
 
 fn positive_env(name: &str) -> Result<u64, String> {

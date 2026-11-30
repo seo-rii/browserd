@@ -301,6 +301,7 @@ impl Fixture {
             .expect("download session");
         let expiring_session = block_downloads.then(|| {
             let options = WorkerSessionOptionsV1 {
+                backend: None,
                 workload_class_hint: "interactive".to_owned(),
                 viewport: WorkerViewport {
                     width: 640,
