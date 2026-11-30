@@ -35,7 +35,16 @@ from native_profile_artifact import NativeProfileArtifactError, validate_native_
 TIERS = validation.TIERS
 BINARIES = ("browser-egressd", "browser-sandboxd", "browser-worker", "browser-gateway", "browserd-launch-gate")
 ROOT = Path(__file__).resolve().parents[1]
-ALLOWED_ROOTS = {"bin", "chromium", "sdk", "viewer", "deploy", "qualification"}
+ALLOWED_ROOTS = {"bin", "chromium", "kitesurf", "sdk", "viewer", "deploy", "qualification"}
+# deploy/ files the single-host runbook and systemd units use from an extracted release.
+DEPLOY_RUNTIME = frozenset({".env.example", "next_epochs.py", "run-sandbox.sh", "run-worker.sh", "wait_ready.py"})
+# Repository-only qualification tooling and its tests. It needs scripts/, locally built probe
+# binaries or a Docker build context, none of which a release contains.
+DEPLOY_REPOSITORY_ONLY = frozenset({
+    "Dockerfile.kernel-probe-lab", "kernel-probe-approval.example.json", "kernel-probe-lab-entry.py",
+    "kernel-probe-lab.py", "kernel-probe-runtime-manifest.example.json", "kernel-probe-seccomp.py",
+    "prepare-kernel-probe-assets.py", "setup-validation-host.py", "tests",
+})
 
 
 class PackageError(Exception):
@@ -104,6 +113,42 @@ def chromium_entries(root: Path) -> tuple[dict, str]:
         return entries, digest
     except (validation.GateError, NativeProfileArtifactError, OSError, ValueError, KeyError, TypeError) as error:
         raise PackageError("Chromium compatibility manifest/files failed verification") from error
+
+
+def kitesurf_entries(root: Path, pin: dict) -> dict:
+    """Package the output layout produced by scripts/kitesurf/build-runtime.mjs."""
+    binary = read_input(root / "workerd")
+    if hashlib.sha256(binary).hexdigest() != pin["source_build"]["linux_x86_64_workerd_sha256"]:
+        raise PackageError("workerd does not match the pinned Kitesurf runtime")
+    entries = {"kitesurf/workerd": (binary, 0o555)}
+    for name in ("LICENSE", "NOTICE", "host/runtime.capnp", "host/policy-service.mjs", "host/engine-modules.capnp"):
+        entries["kitesurf/" + name] = (read_input(root / name), 0o444)
+    for name in ("runtime.capnp", "policy-service.mjs"):
+        if entries["kitesurf/host/" + name][0] != read_input(ROOT / "services/kitesurf-host" / name):
+            raise PackageError(f"Kitesurf {name} differs from this release")
+    module_config = entries["kitesurf/host/engine-modules.capnp"][0].decode()
+    if f'const revision :Text = "{pin["commit"]}";' not in module_config.splitlines():
+        raise PackageError("Kitesurf bundle revision differs from the pinned source")
+    modules = re.findall(r'\bembed "([^"]+)"', module_config)
+    if "modules/session.js" not in modules:
+        raise PackageError("Kitesurf bundle lacks the session entrypoint")
+    for module in modules:
+        if not re.fullmatch(r"modules/[A-Za-z0-9_.-]+", module):
+            raise PackageError("invalid Kitesurf module path")
+        safe_name("kitesurf/host/" + module)
+        entries["kitesurf/host/" + module] = (read_input(root / "host" / module), 0o444)
+    public = root / "host/public"
+    if not public.is_dir() or public.is_symlink():
+        raise PackageError("missing Kitesurf public assets directory")
+    for path in sorted(public.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        name = "kitesurf/" + path.relative_to(root).as_posix()
+        safe_name(name)
+        entries[name] = (read_input(path), 0o444)
+    if not any(name.startswith("kitesurf/host/public/") for name in entries):
+        raise PackageError("Kitesurf public assets directory is empty")
+    return entries
 
 
 def public_gate_report(report: dict) -> dict:
@@ -243,10 +288,13 @@ def collect_payload(binary_dir: Path, wheel: Path, chromium: Path, epoch: int) -
     for path in [ROOT / "viewer-web/index.html", ROOT / "viewer-web/styles.css", *sorted((ROOT / "viewer-web/src").glob("*.mjs"))]:
         entries["viewer/" + path.relative_to(ROOT / "viewer-web").as_posix()] = (read_input(path), 0o444)
     for path in sorted((ROOT / "deploy").rglob("*")):
-        if path.is_file():
+        parts = path.relative_to(ROOT / "deploy").parts
+        # Ignored bytecode caches and repository-only tooling stay out of the release.
+        if (path.is_file() and "__pycache__" not in parts and path.suffix != ".pyc"
+                and parts[0] not in DEPLOY_REPOSITORY_ONLY):
             relative = path.relative_to(ROOT).as_posix()
             safe_name(relative)
-            if path.name != ".env.example" and path.suffix not in {".service", ".sh", ".py"}:
+            if "/".join(parts) not in DEPLOY_RUNTIME and not (parts[:-1] == ("systemd",) and path.suffix == ".service"):
                 raise PackageError(f"unexpected deployment input: {relative}")
             value = read_input(path)
             if path.name == ".env.example":
@@ -268,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--binary-dir", type=Path)
     parser.add_argument("--python-wheel", type=Path, help="required with --binary-dir; must match current SDK source")
     parser.add_argument("--chromium-artifact-root", type=Path, required=True)
+    parser.add_argument("--kitesurf-runtime", type=Path, required=True, help="directory produced by scripts/kitesurf/build-runtime.mjs")
     parser.add_argument("--gate-report", action="append", type=Path, default=[])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dev-dirty", action="store_true")
@@ -280,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         epoch = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True).strip())
         # Verify the heavyweight external artifact before spending resources on a build.
         artifact_digest = validation.verify_artifact(args.chromium_artifact_root)
+        kitesurf_pin = json.loads(read_input(ROOT / "scripts/kitesurf/runtime.json"))
+        kitesurf = kitesurf_entries(args.kitesurf_runtime, kitesurf_pin)
         reports = []
         for path in args.gate_report:
             raw = read_input(path)
@@ -312,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             if wheel is None:
                 raise PackageError("--python-wheel is required with supplied binaries")
             entries, artifact_digest = collect_payload(binary_dir, wheel, args.chromium_artifact_root, epoch)
+            entries.update(kitesurf)
             state = qualification(reports, source, artifact_digest, args.build)
             if args.dev_dirty:
                 state["qualified"] = False
@@ -326,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest = {"schema_version": 1, "candidate": candidate, "source": source, "source_date_epoch": epoch,
                         "build": "locked-offline-local" if args.build else "operator-supplied-unverified",
                         "deployment": state, "chromium_manifest_sha256": artifact_digest,
+                        "kitesurf_revision": kitesurf_pin["commit"],
                         "files": [{"path": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "mode": oct(mode)} for name, (data, mode) in sorted(entries.items())]}
             entries["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n", 0o444)
             entries["SHA256SUMS"] = ("".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, (data, _mode) in sorted(entries.items())).encode(), 0o444)
