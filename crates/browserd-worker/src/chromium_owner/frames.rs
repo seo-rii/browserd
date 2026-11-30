@@ -571,6 +571,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         let (_, leaf) = chain.last().ok_or(OwnerActorError::Rejected)?;
         Ok(FrameGuard {
             scope: NodeFrameScope {
+                engine_instance: Arc::clone(&self.node_engine),
                 owner: NodeOwnerBinding {
                     tenant_id: top.route.tenant_id.clone(),
                     session_id: top.route.owner_session_id.clone(),

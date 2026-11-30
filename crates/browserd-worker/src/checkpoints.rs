@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use browserd_chromium::ChromiumArtifactIdentity;
-use browserd_core::{ActionId, SessionId, TenantId, WorkerId};
+use browserd_core::{ActionId, SessionBackend, SessionId, TenantId, WorkerId};
 use browserd_policy::Origin;
 use browserd_session::OwnershipFence;
 use nix::dir::Dir;
@@ -38,10 +38,11 @@ const MAX_ORIGIN_BYTES: usize = 2048;
 const MAX_RECORDS: usize = 128;
 const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-const STORE_SCHEMA: u32 = 1;
+const LEGACY_STORE_SCHEMA: u32 = 1;
+const VERSIONED_STORE_SCHEMA: u32 = 2;
 const STATE_TAG_BYTES: usize = 16;
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
-const AAD_DOMAIN: &[u8] = b"browserd.checkpoint.v1\0";
+const STORAGE_FORMAT_V1: &str = "browserd.checkpoint.v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckpointError {
@@ -363,8 +364,30 @@ impl StoredFence {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+struct CheckpointFormat {
+    backend: SessionBackend,
+    state_format: String,
+}
+
+impl CheckpointFormat {
+    fn deserialize_present<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        // An omitted descriptor identifies the legacy schema. An explicit null is invalid.
+        Self::deserialize(deserializer).map(Some)
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct CheckpointMetadata {
     schema_version: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "CheckpointFormat::deserialize_present"
+    )]
+    format: Option<CheckpointFormat>,
     checkpoint_ref: String,
     tenant_id: TenantId,
     source_session_id: SessionId,
@@ -376,19 +399,30 @@ struct CheckpointMetadata {
 }
 
 impl CheckpointMetadata {
-    fn validate(&self) -> Result<(), CheckpointError> {
+    fn authenticated_data(&self) -> Result<Vec<u8>, CheckpointError> {
+        let domain: &[u8] = match (self.schema_version, &self.format) {
+            (LEGACY_STORE_SCHEMA, None) => b"browserd.checkpoint.v1\0",
+            (VERSIONED_STORE_SCHEMA, Some(format))
+                if format.backend == SessionBackend::Chromium
+                    && format.state_format == STORAGE_FORMAT_V1 =>
+            {
+                b"browserd.checkpoint.v2\0"
+            }
+            _ => return Err(CheckpointError::Rejected),
+        };
         canonical_ref(&self.checkpoint_ref)?;
         self.fence.validate()?;
         self.artifact_identity
             .validate()
             .map_err(|_| CheckpointError::Rejected)?;
-        if self.schema_version != STORE_SCHEMA
-            || self.expires_unix_ms <= self.created_unix_ms
+        if self.expires_unix_ms <= self.created_unix_ms
             || self.expires_unix_ms - self.created_unix_ms > MAX_RETENTION_MS
         {
             return Err(CheckpointError::Rejected);
         }
-        Ok(())
+        let mut aad = domain.to_vec();
+        serde_json::to_writer(&mut aad, self).map_err(|_| CheckpointError::Unavailable)?;
+        Ok(aad)
     }
 
     fn receipt(&self) -> CheckpointRestoreReceipt {
@@ -665,7 +699,7 @@ impl FileCheckpointStore {
         let bytes = read_bounded(&mut file, MAX_CHECKPOINT_FILE_BYTES, deadline)?;
         let envelope: CheckpointEnvelope =
             serde_json::from_slice(bytes.as_slice()).map_err(|_| CheckpointError::Rejected)?;
-        envelope.metadata.validate()?;
+        let aad = envelope.metadata.authenticated_data()?;
         if envelope.metadata.checkpoint_ref != checkpoint_ref {
             return Err(CheckpointError::Rejected);
         }
@@ -685,7 +719,6 @@ impl FileCheckpointStore {
         {
             return Err(CheckpointError::Rejected);
         }
-        let aad = metadata_aad(&envelope.metadata)?;
         check_deadline(deadline)?;
         let plaintext = self
             .key
@@ -943,7 +976,8 @@ impl CheckpointStore for FileCheckpointStore {
         }
         let checkpoint_ref = Uuid::new_v4().to_string();
         let metadata = CheckpointMetadata {
-            schema_version: STORE_SCHEMA,
+            schema_version: LEGACY_STORE_SCHEMA,
+            format: None,
             checkpoint_ref: checkpoint_ref.clone(),
             tenant_id: tenant.clone(),
             source_session_id: session.clone(),
@@ -955,7 +989,7 @@ impl CheckpointStore for FileCheckpointStore {
                 .checked_add(self.limits.retention_ms)
                 .ok_or(CheckpointError::Rejected)?,
         };
-        metadata.validate()?;
+        let aad = metadata.authenticated_data()?;
         let mut plaintext = Zeroizing::new(Vec::with_capacity(
             MAX_CHECKPOINT_STATE_BYTES + STATE_TAG_BYTES,
         ));
@@ -971,7 +1005,6 @@ impl CheckpointStore for FileCheckpointStore {
         self.random
             .fill(&mut nonce_bytes)
             .map_err(|_| CheckpointError::Unavailable)?;
-        let aad = metadata_aad(&metadata)?;
         check_deadline(deadline)?;
         self.key
             .seal_in_place_append_tag(
@@ -1318,12 +1351,6 @@ fn check_deadline(deadline: Instant) -> Result<(), CheckpointError> {
     } else {
         Ok(())
     }
-}
-
-fn metadata_aad(metadata: &CheckpointMetadata) -> Result<Vec<u8>, CheckpointError> {
-    let mut bytes = AAD_DOMAIN.to_vec();
-    serde_json::to_writer(&mut bytes, metadata).map_err(|_| CheckpointError::Unavailable)?;
-    Ok(bytes)
 }
 
 fn same_inode(left: &Metadata, right: &Metadata) -> bool {

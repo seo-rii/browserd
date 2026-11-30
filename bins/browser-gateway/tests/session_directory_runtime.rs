@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use uuid::Uuid;
 
-const BODY: &str = r#"{"isolation":"dedicated_process","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"ko-KR","timezone":"Asia/Seoul","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{"test":"directory"}}"#;
+const BODY: &str = r#"{"backend":"chromium","isolation":"dedicated_process","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"ko-KR","timezone":"Asia/Seoul","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":1800,"idle_timeout_seconds":600,"metadata":{"test":"directory"}}"#;
 const RESULT: &[u8] = br#"{"title":"one effect"}"#;
 
 struct Pending(WorkerActionReceipt);
@@ -57,6 +57,7 @@ impl GatewayWorkerClient for Worker {
     ) -> Result<WorkerCreateSessionReceipt, WorkerRpcError> {
         self.creates.fetch_add(1, Ordering::SeqCst);
         Ok(WorkerCreateSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             operation_id: request.operation_id,
             tenant_id: request.tenant_id,
             session_id: self.session.clone(),
@@ -95,6 +96,7 @@ impl GatewayWorkerClient for Worker {
             fence.session_incarnation += 1;
         }
         let session = WorkerSessionReceipt {
+            backend: browserd_core::SessionBackend::Chromium,
             fence,
             lifecycle: *self.lifecycle.lock().unwrap(),
             primary_page_id: self.page.clone(),

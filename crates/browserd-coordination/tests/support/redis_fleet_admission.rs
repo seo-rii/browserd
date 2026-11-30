@@ -175,6 +175,7 @@ async fn activate(
         .expect("arm");
     let res = armed.reservation().expect("reservation");
     let proof = GatewaySessionWorkerReadyProof {
+        backend: browserd_core::SessionBackend::Chromium,
         reservation: res.clone(),
         entry: DirectoryEntry::new(
             DirectoryKey::new(res.key().tenant_id().clone(), SessionId::new()),
@@ -1050,6 +1051,7 @@ async fn redis_fleet_wrong_worker_proof_and_insufficient_ready_ttl_leave_armed_c
     )
     .expect("entry");
     let mut proof = GatewaySessionWorkerReadyProof {
+        backend: browserd_core::SessionBackend::Chromium,
         reservation: res.clone(),
         entry: original.clone(),
         primary_page_id: PageId::new(),
@@ -1490,6 +1492,7 @@ async fn redis_fleet_new_worker_boot_rejects_first_ready_commit_without_releasin
         .expect("arm");
     let res = armed.reservation().expect("reservation");
     let proof = GatewaySessionWorkerReadyProof {
+        backend: browserd_core::SessionBackend::Chromium,
         reservation: res.clone(),
         entry: DirectoryEntry::new(
             DirectoryKey::new(res.key().tenant_id().clone(), SessionId::new()),

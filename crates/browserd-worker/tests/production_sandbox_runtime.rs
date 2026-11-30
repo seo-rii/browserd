@@ -766,6 +766,7 @@ async fn owned_context_options_are_forwarded_once_inside_existing_admission_boun
         3,
     );
     let options = WorkerSessionOptionsV1 {
+        backend: None,
         workload_class_hint: "interactive".to_owned(),
         viewport: WorkerViewport {
             width: 1280,
