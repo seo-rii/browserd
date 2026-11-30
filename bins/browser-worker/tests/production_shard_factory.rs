@@ -586,7 +586,6 @@ async fn respond_healthy_version(writer: &mut Sender, version: &Value) {
 enum CleanupProbe {
     ForcedClose,
     HealthyThenDriftedHealth,
-    DisposeOnly,
     Clean,
     OrphanTarget,
     DelayedDispose(Duration),
@@ -784,10 +783,7 @@ async fn run_scripted_protocol_with_pipes(
         assert_eq!(dispose["method"], "Target.disposeBrowserContext");
         if matches!(
             cleanup_probe,
-            CleanupProbe::DisposeOnly
-                | CleanupProbe::Clean
-                | CleanupProbe::DelayedDispose(_)
-                | CleanupProbe::DelayedVerify(_)
+            CleanupProbe::Clean | CleanupProbe::DelayedDispose(_) | CleanupProbe::DelayedVerify(_)
         ) {
             let destroyed = serde_json::to_vec(&json!({
                 "method": "Target.targetDestroyed",
@@ -807,15 +803,6 @@ async fn run_scripted_protocol_with_pipes(
             tokio::time::sleep(delay).await;
         }
         respond(&mut writer, &dispose, json!({})).await;
-        if matches!(cleanup_probe, CleanupProbe::DisposeOnly) {
-            let mut byte = [0_u8; 1];
-            let closed = tokio::time::timeout(Duration::from_secs(1), reader.read(&mut byte))
-                .await
-                .expect("CDP writer should close during bounded shutdown")
-                .expect("CDP EOF read should succeed");
-            assert_eq!(closed, 0);
-            return;
-        }
         let targets = read_command(&mut reader).await;
         assert_eq!(targets["method"], "Target.getTargets");
         if let CleanupProbe::DelayedVerify(delay) = cleanup_probe {
@@ -830,9 +817,7 @@ async fn run_scripted_protocol_with_pipes(
             CleanupProbe::Clean
             | CleanupProbe::DelayedDispose(_)
             | CleanupProbe::DelayedVerify(_) => json!([]),
-            CleanupProbe::ForcedClose
-            | CleanupProbe::HealthyThenDriftedHealth
-            | CleanupProbe::DisposeOnly => {
+            CleanupProbe::ForcedClose | CleanupProbe::HealthyThenDriftedHealth => {
                 unreachable!("this cleanup mode skips context verification")
             }
         };
@@ -1891,10 +1876,20 @@ fn readiness_cleanup_accepts_eof_after_exact_kill_closes_the_cdp_peer() {
 
 #[test]
 fn owned_exact_cleanup_panic_releases_waiters_with_one_terminal_result() {
+    assert_owned_cleanup_after_panic(true);
+}
+
+#[test]
+fn owned_cleanup_without_a_terminal_proof_finishes_local_disposal() {
+    assert_owned_cleanup_after_panic(false);
+}
+
+fn assert_owned_cleanup_after_panic(allow_terminal_reply: bool) {
     struct ObservedSessionTermination {
         inner: Arc<ScriptedSandbox>,
         session_id: SessionId,
         peer: PeerTermination,
+        allow_terminal_reply: bool,
         terminal_replies: AtomicUsize,
     }
     #[async_trait]
@@ -1922,6 +1917,9 @@ fn owned_exact_cleanup_panic_releases_waiters_with_one_terminal_result() {
                     .map_err(|_| ShardRuntimeError::Unavailable)?
                     .iter()
                     .any(|expected| expected == spec);
+            if exact_session && !self.allow_terminal_reply {
+                return Err(ShardRuntimeError::OutcomeUncertain);
+            }
             if exact_session
                 && matches!(
                     outcome,
@@ -2014,6 +2012,7 @@ fn owned_exact_cleanup_panic_releases_waiters_with_one_terminal_result() {
         inner: Arc::clone(&sandbox),
         session_id: session_id.clone(),
         peer: session_termination.clone(),
+        allow_terminal_reply,
         terminal_replies: AtomicUsize::new(0),
     });
     let config = ProductionSessionShardConfig::new(
@@ -2045,7 +2044,8 @@ fn owned_exact_cleanup_panic_releases_waiters_with_one_terminal_result() {
     let fence = OwnershipFence::new(worker_id.clone(), worker_epoch, 5, 7);
     let session_protocol = runtime.spawn(run_killable_scripted_protocol(
         session_peer_rx,
-        CleanupProbe::DisposeOnly,
+        // A shared exact-kill failure leaves the owner to verify disposal over CDP.
+        CleanupProbe::Clean,
         session_termination.clone(),
     ));
     let shard = production_factory
@@ -2113,6 +2113,10 @@ fn owned_exact_cleanup_panic_releases_waiters_with_one_terminal_result() {
         "the exact session peer must be joined"
     );
     let terminal_replies = observed_sandbox.terminal_replies.load(Ordering::SeqCst);
+    if !allow_terminal_reply {
+        assert_eq!(first_result, Err(DependencyError::OutcomeUncertain));
+        assert_eq!(terminal_replies, 0);
+    }
     if terminal_replies > 0 {
         assert!(
             session_termination.kill.is_cancelled(),
