@@ -127,7 +127,7 @@ export interface ClientOptions {
   fetch?: FetchLike;
   maxRetries?: number;
   retryBaseMs?: number;
-  sleep?: (milliseconds: number) => Promise<void>;
+  sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface RequestOptions {
@@ -300,7 +300,7 @@ export class BrowserdClient {
   private readonly fetch: FetchLike;
   private readonly maxRetries: number;
   private readonly retryBaseMs: number;
-  private readonly sleep: (milliseconds: number) => Promise<void>;
+  private readonly customSleep?: ClientOptions["sleep"];
 
   constructor(options: ClientOptions) {
     let parsedBaseUrl: URL;
@@ -324,7 +324,7 @@ export class BrowserdClient {
     this.fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.retryBaseMs = Math.max(0, options.retryBaseMs ?? 100);
-    this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.customSleep = options.sleep;
   }
 
   async createSession(body: SessionCreateBody, options: RequestOptions = {}): Promise<Operation> {
@@ -335,7 +335,7 @@ export class BrowserdClient {
     return this.request("POST", "/v1/sessions", { body, replay: "pre-dispatch", ...options });
   }
 
-  async getOperation(operationId: string, options: Pick<RequestOptions, "requestId"> = {}): Promise<Operation> {
+  async getOperation(operationId: string, options: { requestId?: string; signal?: AbortSignal } = {}): Promise<Operation> {
     return this.request("GET", `/v1/operations/${this.segment(operationId)}`, { replay: "read", ...options });
   }
 
@@ -389,7 +389,7 @@ export class BrowserdClient {
     return this.request("POST", `/v1/sessions/${this.segment(sessionId)}/actions`, { body, replay: "pre-dispatch", ...options });
   }
 
-  async getAction(sessionId: string, actionId: string, options: Pick<RequestOptions, "requestId"> = {}): Promise<ActionResponse> {
+  async getAction(sessionId: string, actionId: string, options: { requestId?: string; signal?: AbortSignal } = {}): Promise<ActionResponse> {
     return this.request("GET", `/v1/sessions/${this.segment(sessionId)}/actions/${this.segment(actionId)}`, { replay: "read", ...options });
   }
 
@@ -401,8 +401,8 @@ export class BrowserdClient {
     return this.request("POST", `/v1/sessions/${this.segment(sessionId)}/actions/${this.segment(actionId)}/resolve`, { body, replay: "read", ...options });
   }
 
-  async listEvents(options: { cursor?: string; limit?: number; requestId?: string } = {}): Promise<EventPage> {
-    return this.request("GET", this.withQuery("/v1/events", { cursor: options.cursor, limit: options.limit }), { replay: "read", requestId: options.requestId });
+  async listEvents(options: { cursor?: string; limit?: number; requestId?: string; signal?: AbortSignal } = {}): Promise<EventPage> {
+    return this.request("GET", this.withQuery("/v1/events", { cursor: options.cursor, limit: options.limit }), { replay: "read", requestId: options.requestId, signal: options.signal });
   }
 
   async createViewerTicket(sessionId: string, body: JsonObject, options: Pick<RequestOptions, "requestId"> = {}): Promise<ViewerTicketIssued> {
@@ -479,10 +479,10 @@ export class BrowserdClient {
     const intervalMs = Math.max(0, options.intervalMs ?? 250);
     const maxPolls = Math.max(1, options.maxPolls ?? Number.POSITIVE_INFINITY);
     for (let poll = 0; poll < maxPolls; poll += 1) {
-      if (options.signal?.aborted) throw options.signal.reason ?? new Error("aborted");
-      const operation = await this.getOperation(operationId);
+      options.signal?.throwIfAborted();
+      const operation = await this.getOperation(operationId, { signal: options.signal });
       if (TERMINAL_OPERATIONS.has(operation.state)) return operation;
-      if (poll + 1 < maxPolls) await this.sleep(intervalMs);
+      if (poll + 1 < maxPolls) await this.delay(intervalMs, options.signal);
     }
     throw new Error("operation polling limit reached");
   }
@@ -490,13 +490,20 @@ export class BrowserdClient {
   async *resumeEvents(options: { cursor?: string; limit?: number; intervalMs?: number; maxPolls?: number; signal?: AbortSignal } = {}): AsyncGenerator<BrowserdEvent> {
     let cursor = options.cursor;
     const maxPolls = Math.max(1, options.maxPolls ?? Number.POSITIVE_INFINITY);
-    for (let poll = 0; poll < maxPolls; poll += 1) {
-      if (options.signal?.aborted) return;
-      const page = await this.listEvents({ cursor, limit: options.limit });
-      if (page.gap) throw new EventGapError(page.next_cursor ?? undefined);
-      for (const event of page.events) yield event;
-      cursor = page.next_cursor ?? cursor;
-      if (poll + 1 < maxPolls) await this.sleep(Math.max(0, options.intervalMs ?? 250));
+    try {
+      for (let poll = 0; poll < maxPolls; poll += 1) {
+        if (options.signal?.aborted) return;
+        const page = await this.listEvents({ cursor, limit: options.limit, signal: options.signal });
+        if (page.gap) throw new EventGapError(page.next_cursor ?? undefined);
+        for (const event of page.events) {
+          if (options.signal?.aborted) return;
+          yield event;
+        }
+        cursor = page.next_cursor ?? cursor;
+        if (poll + 1 < maxPolls) await this.delay(Math.max(0, options.intervalMs ?? 250), options.signal);
+      }
+    } catch (error) {
+      if (!options.signal?.aborted || !Object.is(error, options.signal.reason)) throw error;
     }
   }
 
@@ -504,16 +511,35 @@ export class BrowserdClient {
     const terminal = new Set<ActionStatus>(["succeeded", "failed_known", "cancelled_before_dispatch", "cancelled_confirmed", "outcome_unknown"]);
     const maxPolls = Math.max(1, options.maxPolls ?? Number.POSITIVE_INFINITY);
     for (let poll = 0; poll < maxPolls; poll += 1) {
-      if (options.signal?.aborted) throw options.signal.reason ?? new Error("aborted");
-      const action = await this.getAction(sessionId, actionId);
+      options.signal?.throwIfAborted();
+      const action = await this.getAction(sessionId, actionId, { signal: options.signal });
       if (terminal.has(action.status)) return action;
-      if (poll + 1 < maxPolls) await this.sleep(Math.max(0, options.intervalMs ?? 250));
+      if (poll + 1 < maxPolls) await this.delay(Math.max(0, options.intervalMs ?? 250), options.signal);
     }
     throw new Error("action polling limit reached");
   }
 
   isOutcomeUnknown(value: Pick<ActionResponse, "status">): boolean {
     return value.status === "outcome_unknown";
+  }
+
+  private async delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal) {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (this.customSleep) this.customSleep(milliseconds, signal).then(resolve, reject);
+        else timer = setTimeout(resolve, milliseconds);
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   private segment(value: string): string {
@@ -541,18 +567,22 @@ export class BrowserdClient {
     if (options.waitMs !== undefined) headers.set("prefer", `wait=${Math.max(0, Math.floor(options.waitMs))}`);
     const init: RequestInit = { method, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) };
 
+    const readSignal = options.replay === "read" ? options.signal : undefined;
+    if (readSignal) init.signal = readSignal;
     if (method !== "GET") init.redirect = "manual";
     if (options.replay === "consume") {
       init.redirect = "error";
       init.signal = options.signal;
     }
     for (let attempt = 0; ; attempt += 1) {
+      readSignal?.throwIfAborted();
       let response: Response;
       try {
         response = await this.fetch(`${this.baseUrl}${path}`, init);
       } catch (cause) {
+        readSignal?.throwIfAborted();
         if (options.replay === "read" && attempt < this.maxRetries) {
-          await this.sleep(this.retryBaseMs * 2 ** attempt);
+          await this.delay(this.retryBaseMs * 2 ** attempt, readSignal);
           continue;
         }
         if (options.replay === "unsafe" || options.replay === "pre-dispatch") throw new DispatchUncertainError(requestId, idempotencyKey, cause);
@@ -580,9 +610,11 @@ export class BrowserdClient {
           return bytes as T;
         }
         const text = await response.text();
+        readSignal?.throwIfAborted();
         decoded = text ? JSON.parse(text) : null;
         if (response.ok) return decodeSuccess(decoded, method, path) as T;
       } catch (cause) {
+        readSignal?.throwIfAborted();
         if (options.replay === "unsafe" || options.replay === "pre-dispatch") {
           throw new DispatchUncertainError(requestId, idempotencyKey, cause);
         }
@@ -599,7 +631,7 @@ export class BrowserdClient {
       const error = new BrowserdError(response.status, envelope, response.headers.get("x-request-id") ?? requestId);
       const replaySafe = options.replay === "read" || (options.replay === "pre-dispatch" && PRE_DISPATCH_CODES.has(error.code));
       if (error.retryable && replaySafe && attempt < this.maxRetries) {
-        await this.sleep(this.retryBaseMs * 2 ** attempt);
+        await this.delay(this.retryBaseMs * 2 ** attempt, readSignal);
         continue;
       }
       throw error;
