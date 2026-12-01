@@ -66,7 +66,7 @@ async fn open_mock(listener: TcpListener) -> WebSocketStream<TcpStream> {
 }
 
 #[tokio::test]
-async fn stamped_node_reads_discard_results_from_a_replaced_document() {
+async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results() {
     use browserd_backend_kitesurf::{
         ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE, SessionDomCommand,
     };
