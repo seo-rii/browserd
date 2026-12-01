@@ -17,11 +17,12 @@ if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output
 const checkout = await realpath(source);
 const git = (...args) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
 const diff = git("diff", "--full-index", "--no-color", "--no-ext-diff", "HEAD").replace(/^ $/gm, "");
-const [localePatch, rasterPatch] = await Promise.all(["session-locale.patch", "session-raster.patch"].map(name =>
+const [localePatch, rasterPatch, wheelPatch] = await Promise.all(["session-locale.patch", "session-raster.patch", "session-wheel.patch"].map(name =>
   readFile(new URL(`../../scripts/kitesurf/${name}`, import.meta.url), "utf8")));
 const byFile = patch => patch.trim().split(/(?=^diff --git )/m).map(section => section.trimEnd()).sort().join("\n");
-const sessionSource = byFile(diff) === byFile(localePatch + rasterPatch);
-const fixtureSource = mode !== "bundle-session" && (diff === "" || diff === localePatch.trim());
+const sessionSource = byFile(diff) === byFile(localePatch + rasterPatch + wheelPatch);
+const fixtureSource = mode !== "bundle-session" &&
+  (diff === "" || diff === localePatch.trim() || byFile(diff) === byFile(localePatch + rasterPatch));
 if (git("rev-parse", "HEAD") !== ENGINE_REVISION || !(sessionSource || fixtureSource)) {
   throw new Error("apply the browserd session patches to the pinned Kitesurf source before building the session runtime");
 }

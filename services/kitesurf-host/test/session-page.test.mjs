@@ -73,23 +73,21 @@ test("only connected nodes from this document can yield stamped element handles"
   await assert.rejects(run("resolveBrowserdNode", { nodeId: 2 }));
 });
 
-test("wheel success requires observable motion even when a delta is clamped", async () => {
+test("a wheel at a boundary succeeds only after delivery to the pinned document", async () => {
   const { documentCommand } = await import("../session-dom.mjs");
-  let scrollX = 0;
-  let scrollY = 90;
-  const pin = { target: { targetId: "target" }, epoch: 2, page: { call: { layoutMetrics: async () =>
-    ({ scrollX, scrollY, viewportWidth: 100, viewportHeight: 100, contentWidth: 200, contentHeight: 200 }) } } };
-  let dispatches = 0;
-  const wheel = (deltaX, deltaY, effect) => documentCommand({}, { method: "Kitesurf.actBrowserdPage",
-    params: { action: "scroll", deltaX, deltaY } }, pin, () => true, undefined, async (_, request, expected) => {
-    dispatches++;
-    assert.deepEqual(expected, { targetId: "target", generation: 1 });
-    assert.equal(request.params.type, "mouseWheel");
-    effect();
-    return {}; // The pinned engine also returns this when forwarding fails.
-  });
-  assert.deepEqual(await wheel(0, 50, () => { scrollY = 100; }), { ok: true });
-  await assert.rejects(wheel(0, 50, () => {}), /scroll outcome unconfirmed/);
-  assert.deepEqual(await wheel(20, 50, () => { scrollX = 20; }), { ok: true });
-  assert.equal(dispatches, 3);
+  const pin = { target: { targetId: "target" }, epoch: 2 };
+  let sends = 0;
+  const wheel = delivered => documentCommand({}, { method: "Kitesurf.actBrowserdPage",
+    sessionId: "session", params: { action: "scroll", deltaX: 0, deltaY: 50 } }, pin,
+    () => true, undefined, async (_, request, expected, options) => {
+      sends++;
+      assert.deepEqual(expected, { targetId: "target", generation: 1 });
+      assert.equal(request.sessionId, "session");
+      assert.deepEqual(request.params, { type: "mouseWheel", x: 0, y: 0, deltaX: 0, deltaY: 50 });
+      if (delivered) options.onWheelDispatched();
+      return {};
+    });
+  assert.deepEqual(await wheel(true), { ok: true });
+  await assert.rejects(wheel(false), /scroll outcome unconfirmed/);
+  assert.equal(sends, 2);
 });

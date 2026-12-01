@@ -85,25 +85,16 @@ function attribute(node, name) {
 async function pageInput(ctx, req, pin, live, handleInput) {
   const { action, deltaX, deltaY } = req.params;
   const expected = { targetId: pin.target.targetId, generation: pin.epoch - 1 };
-  const send = (method, params) => {
-    requireLive(live);
-    return handleInput(ctx, { id: req.id, sessionId: req.sessionId, method, params }, expected);
-  };
   if (action !== "scroll" || !Number.isSafeInteger(deltaX) || !Number.isSafeInteger(deltaY)) {
     throw new Error("unsupported browserd input");
   }
-  const before = await pin.page.call.layoutMetrics({});
-  await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 0, y: 0, deltaX, deltaY });
-  const after = await pin.page.call.layoutMetrics({});
-  const clipped = (start, delta, max) => Math.min(Math.max(0, max), Math.max(0, start + delta));
-  // The engine can acknowledge a wheel it failed to forward. At a boundary, the
-  // expected offset alone cannot distinguish that failure from a delivered wheel.
-  if (!Number.isFinite(before.scrollX) || !Number.isFinite(before.scrollY) ||
-      (after.scrollX === before.scrollX && after.scrollY === before.scrollY) ||
-      after.scrollX !== clipped(before.scrollX, deltaX, before.contentWidth - before.viewportWidth) ||
-      after.scrollY !== clipped(before.scrollY, deltaY, before.contentHeight - before.viewportHeight)) {
-    throw new Error("scroll outcome unconfirmed");
-  }
+  let dispatched = false;
+  requireLive(live);
+  await handleInput(ctx, {
+    id: req.id, sessionId: req.sessionId, method: "Input.dispatchMouseEvent",
+    params: { type: "mouseWheel", x: 0, y: 0, deltaX, deltaY },
+  }, expected, { onWheelDispatched() { dispatched = true; } });
+  if (!dispatched) throw new Error("scroll outcome unconfirmed");
   return { ok: true };
 }
 
