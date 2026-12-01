@@ -24,6 +24,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -459,7 +460,7 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
     if not names:
         return {}
     report = {"failed_rust_tests": [item.decode("ascii") for item in names]}
-    # Use a line from the libtest thread header, never an assertion, backtrace or error.
+    # Keep panic text and backtraces out of the report.
     # Absolute paths and characters outside ordinary repository identifiers are excluded.
     panic = re.compile(rb"thread '(" + qualified + rb"|tokio-rt-worker)'(?: \([0-9]{1,20}\))? panicked at "
                        rb"((?:[a-z0-9_][a-z0-9_-]*/){0,12}[a-z0-9_][a-z0-9_-]*\.rs):"
@@ -468,7 +469,16 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
     section = None
     sites = {}
     worker_sites = {}
-    for header in tail.split(b"\n"):
+    qualifier_errors = {}
+    peer_writes = {}
+    # Linux's public errno and the fixture method identify where a reply failed.
+    # Ignore the free-form I/O message, params, and all other panic text.
+    write_error = re.compile(rb"CDP ((?:Target|Browser|Runtime|Page|Network)\.[A-Za-z]{1,64}) "
+                             rb"response(?: terminator)? should be writable: [^\r\n]{1,120} "
+                             rb"\(os error ([1-9][0-9]{0,2})\)")
+    qualifier_error = re.compile(rb" *left: Err\((Rejected|Unavailable|OutcomeUncertain)\)")
+    lines = tail.split(b"\n")
+    for index, header in enumerate(lines):
         header = header.removesuffix(b"\r")
         if header.startswith(b"---- "):
             match = section_header.fullmatch(header)
@@ -482,15 +492,25 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
             if thread == b"tokio-rt-worker":
                 if section is not None:
                     worker_sites.setdefault((section, path), {})[int(line)] = None
+                    if index + 1 < len(lines) and (error := write_error.fullmatch(lines[index + 1].rstrip(b"\r"))):
+                        peer_writes[(section, path, int(line))] = error.groups()
             elif thread in failed:
                 leaf = thread.rsplit(b"::", 1)[-1]
                 if leaf in names:
-                    sites.setdefault(leaf, (thread, path, int(line)))
+                    site = (thread, path, int(line))
+                    sites.setdefault(leaf, site)
+                    if (section == thread and index + 2 < len(lines)
+                            and lines[index + 1].rstrip(b"\r") == b"assertion `left == right` failed"
+                            and (error := qualifier_error.fullmatch(lines[index + 2].rstrip(b"\r")))):
+                        qualifier_errors[site] = error[1]
     if not sites:
         return report
 
     # Get sizes, paths and object IDs from the commit itself, ignoring working tree files.
     paths = {path for _, path, _ in sites.values()}
+    # A shared scripted peer can be compiled into a test declared in another module.
+    paths.update(path for _, path, _ in peer_writes)
+    checked_writes = {}
     try:
         files = subprocess.check_output(["git", "ls-tree", "-lz", "HEAD", "--", *sorted(paths)],
                                         cwd=root, stderr=subprocess.DEVNULL)
@@ -507,7 +527,15 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
             budget -= int(size)
             contents = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root,
                                                stderr=subprocess.DEVNULL)
-            line_count = contents.count(b"\n") + int(bool(contents) and not contents.endswith(b"\n"))
+            source_lines = contents.split(b"\n")
+            line_count = len(source_lines) - int(contents.endswith(b"\n"))
+            for (owner, peer_path, n), (method, number) in peer_writes.items():
+                if (path == peer_path and n <= line_count and int(number) in errno.errorcode
+                        and b'panic!("CDP {method} response' in source_lines[n - 1]
+                        and b'"' + method + b'"' in contents):
+                    checked_writes.setdefault(owner, []).append({
+                        "path": path.decode("ascii"), "line": n, "method": method.decode("ascii"),
+                        "errno": errno.errorcode[int(number)]})
             for leaf in sorted(set(test_declaration.findall(contents)).intersection(sites)):
                 thread, header_path, line = sites[leaf]
                 if header_path == path and line <= line_count:
@@ -516,8 +544,15 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
                     worker_lines = [n for n in worker_sites.get((thread, path), ()) if n <= line_count]
                     if worker_lines:
                         location["tokio_worker_panic_lines"] = worker_lines[:8]
+                    site = (thread, path, line)
+                    if site in qualifier_errors and b".qualify_daemon(), Ok(())" in source_lines[line - 1]:
+                        location["qualification_error"] = qualifier_errors[site].decode("ascii")
                     locations.append(location)
         if locations:
+            for location in locations:
+                owner = sites[location["name"].encode("ascii")][0]
+                if "qualification_error" in location and owner in checked_writes:
+                    location["scripted_cdp_write_errors"] = checked_writes[owner][:8]
             report["failed_rust_test_locations"] = locations
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
