@@ -42,17 +42,15 @@ pub(super) fn configured_routes(app: &AppState) -> anyhow::Result<Router> {
                 .map_err(|_| anyhow::anyhow!("invalid Kitesurf public-web policy digest"))
         })
         .transpose()?;
-    Ok(broker_routes(app.clone(), capacity, expected_digest))
+    Ok(broker_routes(Broker::new(
+        app.clone(),
+        capacity,
+        expected_digest,
+    )))
 }
 
-#[cfg(test)]
-fn routes(app: AppState, capacity: usize) -> Router {
-    broker_routes(app, capacity, None)
-}
-
-fn broker_routes(app: AppState, capacity: usize, expected_digest: Option<[u8; 32]>) -> Router {
-    let entries: Arc<Mutex<HashMap<[u8; 32], Entry>>> = Arc::default();
-    let weak = Arc::downgrade(&entries);
+fn broker_routes(broker: Broker) -> Router {
+    let weak = Arc::downgrade(&broker.entries);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -77,12 +75,7 @@ fn broker_routes(app: AppState, capacity: usize, expected_digest: Option<[u8; 32
             "/v1/kitesurf/forward",
             post(forward).layer(DefaultBodyLimit::max(1_600_000)),
         )
-        .with_state(Broker {
-            app,
-            slots: Arc::new(Semaphore::new(capacity)),
-            entries,
-            expected_digest,
-        })
+        .with_state(broker)
 }
 
 #[derive(Clone)]
@@ -127,6 +120,15 @@ fn reap(entries: &mut HashMap<[u8; 32], Entry>) {
 }
 
 impl Broker {
+    fn new(app: AppState, capacity: usize, expected_digest: Option<[u8; 32]>) -> Self {
+        Self {
+            app,
+            slots: Arc::new(Semaphore::new(capacity)),
+            entries: Arc::default(),
+            expected_digest,
+        }
+    }
+
     fn entries(&self) -> Result<MutexGuard<'_, HashMap<[u8; 32], Entry>>, StatusCode> {
         self.entries
             .lock()
@@ -412,8 +414,10 @@ async fn end_session(
         &input.egress_fence,
         input.instance_id,
         input.connection_generation,
-    )? && entries[&key].finish()
-    {
+    )? {
+        if !entries[&key].finish() {
+            return Ok(StatusCode::ACCEPTED);
+        }
         entries.remove(&key);
     }
     Ok(StatusCode::NO_CONTENT)
