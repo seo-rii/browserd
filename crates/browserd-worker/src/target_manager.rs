@@ -736,6 +736,7 @@ mod context_retirement_tests {
             assert!(!wake.timed_out());
             assert!(state.tainted.load(Ordering::Acquire));
             assert!(state.drain_started.load(Ordering::Acquire));
+            finish.recv().expect("drain notifier finished");
         });
     }
 
