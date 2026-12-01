@@ -1,5 +1,5 @@
 use super::*;
-use browserd_features::{CaptureCommand, ScreenshotFormat, ScreenshotOptions};
+use browserd_features::{CaptureCommand, ScreenshotOptions};
 use browserd_worker::{
     GeneratedArtifactRequest, GeneratedCaptureResult, SandboxClient, generated_capture,
 };
@@ -14,7 +14,6 @@ impl KitesurfDriver {
     ) -> Result<(u32, u32), ApprovedActionError> {
         if self.isolation != WorkerIsolationProfile::DedicatedProcess
             || !options.validate()
-            || options.format != ScreenshotFormat::Png
             || options.omit_background
         {
             return Err(ApprovedActionError::DispatchRevoked);
@@ -84,26 +83,16 @@ impl KitesurfDriver {
         }
         authorize_and_commit(&current)?;
         let owner = Arc::clone(&self.reader);
-        let clip = options.clip.map(|c| (c.x, c.y, c.width, c.height));
-        let (png, width, height) = self.wait(deadline, async move {
-            let mut reader = owner.lock().await;
-            if options.full_page {
-                return reader
-                    .session_full_page_screenshot(&guard)
-                    .await
-                    .map_err(|_| ApprovedActionError::Unavailable);
-            }
-            let png = reader
-                .session_screenshot(&guard, clip)
+        let delivery = options.delivery;
+        let (bytes, width, height) = self.wait(deadline, async move {
+            owner
+                .lock()
                 .await
-                .map_err(|_| ApprovedActionError::Unavailable)?;
-            let (width, height) = options
-                .clip
-                .map(|c| (c.width, c.height))
-                .unwrap_or((viewport_width, viewport_height));
-            Ok((png, width, height))
+                .capture_session_screenshot(&guard, &options)
+                .await
+                .map_err(|_| ApprovedActionError::Unavailable)
         })?;
-        if png.len() as u64 > request.max_bytes() || Instant::now() >= deadline {
+        if bytes.len() as u64 > request.max_bytes() || Instant::now() >= deadline {
             return Err(ApprovedActionError::Unavailable);
         }
         let metadata = json!({"width":width,"height":height,"device_scale_factor":1,"viewport":{"width":viewport_width,"height":viewport_height}});
@@ -113,12 +102,7 @@ impl KitesurfDriver {
         crate::artifact_store::run(
             &self.runtime,
             generated_capture::finish_screenshot(
-                sink,
-                request,
-                &png,
-                options.delivery,
-                metadata,
-                deadline,
+                sink, request, &bytes, delivery, metadata, deadline,
             ),
         )
         .map_err(|_| ApprovedActionError::Unavailable)?

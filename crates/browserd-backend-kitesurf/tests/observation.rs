@@ -311,6 +311,138 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
     server.await.expect("server");
 }
 
+#[tokio::test]
+async fn jpeg_captures_use_requested_quality_geometry_and_document() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use browserd_backend_kitesurf::{ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE};
+    use browserd_features::{ScreenshotClip, ScreenshotFormat, ScreenshotOptions};
+
+    // Produced by the pinned Kitesurf encode_jpeg_rgba using a 16x32 RGBA gradient.
+    let jpeg = include_bytes!("fixtures/screenshot-16x32.jpg").as_slice();
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let pin = json!({"token":"00000000-0000-0000-0000-000000000111","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":url.as_str(),
+        "viewportWidth":16,"viewportHeight":32,"epoch":7,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let full_metrics = json!({"cssContentSize":{"x":0,"y":0,"width":16,"height":32},
+        "browserdFullPageRasterLimits":{"maxWidth":4096,"maxHeight":16384,"maxPixels":16777216}});
+    let visible = ScreenshotOptions {
+        format: ScreenshotFormat::Jpeg,
+        ..Default::default()
+    };
+    let clip = ScreenshotClip {
+        x: 2,
+        y: 3,
+        width: 16,
+        height: 32,
+    };
+    let clipped = ScreenshotOptions {
+        quality: Some(0),
+        clip: Some(clip),
+        ..visible.clone()
+    };
+    let full = ScreenshotOptions {
+        quality: Some(100),
+        full_page: true,
+        ..visible.clone()
+    };
+
+    let cases = [(visible.clone(), 16, 32), (clipped, 32, 48), (full, 16, 16)];
+    let expected = cases.clone();
+    let server =
+        tokio::spawn(async move {
+            let mut socket = open_mock(listener).await;
+            let inspect = "Kitesurf.inspectBrowserdPage";
+            let measure = "Page.getLayoutMetrics";
+            let capture = "Page.captureScreenshot";
+            let data = json!({"data": STANDARD.encode(jpeg)});
+            for (options, width, height) in expected {
+                let mut view = pin.clone();
+                view["viewportWidth"] = json!(width);
+                view["viewportHeight"] = json!(height);
+                let mut commands = vec![(inspect, &view)];
+                if options.full_page {
+                    commands.push((measure, &full_metrics));
+                }
+                commands.push((capture, &data));
+                if options.full_page {
+                    commands.push((measure, &full_metrics));
+                }
+                commands.push((inspect, &view));
+                for (method, result) in commands {
+                    let req = request(&mut socket, method).await;
+                    assert_eq!(req["sessionId"], "flat");
+                    if method == capture {
+                        let params = &req["params"];
+                        assert_eq!(params["format"], "jpeg");
+                        assert_eq!(params["captureBeyondViewport"], options.full_page);
+                        assert_eq!(params["browserdDocumentGeneration"], 6);
+                        assert_eq!(
+                            params.get("quality").cloned(),
+                            options.quality.map(|q| json!(q))
+                        );
+                        assert_eq!(params.get("clip").cloned(), options.clip.map(|c|
+                        json!({"x":c.x,"y":c.y,"width":c.width,"height":c.height,"scale":1})));
+                    }
+                    send(
+                        &mut socket,
+                        json!({"id":req["id"],"sessionId":"flat","result":result}),
+                    )
+                    .await;
+                }
+            }
+            // Reject an incomplete scan, appended bytes, another encoding and incorrect dimensions.
+            for (data, height) in [
+                (jpeg[..jpeg.len() - 4].to_vec(), 32),
+                ([jpeg, &[0]].concat(), 32),
+                (vec![0x89, b'P', b'N', b'G'], 32),
+                (jpeg.to_vec(), 33),
+            ] {
+                let mut invalid_view = pin.clone();
+                invalid_view["viewportHeight"] = json!(height);
+                for (method, result) in [
+                    (inspect, invalid_view),
+                    (capture, json!({"data":STANDARD.encode(data)})),
+                ] {
+                    let req = request(&mut socket, method).await;
+                    send(
+                        &mut socket,
+                        json!({"id":req["id"],"sessionId":"flat","result":result}),
+                    )
+                    .await;
+                }
+            }
+        });
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    for (options, width, height) in cases {
+        let view = FixtureReadGuard {
+            viewport_width: Some(width),
+            viewport_height: Some(height),
+            ..guard.clone()
+        };
+        let result = page
+            .capture_session_screenshot(&view, &options)
+            .await
+            .expect("JPEG capture");
+        assert_eq!(result, (jpeg.to_vec(), 16, 32));
+    }
+    for height in [32, 32, 32, 33] {
+        let view = FixtureReadGuard {
+            viewport_height: Some(height),
+            ..guard.clone()
+        };
+        assert!(matches!(
+            page.capture_session_screenshot(&view, &visible).await,
+            Err(ObservationError::InvalidResult)
+        ));
+    }
+    server.await.expect("server");
+}
+
 async fn exercise_mock(last: LastReply) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("socket");
