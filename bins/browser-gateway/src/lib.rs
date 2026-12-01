@@ -2647,6 +2647,7 @@ where
             now_unix_millis,
             request,
         );
+        let requested_isolation = worker_request.requested_isolation;
         let receipt = match self.client.create_session(worker_request) {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -2673,6 +2674,7 @@ where
             }
         };
         if receipt.backend != request.backend.unwrap_or_default()
+            || !requested_isolation.satisfied_by(receipt.effective_isolation)
             || receipt.operation_id != *dispatch.operation_id()
             || receipt.tenant_id != *authority.tenant_id()
             || receipt.worker_epoch != self.placement.worker_epoch
