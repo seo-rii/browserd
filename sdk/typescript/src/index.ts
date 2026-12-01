@@ -541,6 +541,7 @@ export class BrowserdClient {
     if (options.waitMs !== undefined) headers.set("prefer", `wait=${Math.max(0, Math.floor(options.waitMs))}`);
     const init: RequestInit = { method, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) };
 
+    if (method !== "GET") init.redirect = "manual";
     if (options.replay === "consume") {
       init.redirect = "error";
       init.signal = options.signal;
@@ -559,6 +560,10 @@ export class BrowserdClient {
       }
       let decoded: unknown;
       try {
+        if (method !== "GET" && (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400))) {
+          await response.body?.cancel();
+          throw new Error("unexpected redirect for a browserd write");
+        }
         if (options.replay === "consume" && response.ok) {
           const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
           if (response.status !== 200 || type !== "application/octet-stream") {

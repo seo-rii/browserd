@@ -35,6 +35,9 @@ A malformed success response raises `TransportError` for reads and
 The shared `sdk/fixtures/http_contract.json` is checked against the Rust HTTP renderer and
 consumed by both SDK suites.
 
+Writes use manual Fetch redirect handling so the client cannot send a second request or
+change its method. Custom Fetch implementations must honor the supplied redirect option.
+
 Safety behavior is deliberately conservative:
 
 - a transport failure during a mutating request raises `DispatchUncertainError` and is never replayed;

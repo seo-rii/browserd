@@ -1,6 +1,8 @@
 import json
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -45,6 +47,43 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_default_transport_stops_at_mutation_redirects(self):
+        calls = []
+
+        class RedirectingGateway(BaseHTTPRequestHandler):
+            def do_POST(peer):
+                calls.append((peer.command, peer.path))
+                peer.rfile.read(int(peer.headers.get("Content-Length", 0)))
+                if peer.path.endswith("/uploads"):
+                    peer.send_response(status)
+                    peer.send_header("Location", "/complete")
+                    peer.end_headers()
+                else:
+                    peer.send_response(200)
+                    peer.end_headers()
+                    peer.wfile.write(json.dumps(wire("artifact")).encode())
+
+            do_GET = do_POST
+
+            def log_message(peer, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), RedirectingGateway) as server:
+            thread = Thread(target=lambda: server.serve_forever(poll_interval=0.01))
+            thread.start()
+            try:
+                client = BrowserdClient(f"http://127.0.0.1:{server.server_port}")
+                for status in (301, 302, 303, 307, 308):
+                    with self.subTest(status=status):
+                        calls.clear()
+                        with self.assertRaises(DispatchUncertainError) as error:
+                            client.create_artifact_upload("s", {"display_filename": "fixture"}, request_id="request")
+                        self.assertEqual(error.exception.request_id, "request")
+                        self.assertEqual(calls, [("POST", "/v1/sessions/s/artifacts/uploads")])
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_artifact_content_consumes_the_token_once_and_returns_bytes(self):
         token = "a" * 64
         binary = b"\x00\xff<binary>"

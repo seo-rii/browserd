@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
@@ -41,6 +43,37 @@ function scripted(responses: Array<Response | Error>): { fetch: FetchLike; calls
   };
   return { fetch, calls };
 }
+
+test("default fetch stops at mutation redirects", async () => {
+  const calls: string[] = [];
+  let status = 307;
+  const server = createServer((req, res) => {
+    calls.push(`${req.method} ${req.url}`);
+    req.resume();
+    if (req.url?.endsWith("/uploads")) {
+      res.writeHead(status, { location: "/complete" }).end();
+    } else {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(wire("artifact")));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const client = new BrowserdClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+    for (status of [307, 308, 301, 302, 303]) {
+      calls.length = 0;
+      await assert.rejects(
+        client.createArtifactUpload("s", { display_filename: "fixture" }, { requestId: "request" }),
+        (error) => error instanceof DispatchUncertainError && error.requestId === "request",
+      );
+      assert.deepEqual(calls, ["POST /v1/sessions/s/artifacts/uploads"]);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 test("artifact content consumes its token once and returns binary bytes", async () => {
   const token = "a".repeat(64);
