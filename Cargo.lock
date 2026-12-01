@@ -455,6 +455,7 @@ dependencies = [
  "axum",
  "base64",
  "browserd-cdp",
+ "browserd-features",
  "futures",
  "png",
  "serde",

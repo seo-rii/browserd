@@ -66,23 +66,30 @@ async fn open_mock(listener: TcpListener) -> WebSocketStream<TcpStream> {
 }
 
 #[tokio::test]
-async fn session_capture_discards_a_png_if_the_document_changes_during_render() {
+async fn session_capture_accepts_large_pngs_and_rejects_a_replaced_document() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use browserd_backend_kitesurf::{ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE};
+    let (width, height) = (2048, 1024);
     let mut png = Vec::new();
     {
-        let mut writer = png::Encoder::new(&mut png, 1, 1)
-            .write_header()
-            .expect("header");
-        writer.write_image_data(&[42]).expect("image");
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::NoCompression);
+        let mut writer = encoder.write_header().expect("header");
+        writer
+            .write_image_data(&vec![42; (width * height * 3) as usize])
+            .expect("image");
+        writer.finish().expect("finish PNG");
     }
+    assert!(png.len() as u64 <= browserd_features::MAX_SCREENSHOT_BYTES);
     let pin = json!({"token":"00000000-0000-0000-0000-000000000111","leaseId":"lease","instance":"instance",
         "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":"https://fixture.browserd.test/read",
-        "viewportWidth":1,"viewportHeight":1,"epoch":1,"revision":2});
+        "viewportWidth":width,"viewportHeight":height,"epoch":1,"revision":2});
     let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("address");
     let data = STANDARD.encode(&png);
+    assert!(data.len() > 8 * 1024 * 1024);
     let server = tokio::spawn(async move {
         let mut socket = open_mock(listener).await;
         for changed in [false, true] {
