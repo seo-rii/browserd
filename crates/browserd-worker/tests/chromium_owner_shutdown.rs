@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,6 +29,17 @@ impl TargetManagerDrain for Drain {
     fn begin_drain(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+fn owner_tasks() -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir("/proc/self/task")
+        .expect("Linux task directory should be available")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|task| {
+            std::fs::read_to_string(task.join("comm"))
+                .is_ok_and(|name| name.trim() == OWNER_THREAD_COMM)
+        })
 }
 
 fn identity() -> ChromiumArtifactIdentity {
@@ -99,14 +112,7 @@ async fn shutdown_before_pipe_acceptance_is_immediate_and_idempotent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explicit_shutdown_joins_the_owner_thread_once_for_concurrent_callers() {
     let _owner_test = OWNER_TEST_LOCK.lock().await;
-    let baseline_owner_threads = std::fs::read_dir("/proc/self/task")
-        .expect("Linux task directory should be available")
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            std::fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|name| name.trim() == OWNER_THREAD_COMM)
-        })
-        .count();
+    let baseline: BTreeSet<_> = owner_tasks().collect();
 
     let identity = identity();
     let connection_config = connection_config();
@@ -174,18 +180,12 @@ async fn explicit_shutdown_joins_the_owner_thread_once_for_concurrent_callers() 
         "the owner thread should accept the exact CDP capabilities"
     );
 
-    tokio::time::timeout(Duration::from_millis(500), async {
+    let owner_task = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
-            let active_owner_threads = std::fs::read_dir("/proc/self/task")
-                .expect("Linux task directory should remain available")
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    std::fs::read_to_string(entry.path().join("comm"))
-                        .is_ok_and(|name| name.trim() == OWNER_THREAD_COMM)
-                })
-                .count();
-            if active_owner_threads == baseline_owner_threads + 1 {
-                break;
+            let mut new_tasks = owner_tasks().filter(|task| !baseline.contains(task));
+            if let Some(owner_task) = new_tasks.next() {
+                assert!(new_tasks.next().is_none(), "only one owner should start");
+                break owner_task;
             }
             tokio::task::yield_now().await;
         }
@@ -260,18 +260,6 @@ async fn explicit_shutdown_joins_the_owner_thread_once_for_concurrent_callers() 
         "an exact retry after the owner joined must be idempotent"
     );
 
-    let remaining_owner_threads = std::fs::read_dir("/proc/self/task")
-        .expect("Linux task directory should remain available")
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            std::fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|name| name.trim() == OWNER_THREAD_COMM)
-        })
-        .count();
-    assert_eq!(
-        remaining_owner_threads, baseline_owner_threads,
-        "shutdown_and_join must not return while its owner thread is still alive"
-    );
     assert!(driver.qualify().is_err());
 
     let mut byte = [0_u8; 1];
@@ -281,4 +269,16 @@ async fn explicit_shutdown_joins_the_owner_thread_once_for_concurrent_callers() 
     let event_closed =
         tokio::time::timeout(Duration::from_millis(100), event_writer.write_all(b"{}\0")).await;
     assert!(matches!(event_closed, Ok(Err(_))));
+
+    // Linux can wake pthread_join before removing the task's procfs entry.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner_task
+            .try_exists()
+            .expect("owner task should be observable")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the joined owner task should disappear from procfs");
 }
