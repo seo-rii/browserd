@@ -1,9 +1,9 @@
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use browserd_core::{EngineInstance, PlacementFence, SessionId, TenantId, WorkerId};
+
+use hashlink::LinkedHashMap;
 
 use crate::{
     DocumentEpoch, FlattenedSessionId, FrameId, PageId, SessionIncarnation, TargetIncarnation,
@@ -178,28 +178,6 @@ impl ExpandingCounter {
     }
 }
 
-impl Ord for ExpandingCounter {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .len()
-            .cmp(&other.0.len())
-            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
-    }
-}
-
-impl PartialOrd for ExpandingCounter {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Clone, Debug)]
-struct NodeEntry {
-    binding: NodeBinding,
-    created_at: TargetTime,
-    last_access: ExpandingCounter,
-}
-
 /// A session-local, single-writer TTL/LRU store.
 #[derive(Debug)]
 pub struct NodeHandleStore {
@@ -208,8 +186,9 @@ pub struct NodeHandleStore {
     last_observed: TargetTime,
     namespace: uuid::Uuid,
     next_handle: ExpandingCounter,
-    next_access: ExpandingCounter,
-    entries: BTreeMap<NodeHandle, NodeEntry>,
+    // Resolving a handle changes eviction order, but its original expiry stays fixed.
+    entries: LinkedHashMap<NodeHandle, NodeBinding>,
+    creation_order: LinkedHashMap<NodeHandle, TargetTime>,
 }
 
 impl NodeHandleStore {
@@ -229,8 +208,8 @@ impl NodeHandleStore {
             last_observed: TargetTime::new(0),
             namespace: uuid::Uuid::new_v4(),
             next_handle: ExpandingCounter(vec![1]),
-            next_access: ExpandingCounter(vec![1]),
-            entries: BTreeMap::new(),
+            entries: LinkedHashMap::new(),
+            creation_order: LinkedHashMap::new(),
         }
     }
 
@@ -248,29 +227,13 @@ impl NodeHandleStore {
         }
         self.last_observed = now;
         self.purge_expired(now);
-        if self.entries.len() >= self.capacity {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by(|(left_handle, left), (right_handle, right)| {
-                    left.last_access
-                        .cmp(&right.last_access)
-                        .then_with(|| left_handle.cmp(right_handle))
-                })
-                .map(|(handle, _)| handle.clone());
-            if let Some(handle) = oldest {
-                self.entries.remove(&handle);
-            }
+        if self.entries.len() >= self.capacity
+            && let Some((oldest, _)) = self.entries.pop_front()
+        {
+            self.creation_order.remove(&oldest);
         }
-        let access = self.next_access.take_and_increment();
-        self.entries.insert(
-            handle.clone(),
-            NodeEntry {
-                binding,
-                created_at: now,
-                last_access: access,
-            },
-        );
+        self.creation_order.insert(handle.clone(), now);
+        self.entries.insert(handle.clone(), binding);
         handle
     }
 
@@ -283,7 +246,7 @@ impl NodeHandleStore {
         handle: &NodeHandle,
         now: TargetTime,
     ) -> Result<NodeBinding, NodeResolutionError> {
-        Ok(self.live_entry(handle, now)?.binding.clone())
+        Ok(self.live_entry(handle, now)?.clone())
     }
 
     pub fn resolve(
@@ -292,20 +255,19 @@ impl NodeHandleStore {
         context: &NodeResolutionContext,
         now: TargetTime,
     ) -> Result<ResolvedNode, NodeResolutionError> {
-        let entry = self.live_entry(handle, now)?;
+        let binding = self.live_entry(handle, now)?;
 
-        if !entry.binding.frame_scope.same_route(&context.frame_scope)
-            || entry.binding.session_incarnation != context.session_incarnation
-            || entry.binding.target_incarnation != context.target_incarnation
+        if !binding.frame_scope.same_route(&context.frame_scope)
+            || binding.session_incarnation != context.session_incarnation
+            || binding.target_incarnation != context.target_incarnation
             || context
                 .required_snapshot_id
-                .is_some_and(|snapshot| snapshot != entry.binding.snapshot_id)
+                .is_some_and(|snapshot| snapshot != binding.snapshot_id)
         {
             return Err(NodeResolutionError::StaleNodeRef);
         }
-        if entry.binding.frame_document_epoch != context.frame_document_epoch
-            || entry
-                .binding
+        if binding.frame_document_epoch != context.frame_document_epoch
+            || binding
                 .frame_scope
                 .ancestors
                 .iter()
@@ -326,12 +288,8 @@ impl NodeHandleStore {
         if context.disabled {
             return Err(NodeResolutionError::NodeDisabled);
         }
-        let backend_node_id = entry.binding.backend_node_id;
-        let access = self.next_access.take_and_increment();
-        let Some(entry) = self.entries.get_mut(handle) else {
-            return Err(NodeResolutionError::StaleNodeRef);
-        };
-        entry.last_access = access;
+        let backend_node_id = binding.backend_node_id;
+        self.entries.to_back(handle);
         Ok(ResolvedNode { backend_node_id })
     }
 
@@ -339,7 +297,7 @@ impl NodeHandleStore {
         &mut self,
         handle: &NodeHandle,
         now: TargetTime,
-    ) -> Result<&NodeEntry, NodeResolutionError> {
+    ) -> Result<&NodeBinding, NodeResolutionError> {
         if self.ttl_millis.is_none() || now < self.last_observed {
             return Err(NodeResolutionError::StaleNodeRef);
         }
@@ -352,14 +310,15 @@ impl NodeHandleStore {
 
     fn purge_expired(&mut self, now: TargetTime) {
         let Some(ttl_millis) = self.ttl_millis else {
-            self.entries.clear();
             return;
         };
-        self.entries.retain(|_, entry| {
-            now.milliseconds()
-                .saturating_sub(entry.created_at.milliseconds())
-                < ttl_millis
-        });
+        while let Some((handle, created_at)) = self.creation_order.front() {
+            if now.milliseconds().saturating_sub(created_at.milliseconds()) < ttl_millis {
+                break;
+            }
+            self.entries.remove(handle);
+            self.creation_order.pop_front();
+        }
     }
 }
 
