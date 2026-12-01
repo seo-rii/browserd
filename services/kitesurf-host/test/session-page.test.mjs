@@ -72,3 +72,24 @@ test("only connected nodes from this document can yield stamped element handles"
   connected = false;
   await assert.rejects(run("resolveBrowserdNode", { nodeId: 2 }));
 });
+
+test("wheel success requires observable motion even when a delta is clamped", async () => {
+  const { documentCommand } = await import("../session-dom.mjs");
+  let scrollX = 0;
+  let scrollY = 90;
+  const pin = { target: { targetId: "target" }, epoch: 2, page: { call: { layoutMetrics: async () =>
+    ({ scrollX, scrollY, viewportWidth: 100, viewportHeight: 100, contentWidth: 200, contentHeight: 200 }) } } };
+  let dispatches = 0;
+  const wheel = (deltaX, deltaY, effect) => documentCommand({}, { method: "Kitesurf.actBrowserdPage",
+    params: { action: "scroll", deltaX, deltaY } }, pin, () => true, undefined, async (_, request, expected) => {
+    dispatches++;
+    assert.deepEqual(expected, { targetId: "target", generation: 1 });
+    assert.equal(request.params.type, "mouseWheel");
+    effect();
+    return {}; // The pinned engine also returns this when forwarding fails.
+  });
+  assert.deepEqual(await wheel(0, 50, () => { scrollY = 100; }), { ok: true });
+  await assert.rejects(wheel(0, 50, () => {}), /scroll outcome unconfirmed/);
+  assert.deepEqual(await wheel(20, 50, () => { scrollX = 20; }), { ok: true });
+  assert.equal(dispatches, 3);
+});
