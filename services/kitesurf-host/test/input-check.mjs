@@ -37,7 +37,7 @@ export async function qualifyGuardedInput(cdp, sessionId, signal) {
   const blocked = await read(`(() => {
     const field = document.createElement('input');
     document.body.appendChild(field);
-    field.value = 'original';
+    field.setAttribute('value', 'original');
     field.addEventListener('focus', () => { field.type = 'hidden'; });
     let effects = 0;
     for (const name of ['input', 'change']) field.addEventListener(name, () => { effects++; });
