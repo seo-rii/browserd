@@ -410,7 +410,8 @@ def private_json(path: Path, value: dict) -> None:
 def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
     """Report only source-verified Rust identifiers and locations."""
     name = rb"[a-z_][a-z0-9_]{0,127}"
-    case = rb"((?:" + name + rb"::){0,12}" + name + rb")"
+    qualified = rb"(?:" + name + rb"::){0,12}" + name
+    case = rb"(" + qualified + rb")"
     status = re.compile(rb"^test " + case + rb" \.\.\. FAILED\r?$", re.MULTILINE)
     summary = re.compile(rb"^    " + case + rb"\r?$")
     try:
@@ -460,20 +461,36 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
     report = {"failed_rust_tests": [item.decode("ascii") for item in names]}
     # Use a line from the libtest thread header, never an assertion, backtrace or error.
     # Absolute paths and characters outside ordinary repository identifiers are excluded.
-    panic = re.compile(rb"(?m)^thread '" + case + rb"'(?: \([0-9]{1,20}\))? panicked at "
+    panic = re.compile(rb"thread '(" + qualified + rb"|tokio-rt-worker)'(?: \([0-9]{1,20}\))? panicked at "
                        rb"((?:[a-z0-9_][a-z0-9_-]*/){0,12}[a-z0-9_][a-z0-9_-]*\.rs):"
-                       rb"([1-9][0-9]{0,6}):[1-9][0-9]{0,6}:\r?$")
+                       rb"([1-9][0-9]{0,6}):[1-9][0-9]{0,6}:")
+    section_header = re.compile(rb"---- " + case + rb" stdout ----")
+    section = None
     sites = {}
-    for match in panic.finditer(tail):
-        thread, path, line = match.groups()
-        leaf = thread.rsplit(b"::", 1)[-1]
-        if thread in failed and leaf in names and len(path) <= 256:
-            sites.setdefault(leaf, (path, int(line)))
+    worker_sites = {}
+    for header in tail.split(b"\n"):
+        header = header.removesuffix(b"\r")
+        if header.startswith(b"---- "):
+            match = section_header.fullmatch(header)
+            section = match[1] if match and match[1] in failed else None
+        elif header in {b"failures:", b"successes:"} or header.startswith(b"test result:"):
+            section = None
+        elif match := panic.fullmatch(header):
+            thread, path, line = match.groups()
+            if len(path) > 256:
+                continue
+            if thread == b"tokio-rt-worker":
+                if section is not None:
+                    worker_sites.setdefault((section, path), {})[int(line)] = None
+            elif thread in failed:
+                leaf = thread.rsplit(b"::", 1)[-1]
+                if leaf in names:
+                    sites.setdefault(leaf, (thread, path, int(line)))
     if not sites:
         return report
 
     # Get sizes, paths and object IDs from the commit itself, ignoring working tree files.
-    paths = {path for path, _ in sites.values()}
+    paths = {path for _, path, _ in sites.values()}
     try:
         files = subprocess.check_output(["git", "ls-tree", "-lz", "HEAD", "--", *sorted(paths)],
                                         cwd=root, stderr=subprocess.DEVNULL)
@@ -492,9 +509,14 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
                                                stderr=subprocess.DEVNULL)
             line_count = contents.count(b"\n") + int(bool(contents) and not contents.endswith(b"\n"))
             for leaf in sorted(set(test_declaration.findall(contents)).intersection(sites)):
-                header_path, line = sites[leaf]
+                thread, header_path, line = sites[leaf]
                 if header_path == path and line <= line_count:
-                    locations.append({"name": leaf.decode("ascii"), "path": path.decode("ascii"), "line": line})
+                    location = {"name": leaf.decode("ascii"), "path": path.decode("ascii"), "line": line}
+                    # These panics may include expected fault injection. Preserve capture order.
+                    worker_lines = [n for n in worker_sites.get((thread, path), ()) if n <= line_count]
+                    if worker_lines:
+                        location["tokio_worker_panic_lines"] = worker_lines[:8]
+                    locations.append(location)
         if locations:
             report["failed_rust_test_locations"] = locations
     except (OSError, ValueError, subprocess.SubprocessError):

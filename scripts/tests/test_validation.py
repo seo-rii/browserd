@@ -578,6 +578,37 @@ class ValidationTests(unittest.TestCase):
                        "invalid.example", "password", "assertion"):
             self.assertNotIn(marker, public)
 
+    def test_tokio_worker_panics_are_scoped_to_the_named_failed_test_and_committed_file(self):
+        root = self.source_tree("#[test]\nfn lost_reply() {}\n#[test]\nfn another_case() {}\n"
+                                "fn inject() {}\nfn peer() {}\n")
+        (root / "entry.rs").write_text((root / "entry.rs").read_text() + "// dirty line\n")
+        log = self.root / "output.txt"
+        worker = "thread 'tokio-rt-worker' (14) panicked at "
+        log.write_text("\n".join([
+            "test websocket::lost_reply ... FAILED",
+            "test another_case ... FAILED",
+            worker + "entry.rs:3:1:",  # Outside a libtest capture.
+            "failures:", "", "---- websocket::lost_reply stdout ----", "",
+            worker + "entry.rs:5:3:", "injected failure",
+            worker + "entry.rs:6:1:", "value=private-message",
+            worker + "entry.rs:5:3:",  # Repeated sites need only one line.
+            worker + "entry.rs:7:1:",  # Uncommitted line.
+            worker + "/private/secret.rs:2:1:",
+            worker + "untracked.rs:1:1:",
+            "thread 'websocket::lost_reply' (12) panicked at entry.rs:2:1:",
+            "---- other::lost_reply stdout ----", worker + "entry.rs:1:1:",
+            "---- another_case stdout ----", worker + "entry.rs:1:1:",
+            "thread 'another_case' panicked at entry.rs:4:1:",
+            "failures:", worker + "entry.rs:3:1:",
+        ]))
+        self.assertEqual(validation.rust_failure_diagnostics(log, root), {
+            "failed_rust_tests": ["another_case", "lost_reply"],
+            "failed_rust_test_locations": [
+                {"name": "another_case", "path": "entry.rs", "line": 4, "tokio_worker_panic_lines": [1]},
+                {"name": "lost_reply", "path": "entry.rs", "line": 2, "tokio_worker_panic_lines": [5, 6]},
+            ],
+        })
+
     def test_rust_diagnostics_skip_unverified_panic_locations(self):
         root = self.source_tree("#[test]\nfn checked_failure() {}\n")
         (root / "entry.rs").write_text("#[test]\nfn checked_failure() {}\n" * 50)
