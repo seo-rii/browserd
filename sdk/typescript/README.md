@@ -120,7 +120,10 @@ await client.createSession({ ...sessionOptions, checkpoint_ref: checkpointRef })
 ```
 
 Omit `backend` to use the server’s default for the requested session settings.
-Eligible single-page sessions use Kitesurf. For an explicit engine, pass
-`"backend": "kitesurf"` or `"backend": "chromium"`. Use Chromium for
-files, checkpoints and viewer control. When retrying with the same idempotency
-key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
+Eligible single-page sessions use Kitesurf. Pass `"requires_file_transfer": true`
+at creation if the workflow attaches files to a web page or collects browser downloads.
+The server selects Chromium for that session. Uploading artifacts to browserd or
+retrieving stored artifacts works with either engine.
+For an explicit engine, pass `"backend": "kitesurf"` or `"backend": "chromium"`.
+Use Chromium for checkpoints and viewer control. When retrying with the same
+idempotency key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)

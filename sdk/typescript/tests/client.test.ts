@@ -146,7 +146,7 @@ test("validates base URL and never propagates credentials, token, query, or frag
 test("sets authorization, request ID, idempotency and Prefer headers", async () => {
   const transport = scripted([jsonResponse(202, wire("operation_queued", { id: "op-1" }, "trace-1"))]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", token: "token", fetch: transport.fetch });
-  await client.createSession({ backend: "chromium" }, { requestId: "req-1", idempotencyKey: "idem-1", waitMs: 123 });
+  await client.createSession({ backend: "chromium", requires_file_transfer: false }, { requestId: "req-1", idempotencyKey: "idem-1", waitMs: 123 });
   assert.deepEqual(JSON.parse(String(transport.calls[0]!.init.body)), { backend: "chromium" });
   const headers = new Headers(transport.calls[0]!.init.headers);
   assert.equal(headers.get("authorization"), "Bearer token");

@@ -359,6 +359,9 @@ class BrowserdClient:
         idempotency_key: str | None = None,
         wait_ms: int | None = None,
     ) -> Operation:
+        if body.get("requires_file_transfer") is False:
+            body = dict(body)
+            del body["requires_file_transfer"]
         return cast(Operation, self._request(
             "POST",
             "/v1/sessions",

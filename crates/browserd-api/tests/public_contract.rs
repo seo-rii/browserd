@@ -672,3 +672,63 @@ fn generated_ids_used_by_headers_have_the_expected_versions() {
     assert_eq!(Uuid::new_v4().get_version(), Some(Version::Random));
     assert_eq!(Uuid::now_v7().get_version(), Some(Version::SortRand));
 }
+
+#[test]
+fn file_transfer_is_an_admission_option_and_false_keeps_the_legacy_hash()
+-> Result<(), Box<dyn Error>> {
+    use browserd_core::SessionBackend::{Chromium, Kitesurf};
+    use browserd_operations::CanonicalRequestHash;
+    let mut wire: serde_json::Value = serde_json::from_str(CREATE_JSON)?;
+    wire.as_object_mut().expect("request").remove("backend");
+    let legacy = serde_json::to_value(decode_session_create(&wire.to_string())?)?;
+    wire["requires_file_transfer"] = serde_json::json!(false);
+    let ordinary = decode_session_create(&wire.to_string())?;
+    assert_eq!(serde_json::to_value(&ordinary)?, legacy);
+    assert_eq!(
+        CanonicalRequestHash::from_session_create(&legacy),
+        CanonicalRequestHash::from_json(&legacy)
+    );
+    wire["requires_file_transfer"] = serde_json::json!(true);
+    let transfer = decode_session_create(&wire.to_string())?;
+    let new_request = serde_json::to_value(&transfer)?;
+    assert_ne!(
+        CanonicalRequestHash::from_session_create(&new_request),
+        CanonicalRequestHash::from_json(&new_request)
+    );
+    assert_ne!(
+        CanonicalRequestHash::from_session_create(&new_request),
+        CanonicalRequestHash::from_session_create(&legacy)
+    );
+    let service = InMemoryApiService::default();
+    let tenant = TenantId::new();
+    for (body, backend) in [(ordinary, Kitesurf), (transfer, Chromium)] {
+        let created = service.create_session_for_tenant_with_runtime(
+            tenant.clone(),
+            body,
+            &Uuid::new_v4().to_string(),
+            Instant::now(),
+            |_, request| {
+                assert_eq!(request.backend.unwrap_or_default(), backend);
+                Ok(SessionResource {
+                    backend,
+                    id: SessionId::new(),
+                    lifecycle: SessionLifecycle::Ready,
+                    incarnation: 1,
+                    requested_isolation: request.isolation.into(),
+                    effective_isolation: request.isolation.into(),
+                    metadata: request.metadata.clone(),
+                })
+            },
+        )?;
+        assert_eq!(
+            created
+                .data()
+                .operation()
+                .session()
+                .expect("created session")
+                .backend,
+            backend
+        );
+    }
+    Ok(())
+}

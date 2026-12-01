@@ -32,6 +32,9 @@ body, including whether `backend` was supplied. The first admission fixes
 the engine for that session. Retried requests recorded before migration keep
 their original Chromium assignment.
 
+Set `"requires_file_transfer": true` when the workflow will attach files to a web page
+or collect browser downloads so admission selects Chromium.
+
 ## Safety status
 
 This repository starts fail-closed. A build is not production-ready merely
