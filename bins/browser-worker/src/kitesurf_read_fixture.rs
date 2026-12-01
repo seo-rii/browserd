@@ -367,7 +367,7 @@ impl BrowserDriver for KitesurfDriver {
         }
         if let WorkerActionCommand::Screenshot { options } = action {
             let (guard, observation) = self.inspect(deadline)?;
-            self.screenshot_geometry(&guard, options)?;
+            self.screenshot_geometry(&guard, options, deadline)?;
             return Ok(observation);
         }
         let operation = self.operation(action)?;

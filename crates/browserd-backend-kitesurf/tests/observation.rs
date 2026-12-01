@@ -203,6 +203,101 @@ async fn session_capture_accepts_large_pngs_and_rejects_a_replaced_document() {
     server.await.expect("server");
 }
 
+#[tokio::test]
+async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_fallbacks() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use browserd_backend_kitesurf::{ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE};
+
+    // The 16x16 viewport is black. Every row below it is white.
+    fn page_png(height: u32) -> Vec<u8> {
+        let mut pixels = vec![0; 16 * height as usize];
+        pixels[16 * 16..].fill(255);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 16, height);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&pixels).expect("pixels");
+        writer.finish().expect("finish");
+        png
+    }
+    fn metrics(height: u32) -> Value {
+        json!({"cssContentSize":{"x":0,"y":0,"width":16,"height":height},
+               "browserdFullPageRasterLimits":{"maxWidth":4096,"maxHeight":16384,"maxPixels":16777216}})
+    }
+
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let pin = json!({"token":"00000000-0000-0000-0000-000000000111","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":url.as_str(),
+        "viewportWidth":16,"viewportHeight":16,"epoch":1,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+
+    let png = page_png(48);
+    let full = json!({"data":STANDARD.encode(&png)});
+    let fallback = json!({"data":STANDARD.encode(page_png(16))});
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        let inspect = "Kitesurf.inspectBrowserdPage";
+        let measure = "Page.getLayoutMetrics";
+        let capture = "Page.captureScreenshot";
+        for (method, result) in [
+            (inspect, pin.clone()),
+            (
+                measure,
+                json!({"cssContentSize":{"x":0,"y":0,"width":16,"height":24}}),
+            ),
+            (inspect, pin.clone()),
+            (measure, metrics(u32::MAX)),
+            (inspect, pin.clone()),
+            (measure, metrics(24)),
+            (capture, full),
+            (measure, metrics(48)),
+            (inspect, pin.clone()),
+            (inspect, pin.clone()),
+            (measure, metrics(16)),
+            (capture, fallback),
+            (measure, metrics(48)),
+        ] {
+            let req = request(&mut socket, method).await;
+            assert_eq!(req["sessionId"], "flat");
+            if method == capture {
+                assert_eq!(req["params"]["captureBeyondViewport"], true);
+                assert!(req["params"].get("clip").is_none());
+            }
+            send(
+                &mut socket,
+                json!({"id":req["id"],"sessionId":"flat","result":result}),
+            )
+            .await;
+        }
+    });
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    for reason in ["engine without raster limits", "oversized document"] {
+        assert!(
+            matches!(
+                page.session_full_page_screenshot(&guard).await,
+                Err(ObservationError::InvalidConfiguration
+                    | ObservationError::InvalidResult
+                    | ObservationError::Rejected)
+            ),
+            "{reason}"
+        );
+    }
+    let result = page
+        .session_full_page_screenshot(&guard)
+        .await
+        .expect("full document");
+    assert_eq!(result, (png, 16, 48));
+    assert!(matches!(
+        page.session_full_page_screenshot(&guard).await,
+        Err(ObservationError::InvalidResult | ObservationError::Rejected)
+    ));
+    server.await.expect("server");
+}
+
 async fn exercise_mock(last: LastReply) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("socket");

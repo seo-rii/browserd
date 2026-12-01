@@ -10,7 +10,7 @@ use std::{io::Cursor, net::SocketAddr, path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use browserd_cdp::{CdpCommand, CdpIncoming};
-use browserd_features::MAX_SCREENSHOT_BYTES;
+use browserd_features::{MAX_SCREENSHOT_BYTES, ScreenshotLimits, ScreenshotRequest};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -481,6 +481,67 @@ impl KitesurfPage {
         Ok(png)
     }
 
+    /// Preflights document geometry only on runtimes that enforce the same limits during rasterization.
+    pub async fn full_page_dimensions(&mut self) -> Result<(u32, u32), ObservationError> {
+        let metrics = self
+            .command("Page.getLayoutMetrics", json!({}), Route::Page)
+            .await?;
+        let limits = ScreenshotLimits::for_page(MAX_SCREENSHOT_BYTES);
+        let raster = &metrics["browserdFullPageRasterLimits"];
+        if raster["maxWidth"] != limits.max_width
+            || raster["maxHeight"] != limits.max_height
+            || raster["maxPixels"] != limits.max_pixels
+        {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        let content = &metrics["cssContentSize"];
+        let dimension = |key: &str, max: u32| {
+            let value = content[key]
+                .as_f64()
+                .ok_or(ObservationError::InvalidResult)?;
+            if !(value > 0.0 && value <= f64::from(max)) {
+                return Err(ObservationError::InvalidConfiguration);
+            }
+            Ok(value.ceil() as u32)
+        };
+        let width = dimension("width", limits.max_width)?;
+        let height = dimension("height", limits.max_height)?;
+        limits
+            .preflight(ScreenshotRequest {
+                width,
+                height,
+                capture_timeout: DEADLINE,
+            })
+            .map_err(|_| ObservationError::InvalidConfiguration)?;
+        Ok((width, height))
+    }
+
+    /// Captures the whole document, including content laid out while pending resources load.
+    pub async fn session_full_page_screenshot(
+        &mut self,
+        guard: &FixtureReadGuard,
+    ) -> Result<(Vec<u8>, u32, u32), ObservationError> {
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        self.full_page_dimensions().await?;
+        // With no clip Kitesurf drains the whole document and preserves fixed-element placement.
+        let result = self
+            .command(
+                "Page.captureScreenshot",
+                json!({"format":"png","fromSurface":true,"captureBeyondViewport":true}),
+                Route::Page,
+            )
+            .await?;
+        let (width, height) = self.full_page_dimensions().await?;
+        let max_decoded = 4 * ScreenshotLimits::for_page(MAX_SCREENSHOT_BYTES).max_pixels as usize;
+        let png = Self::decode_png(&result, width, height, max_decoded)?;
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        Ok((png, width, height))
+    }
+
     async fn capture_png(
         &mut self,
         params: Value,
@@ -491,6 +552,15 @@ impl KitesurfPage {
         let result = self
             .command("Page.captureScreenshot", params, Route::Page)
             .await?;
+        Self::decode_png(&result, width, height, max_decoded)
+    }
+
+    fn decode_png(
+        result: &Value,
+        width: u32,
+        height: u32,
+        max_decoded: usize,
+    ) -> Result<Vec<u8>, ObservationError> {
         let encoded = result["data"]
             .as_str()
             .ok_or(ObservationError::InvalidResult)?;

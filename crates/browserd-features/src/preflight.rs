@@ -39,6 +39,17 @@ pub struct PreflightReceipt {
 }
 
 impl ScreenshotLimits {
+    /// Resource budget for screenshots produced by a browser session.
+    pub const fn for_page(max_encoded_bytes: u64) -> Self {
+        Self {
+            max_width: 4096,
+            max_height: 16384,
+            max_pixels: 16_777_216,
+            max_encoded_bytes,
+            max_capture_time: Duration::from_secs(60),
+        }
+    }
+
     pub fn preflight(self, request: ScreenshotRequest) -> Result<PreflightReceipt, PreflightError> {
         if self.max_width == 0
             || self.max_height == 0
