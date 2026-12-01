@@ -522,6 +522,80 @@ async fn redis_fleet_only_reserved_expiry_releases_capacity_exposed_unknown_stay
 }
 
 #[tokio::test]
+async fn redis_fleet_get_and_scan_release_unexposed_admissions_without_a_ready_worker() {
+    let Some(f) = fixture("fleet-idle-expiry", config(1, 2, vec![])).await else {
+        return;
+    };
+    let tenant = TenantId::new();
+    observe(&f, f.identity.clone(), 1, 0, 2, WorkerReadiness::Ready).await;
+    let reserved = reserve(&f, tenant.clone()).await;
+    observe(&f, f.identity.clone(), 2, 0, 2, WorkerReadiness::Unready).await;
+    let first = request(tenant.clone());
+    let second = request(tenant);
+    for queued in [&first, &second] {
+        f.store
+            .enqueue_session_admission(queued.clone())
+            .await
+            .expect("enqueue");
+    }
+    // The gateway polls and runs maintenance while capacity is absent. It does not schedule.
+    floor(
+        &f,
+        u64::try_from(second.admission_deadline().timestamp_millis()).expect("positive deadline")
+            + 1,
+    )
+    .await;
+    let polled = f
+        .store
+        .get_session_admission(second.key())
+        .await
+        .expect("poll read")
+        .expect("retained admission");
+    assert_eq!(polled.state(), GatewaySessionAdmissionState::Expired);
+    let page = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::default(), 8)
+        .await
+        .expect("offline maintenance");
+    assert_eq!(page.examined(), 3);
+    assert_eq!(page.admissions().len(), 3);
+    assert!(
+        page.admissions()
+            .iter()
+            .all(|row| row.state() == GatewaySessionAdmissionState::Expired)
+    );
+    let preserved = f
+        .store
+        .get_session_admission(reserved.request().key())
+        .await
+        .expect("poll read")
+        .expect("retained admission");
+    assert_eq!(preserved.reservation(), reserved.reservation());
+    assert_eq!(
+        f.store
+            .get_session_admission(second.key())
+            .await
+            .expect("poll again")
+            .expect("retained admission"),
+        polled
+    );
+
+    let totals: String = redis::cmd("HGET")
+        .arg(format!("{}:fleet:v1:state", f.base.prefix))
+        .arg("totals")
+        .query_async(&mut connection(&f).await)
+        .await
+        .expect("durable accounting");
+    let totals: serde_json::Value = serde_json::from_str(&totals).expect("accounting JSON");
+    assert_eq!(totals["records"], 3);
+    assert_eq!(totals["queued"], 0);
+    assert_eq!(totals["queued_tenants"], 0);
+    assert_eq!(totals["live"], 0);
+    assert_eq!(totals["resources"], serde_json::json!([0, 0, 0, 0, 0, 0]));
+    delete_fixture(&f.base).await;
+}
+
+#[tokio::test]
 async fn redis_fleet_weighted_drr_survives_restart_and_preserves_fifo() {
     let a = TenantId::new();
     let b = TenantId::new();
