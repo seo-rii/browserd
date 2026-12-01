@@ -83,6 +83,15 @@ if (page.next_cursor !== null) {
 }
 ```
 
+To read a stored artifact as a `Uint8Array`, request a token and consume it once.
+The method buffers the complete file and accepts an optional `AbortSignal`. Request
+a fresh token after an interrupted download.
+
+```ts
+const { download_token } = await client.createArtifactDownloadToken(sessionId, artifactId);
+const bytes = await client.getArtifactContent(sessionId, artifactId, download_token);
+```
+
 Attach available artifacts from the same session to a file input obtained with
 `query_all`. The capability needs `browser:act` and `artifact:read`. File paths
 are managed by the server; send only artifact IDs. Upload basenames are preserved.

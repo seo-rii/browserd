@@ -80,6 +80,14 @@ if page["next_cursor"] is not None:
     next_page = client.list_artifacts("ses-...", after=page["next_cursor"])
 ```
 
+To read a stored artifact as `bytes`, request a token and consume it once.
+The method buffers the complete file. Request a fresh token after an interrupted download.
+
+```python
+ticket = client.create_artifact_download_token(session_id, artifact_id)
+data = client.get_artifact_content(session_id, artifact_id, ticket["download_token"])
+```
+
 Attach available artifacts from the same session to a file input obtained with
 `query_all`. The capability needs `browser:act` and `artifact:read`. File paths
 are managed by the server; send only artifact IDs. Upload basenames are preserved.

@@ -11,6 +11,7 @@ from browserd import (
     DispatchUncertainError,
     EventGapError,
     Response,
+    TransportError,
 )
 
 
@@ -44,6 +45,33 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_artifact_content_consumes_the_token_once_and_returns_bytes(self):
+        token = "a" * 64
+        binary = b"\x00\xff<binary>"
+        for data in (binary, b""):
+            transport = ScriptedTransport([Response(200, {
+                "Content-Type": "application/octet-stream", "Content-Length": str(len(data)),
+            }, data)])
+            client = BrowserdClient("https://api.example/prefix", token="capability", transport=transport)
+            self.assertEqual(client.get_artifact_content("s/a", "f/a", token, request_id="request"), data)
+            method, url, headers, body, _ = transport.calls[0]
+            self.assertEqual((method, url, body), ("GET", "https://api.example/prefix/v1/sessions/s%2Fa/artifacts/f%2Fa/content", None))
+            self.assertEqual(headers["Authorization"], "Bearer capability")
+            self.assertEqual(headers["X-Browserd-Download-Token"], token)
+            self.assertEqual(headers["X-Request-Id"], "request")
+
+        for reply, failure in [
+            (Response(200, {"Content-Type": "application/octet-stream", "Content-Length": "10"}, b"abc"), TransportError),
+            (response(200, wire("artifact")), TransportError),
+            (OSError("connection lost"), TransportError),
+            (response(503, {"error": {"code": "overloaded", "message": "busy", "retryable": True}}), BrowserdError),
+        ]:
+            transport = ScriptedTransport([reply])
+            client = BrowserdClient("https://api.example", transport=transport)
+            with self.assertRaises(failure):
+                client.get_artifact_content("s", "f", token)
+            self.assertEqual(len(transport.calls), 1)
+
     def test_query_all_preserves_frame_paths_without_adding_legacy_fields(self):
         transport = ScriptedTransport([
             response(200, wire("action_queued", {"action_id": "act-query", "status": "succeeded"}))

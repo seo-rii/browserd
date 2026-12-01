@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from ._wire import decode_success
 
@@ -257,7 +257,7 @@ class EventGapError(Exception):
         self.latest_cursor = latest_cursor
 
 
-ReplayMode = Literal["read", "pre-dispatch", "unsafe"]
+ReplayMode = Literal["read", "pre-dispatch", "unsafe", "consume"]
 Sleep = Callable[[float], None]
 
 _PRE_DISPATCH_CODES = frozenset(
@@ -284,6 +284,11 @@ _TERMINAL_ACTIONS = frozenset(
 )
 
 
+class _NoDownloadRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _urllib_transport(
     method: str,
     url: str,
@@ -292,8 +297,12 @@ def _urllib_transport(
     timeout: float,
 ) -> Response:
     request = Request(url, data=body, headers=dict(headers), method=method)
+    # Keep single-use download credentials on the requested endpoint.
+    open_request = urlopen
+    if "X-Browserd-Download-Token" in headers:
+        open_request = build_opener(_NoDownloadRedirect).open
     try:
-        with urlopen(request, timeout=timeout) as opened:
+        with open_request(request, timeout=timeout) as opened:
             return Response(
                 status=opened.status,
                 headers=dict(opened.headers.items()),
@@ -704,6 +713,25 @@ class BrowserdClient:
             ),
         )
 
+    def get_artifact_content(
+        self,
+        session_id: str,
+        artifact_id: str,
+        download_token: str,
+        *,
+        request_id: str | None = None,
+    ) -> bytes:
+        """Consume one download token and return the complete artifact in memory."""
+        if any(part in {"", ".", ".."} for part in (session_id, artifact_id)):
+            raise ValueError("invalid artifact path")
+        return cast(bytes, self._request(
+            "GET",
+            f"/v1/sessions/{self._segment(session_id)}/artifacts/{self._segment(artifact_id)}/content",
+            replay="consume",
+            download_token=download_token,
+            request_id=request_id,
+        ))
+
     def list_approvals(
         self,
         *,
@@ -837,7 +865,8 @@ class BrowserdClient:
         request_id: str | None = None,
         idempotency_key: str | None = None,
         wait_ms: int | None = None,
-    ) -> JsonObject:
+        download_token: str | None = None,
+    ) -> JsonObject | bytes:
         request_id = request_id or str(uuid.uuid4())
         if replay == "pre-dispatch":
             idempotency_key = idempotency_key or str(uuid.uuid4())
@@ -845,6 +874,10 @@ class BrowserdClient:
             "Accept": "application/json",
             "X-Request-Id": request_id,
         }
+        if download_token is not None:
+            headers["Accept"] = "application/octet-stream"
+            headers["Accept-Encoding"] = "identity"
+            headers["X-Browserd-Download-Token"] = download_token
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         payload = None
@@ -871,16 +904,29 @@ class BrowserdClient:
                     self.sleep(self.retry_base * (2**attempt))
                     attempt += 1
                     continue
-                if replay != "read":
+                if replay in {"unsafe", "pre-dispatch"}:
                     raise DispatchUncertainError(request_id, idempotency_key, cause) from cause
                 raise TransportError(request_id, cause) from cause
 
             try:
+                if replay == "consume" and 200 <= response.status < 300:
+                    content_type = self._header(response.headers, "content-type") or ""
+                    media_type = content_type.split(";", 1)[0].strip().lower()
+                    if response.status != 200 or media_type != "application/octet-stream":
+                        raise ValueError("unexpected artifact content response")
+                    if (self._header(response.headers, "content-encoding") or "identity").lower() != "identity":
+                        raise ValueError("unexpected artifact content encoding")
+                    length = self._header(response.headers, "content-length")
+                    if length is not None and (
+                        not length.isascii() or not length.isdigit() or int(length) != len(response.body)
+                    ):
+                        raise ValueError("incomplete artifact content")
+                    return response.body
                 decoded = json.loads(response.body) if response.body else None
                 if 200 <= response.status < 300:
                     return decode_success(decoded, method, path)
             except (UnicodeDecodeError, ValueError) as cause:
-                if replay != "read":
+                if replay in {"unsafe", "pre-dispatch"}:
                     raise DispatchUncertainError(
                         request_id, idempotency_key, cause
                     ) from cause

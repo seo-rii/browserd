@@ -7,6 +7,7 @@ import {
   BrowserdError,
   DispatchUncertainError,
   EventGapError,
+  TransportError,
   type ArtifactListPage,
   type FetchLike,
 } from "../src/index.ts";
@@ -40,6 +41,41 @@ function scripted(responses: Array<Response | Error>): { fetch: FetchLike; calls
   };
   return { fetch, calls };
 }
+
+test("artifact content consumes its token once and returns binary bytes", async () => {
+  const token = "a".repeat(64);
+  for (const bytes of [new Uint8Array([0, 255, 10]), new Uint8Array()]) {
+    const transport = scripted([new Response(bytes, { headers: {
+      "content-type": "application/octet-stream", "content-length": String(bytes.length),
+    } })]);
+    const client = new BrowserdClient({ baseUrl: "https://api.example/prefix", token: "capability", fetch: transport.fetch });
+    const { signal } = new AbortController();
+    assert.deepEqual(await client.getArtifactContent("s/a", "f/a", token, { requestId: "request", signal }), bytes);
+    const { url, init } = transport.calls[0];
+    assert.equal(url, "https://api.example/prefix/v1/sessions/s%2Fa/artifacts/f%2Fa/content");
+    assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.signal, signal);
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("authorization"), "Bearer capability");
+    assert.equal(headers.get("x-browserd-download-token"), token);
+    assert.equal(headers.get("x-request-id"), "request");
+  }
+  for (const [reply, failure] of [
+    [new Response(new Uint8Array([1]), { headers: { "content-type": "application/octet-stream", "content-length": "10" } }), TransportError],
+    [jsonResponse(200, wire("artifact")), TransportError],
+    [new Response(new ReadableStream({ start(controller) { controller.error(new Error("incomplete body")); } }), {
+      headers: { "content-type": "application/octet-stream" },
+    }), TransportError],
+    [new Error("connection lost"), TransportError],
+    [jsonResponse(503, { error: { code: "overloaded", message: "busy", retryable: true } }), BrowserdError],
+  ] as const) {
+    const transport = scripted([reply]);
+    const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+    await assert.rejects(client.getArtifactContent("s", "f", token), failure);
+    assert.equal(transport.calls.length, 1);
+  }
+});
 
 test("query_all forwards frame paths without adding one to legacy actions", async () => {
   const transport = scripted(Array.from({ length: 3 }, () => jsonResponse(200, wire("action_queued", {
