@@ -1,0 +1,42 @@
+diff --git a/packages/engine/src/cdp/dom.ts b/packages/engine/src/cdp/dom.ts
+index 883896be8305047e8651fbe0101c2a8167159a13..c9e1b3081072bf43b3d5da9d76d6df0c88cc4785 100644
+--- a/packages/engine/src/cdp/dom.ts
++++ b/packages/engine/src/cdp/dom.ts
+@@ -671,15 +671,16 @@ export function ensurePageScript(
+   }
+   const rpcStart = dctx.analytics.now();
+   // Page reads wait for the lazy isolate to finish its initial about:blank setup.
+-  target.blankReady = stub
+-    .navigate("", "about:blank", {
++  const navigateBlank = async () =>
++    stub.navigate("", "about:blank", {
+       connectionId: dctx.connectionId,
+       cookieKey: cookieKeyFor(dctx.connectionId, target.browserContextId),
+       bindingNames:
+         dctx.browser.pendingBindings.size > 0
+           ? Array.from(dctx.browser.pendingBindings)
+           : undefined,
+-    })
++    });
++  const ready: Promise<void> = navigateBlank()
+     .then(async () => {
+       const firstRpcMs = dctx.analytics.now() - rpcStart;
+       const wsUpgradeMs = initTimings.wsUpgradeMs ?? 0;
+@@ -712,6 +713,9 @@ export function ensurePageScript(
+         }
+       }
+       await reconcileTools(dctx, target);
++      // Leave failed and superseding initializations fenced. Only this live stub can
++      // advertise that its initial document and bindings have finished installing.
++      if (target.pageScript === stub && target.blankReady === ready) target.blankReady = null;
+     })
+     .catch((err) => {
+       console.warn(
+@@ -719,6 +723,7 @@ export function ensurePageScript(
+         err instanceof Error ? err.message : String(err),
+       );
+     });
++  target.blankReady = ready;
+   return stub;
+ }
+
