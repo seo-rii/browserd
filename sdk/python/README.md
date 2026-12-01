@@ -38,6 +38,9 @@ consumed by both SDK suites.
 Mutating transport uncertainty raises `DispatchUncertainError` without replay. An
 `outcome_unknown` action remains a normal terminal response and is never automatically retried.
 Expired event cursors raise `EventGapError` so callers can poll authoritative resource state.
+Writes stop at redirects so the HTTP client cannot send a second request or change its
+method. Custom transports must preserve that behavior.
+
 Base URLs must be HTTP(S) and cannot contain credentials, query parameters, or fragments.
 
 Run tests with `PYTHONPATH=. python3 -m unittest discover -s tests -v`.

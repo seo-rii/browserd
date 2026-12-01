@@ -284,7 +284,7 @@ _TERMINAL_ACTIONS = frozenset(
 )
 
 
-class _NoDownloadRedirect(HTTPRedirectHandler):
+class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -297,10 +297,10 @@ def _urllib_transport(
     timeout: float,
 ) -> Response:
     request = Request(url, data=body, headers=dict(headers), method=method)
-    # Keep single-use download credentials on the requested endpoint.
+    # A redirect can reissue a write or change its method. Token consumption is also single-use.
     open_request = urlopen
-    if "X-Browserd-Download-Token" in headers:
-        open_request = build_opener(_NoDownloadRedirect).open
+    if method != "GET" or "X-Browserd-Download-Token" in headers:
+        open_request = build_opener(_NoRedirect).open
     try:
         with open_request(request, timeout=timeout) as opened:
             return Response(
@@ -909,6 +909,8 @@ class BrowserdClient:
                 raise TransportError(request_id, cause) from cause
 
             try:
+                if method != "GET" and 300 <= response.status < 400:
+                    raise ValueError("unexpected redirect for a browserd write")
                 if replay == "consume" and 200 <= response.status < 300:
                     content_type = self._header(response.headers, "content-type") or ""
                     media_type = content_type.split(";", 1)[0].strip().lower()
