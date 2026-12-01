@@ -48,11 +48,15 @@ struct StaticAuth {
 }
 
 struct DownloadFixture {
+    size_bytes: u64,
+    chunks: Vec<Vec<u8>>,
+    read_error: bool,
     consumed: AtomicBool,
     aborted: Arc<AtomicBool>,
 }
 
 struct DownloadChunks {
+    read_error: bool,
     chunks: std::collections::VecDeque<Vec<u8>>,
     aborted: Arc<AtomicBool>,
 }
@@ -60,6 +64,9 @@ struct DownloadChunks {
 #[async_trait]
 impl browserd_http::ArtifactBody for DownloadChunks {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ApiError> {
+        if self.read_error {
+            return Err(ApiError::invalid_request("read failed"));
+        }
         Ok(self.chunks.pop_front())
     }
     fn abort(&mut self) {
@@ -83,9 +90,10 @@ impl browserd_http::ArtifactTransport for DownloadFixture {
             return Err(ApiError::invalid_request("consumed"));
         }
         Ok(browserd_http::ArtifactDownloadBody {
-            size_bytes: 5,
+            size_bytes: self.size_bytes,
             stream: Box::new(DownloadChunks {
-                chunks: [b"he".to_vec(), b"llo".to_vec()].into(),
+                chunks: self.chunks.clone().into(),
+                read_error: self.read_error,
                 aborted: Arc::clone(&self.aborted),
             }),
         })
@@ -96,6 +104,9 @@ impl browserd_http::ArtifactTransport for DownloadFixture {
 async fn artifact_content_stream_keeps_admission_and_uses_fixed_safe_headers()
 -> Result<(), Box<dyn Error>> {
     let fixture = Arc::new(DownloadFixture {
+        size_bytes: 5,
+        chunks: vec![b"he".to_vec(), b"llo".to_vec()],
+        read_error: false,
         consumed: AtomicBool::new(false),
         aborted: Arc::new(AtomicBool::new(false)),
     });
@@ -150,9 +161,57 @@ async fn artifact_content_stream_keeps_admission_and_uses_fixed_safe_headers()
 }
 
 #[tokio::test]
+async fn zero_length_download_verifies_eof_before_committing_http_success()
+-> Result<(), Box<dyn Error>> {
+    let path = format!(
+        "/v1/sessions/{}/artifacts/{}/content",
+        SessionId::new(),
+        browserd_core::ArtifactId::new()
+    );
+    for (chunks, read_error, status) in [
+        (vec![vec![1]], false, StatusCode::NOT_FOUND),
+        (vec![], true, StatusCode::NOT_FOUND),
+        (vec![], false, StatusCode::OK),
+    ] {
+        let fixture = Arc::new(DownloadFixture {
+            size_bytes: 0,
+            chunks,
+            read_error,
+            consumed: AtomicBool::new(false),
+            aborted: Arc::new(AtomicBool::new(false)),
+        });
+        let app = browserd_http::router_with_artifacts(
+            HttpConfig::default(),
+            Arc::new(InMemoryApiService::default()),
+            Arc::new(StaticAuth {
+                principal: principal(&["artifact:read"])?,
+            }),
+            Arc::new(RejectViewer),
+            Arc::new(StaticReadiness(true)),
+            Some(fixture.clone()),
+        );
+        let request = Request::builder()
+            .uri(&path)
+            .header("authorization", "Bearer valid")
+            .header("x-browserd-download-token", "a".repeat(64))
+            .body(Body::empty())?;
+        let response = app.oneshot(request).await?;
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            assert_eq!(response.headers()["content-length"], "0");
+        }
+        assert!(fixture.aborted.load(Ordering::SeqCst));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn artifact_scope_and_duplicate_token_reject_before_consuming_and_drop_aborts()
 -> Result<(), Box<dyn Error>> {
     let fixture = Arc::new(DownloadFixture {
+        size_bytes: 5,
+        chunks: vec![b"he".to_vec(), b"llo".to_vec()],
+        read_error: false,
         consumed: AtomicBool::new(false),
         aborted: Arc::new(AtomicBool::new(false)),
     });

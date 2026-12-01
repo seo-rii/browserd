@@ -1175,12 +1175,19 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
             Ok(download) => download,
             Err(_) => return transport_error(StatusCode::NOT_FOUND, "artifact_not_found"),
         };
-        let stream = futures::stream::unfold(
-            Some(DownloadBodyGuard {
-                stream: download.stream,
-                _admission,
-            }),
-            |state| async move {
+        let mut guard = DownloadBodyGuard {
+            stream: download.stream,
+            _admission,
+        };
+        let body = if download.size_bytes == 0 {
+            // HTTP completes a zero-length response at its headers. Check the worker EOF
+            // (including its integrity result) before the client can observe success.
+            if !matches!(guard.stream.next_chunk().await, Ok(None)) {
+                return transport_error(StatusCode::NOT_FOUND, "artifact_not_found");
+            }
+            Body::empty()
+        } else {
+            Body::from_stream(futures::stream::unfold(Some(guard), |state| async move {
                 let mut guard = state?;
                 match guard.stream.next_chunk().await {
                     Ok(Some(chunk)) => Some((Ok::<_, std::io::Error>(chunk), Some(guard))),
@@ -1190,9 +1197,9 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
                         None,
                     )),
                 }
-            },
-        );
-        let mut response = Response::new(Body::from_stream(stream));
+            }))
+        };
+        let mut response = Response::new(body);
         let headers = response.headers_mut();
         headers.insert(
             CONTENT_TYPE,
