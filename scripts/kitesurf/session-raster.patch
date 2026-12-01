@@ -1,0 +1,330 @@
+diff --git a/packages/engine/src/cdp/page.ts b/packages/engine/src/cdp/page.ts
+index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb3faf7fd3 100644
+--- a/packages/engine/src/cdp/page.ts
++++ b/packages/engine/src/cdp/page.ts
+@@ -35,6 +35,7 @@ import {
+   resolveTarget,
+   sessionOf,
+   stubQueryDom,
++  type PageSession,
+   type QueryDomResult,
+ } from "./page-session.ts";
+ import { emitOopifExecutionContext, emitOopifExecutionContextDestroyed } from "./runtime.ts";
+@@ -237,6 +238,11 @@ const DEFAULT_IMAGE_QUALITY = 80;
+ // At 16 MiB that leaves room for a 40-60 MB baseline in a 128 MB isolate.
+ const MAX_SCREENSHOT_ENCODED_BYTES = 16 * 1024 * 1024;
+ const MAX_SCREENSHOT_DIMENSION = 65_535;
++const browserdFullPageRasterLimits = Object.freeze({
++  maxWidth: 4096,
++  maxHeight: 16_384,
++  maxPixels: 16_777_216,
++});
+ // The band rasterizer walks the whole scene once per 128-row band, so a large area is minutes of
+ // work even when both sides are legal. 64M px admits a 1280x40000 full-page capture.
+ const MAX_SCREENSHOT_PIXELS = 64 * 1024 * 1024;
+@@ -455,25 +461,75 @@ function assertSupportedClipScale(
+   throw new Error("Page.captureScreenshot failed: clip.scale other than 1 is not supported");
+ }
+
++type ScreenshotDocument = () => PageSession;
++
++function screenshotDocument(
++  ctx: DispatchCtx,
++  target: TargetState,
++  req: CdpRequestOf<"Page.captureScreenshot">,
++): ScreenshotDocument | undefined {
++  if (!req.params || !("browserdDocumentGeneration" in req.params)) return undefined;
++  const generation = req.params.browserdDocumentGeneration;
++  const pinned = sessionOf(ctx, target).pin();
++  const frames = Array.from(target.frames, ([id, frame]) => ({
++    id, frame, loader: frame.loaderId, stub: frame.pageScript, detached: frame.detached,
++  }));
++  return () => {
++    if (
++      !Number.isSafeInteger(generation) ||
++      generation !== target.navigateGeneration ||
++      !pinned?.isLive() ||
++      target.blankReady ||
++      target.pendingNavAbort ||
++      ctx.browser.wsClosing ||
++      ctx.browser.targets.get(target.targetId) !== target ||
++      !req.sessionId ||
++      !target.sessions.has(req.sessionId) ||
++      frames.length !== target.frames.size ||
++      frames.some(({ id, frame, loader, stub, detached }) =>
++        target.frames.get(id) !== frame || frame.loaderId !== loader ||
++        frame.pageScript !== stub || frame.detached !== detached)
++    ) {
++      throw new Error("Page.captureScreenshot failed: browserd document changed");
++    }
++    return pinned;
++  };
++}
++
+ // A clip wins; otherwise a beyond-viewport capture spans the document, and the viewport is the
+ // fallback for both.
+ async function resolveScreenshotCapture(
+   ctx: DispatchCtx,
+   target: TargetState,
+   params: Protocol.Page.CaptureScreenshotRequest | undefined,
++  document?: ScreenshotDocument,
+ ): Promise<ScreenshotCapture> {
++  const pinned = document?.();
+   const requestedClip = readScreenshotClipRect(params?.clip);
+   const fullDocument = !requestedClip && params?.captureBeyondViewport === true;
+-  const metrics = fullDocument ? await sessionOf(ctx, target).callIfLive.layoutMetrics({}) : null;
++  const metrics = fullDocument
++    ? await (pinned ?? sessionOf(ctx, target)).callIfLive.layoutMetrics({})
++    : null;
++  if (pinned && fullDocument && !metrics) {
++    throw new Error("Page.captureScreenshot failed: browserd document metrics unavailable");
++  }
+   const clip =
+     requestedClip ??
+     (metrics ? { x: 0, y: 0, width: metrics.contentWidth, height: metrics.contentHeight } : null);
+-  return {
+-    clip,
+-    fullDocument,
+-    width: Math.ceil(clip?.width ?? target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH),
+-    height: Math.ceil(clip?.height ?? target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT),
+-  };
++  const width = Math.ceil(clip?.width ?? target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH);
++  const height = Math.ceil(clip?.height ?? target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT);
++  // Check every measurement, including growth during the resource drain, before raster allocation.
++  if (fullDocument) {
++    const { maxWidth, maxHeight, maxPixels } = browserdFullPageRasterLimits;
++    if (
++      !(width > 0 && width <= maxWidth) ||
++      !(height > 0 && height <= maxHeight) ||
++      width * height > maxPixels
++    ) {
++      throw new Error("Page.captureScreenshot failed: full document outside browserd raster limits");
++    }
++  }
++  return { clip, fullDocument, width, height };
+ }
+
+ // The drain can land resources that grow the document, so a full-document capture measures again.
+@@ -483,9 +539,10 @@ async function remeasureAfterDrain(
+   params: Protocol.Page.CaptureScreenshotRequest | undefined,
+   capture: ScreenshotCapture,
+   format: ScreenshotFormat,
++  document?: ScreenshotDocument,
+ ): Promise<ScreenshotCapture> {
+   if (!capture.fullDocument) return capture;
+-  const remeasured = await resolveScreenshotCapture(ctx, target, params);
++  const remeasured = await resolveScreenshotCapture(ctx, target, params, document);
+   if (!remeasured.clip) return capture;
+   assertScreenshotRasterLimits(remeasured.width, remeasured.height, format);
+   return remeasured;
+@@ -666,7 +723,9 @@ function firstConsoleWarningOrError(entries: ConsoleEntry[] | undefined): string
+ // are 1 and the deprecated device-pixel fields equal the CSS ones.
+ function layoutMetricsResponse(
+   m: QueryDomResult<"layoutMetrics">,
+-): Protocol.Page.GetLayoutMetricsResponse {
++): Protocol.Page.GetLayoutMetricsResponse & {
++  browserdFullPageRasterLimits: typeof browserdFullPageRasterLimits;
++} {
+   const layoutViewport: Protocol.Page.LayoutViewport = {
+     pageX: m.scrollX,
+     pageY: m.scrollY,
+@@ -690,6 +749,7 @@ function layoutMetricsResponse(
+     height: m.contentHeight,
+   };
+   return {
++    browserdFullPageRasterLimits,
+     layoutViewport,
+     visualViewport,
+     contentSize,
+@@ -960,7 +1020,9 @@ export const pageDomain = defineDomain("Page", {
+             : DEFAULT_IMAGE_QUALITY;
+         const omitBackground = req.params?.omitBackground === true;
+         assertSupportedClipScale(req.params?.clip, target.deviceScaleFactor);
+-        let capture = await resolveScreenshotCapture(ctx, target, req.params);
++        const document = screenshotDocument(ctx, target, req);
++        let capture = await resolveScreenshotCapture(ctx, target, req.params, document);
++        document?.();
+         let clip = capture.clip;
+         assertScreenshotRasterLimits(capture.width, capture.height, format);
+
+@@ -1010,12 +1072,16 @@ export const pageDomain = defineDomain("Page", {
+             clearTimerIfSet(__graceTimer);
+           }
+           const __drainMs = Date.now() - __drainStart;
++          document?.();
+           await captureOopifFrames(
+             ctx,
+             target,
+             __drainStart + RENDER_DRAIN_TIMEOUT_MS + RENDER_DRAIN_GRACE_MS - Date.now(),
++            document,
+           );
+-          capture = await remeasureAfterDrain(ctx, target, req.params, capture, format);
++          document?.();
++          capture = await remeasureAfterDrain(ctx, target, req.params, capture, format, document);
++          document?.();
+           clip = capture.clip;
+           const __rpcStart = Date.now();
+           const viaRenderer = await renderViaPageRenderer(ctx, target, {
+@@ -1024,11 +1090,12 @@ export const pageDomain = defineDomain("Page", {
+             omitBackground,
+             ...(clip ? { clip } : {}),
+             ...(clip && capture.fullDocument ? { documentCrop: true } : {}),
+-            encodedLimit: MAX_SCREENSHOT_ENCODED_BYTES,
++            encodedLimit: document ? 8 * 1024 * 1024 : MAX_SCREENSHOT_ENCODED_BYTES,
+             ...(ctx.browser.screencasts.has(target.targetId)
+               ? {}
+               : { partialKey: partialKeyFor(ctx, target) }),
+           });
++          document?.();
+           const __rpcMs = Date.now() - __rpcStart;
+           const __drainDetail =
+             drainInfo &&
+@@ -1044,7 +1111,7 @@ export const pageDomain = defineDomain("Page", {
+             // A navigation that started during the capture unloads this document; capture its
+             // replacement, as Chrome captures whatever document is committed.
+             const replaced = !!target.blankReady || target.navigateGeneration !== generation;
+-            if (replaced && attempt < SCREENSHOT_NAVIGATION_ATTEMPTS) {
++            if (!document && replaced && attempt < SCREENSHOT_NAVIGATION_ATTEMPTS) {
+               ps = await sessionOf(ctx, target).ready();
+               capture = await resolveScreenshotCapture(ctx, target, req.params);
+               clip = capture.clip;
+@@ -3860,13 +3927,20 @@ function admitChildFrame(budget: ChildFrameBudget, at: string): boolean {
+
+ const OOPIF_POLL_TIMEOUT_MS = 10_000;
+
+-async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<void> {
++async function pollOopifFrames(
++  ctx: DispatchCtx,
++  target: TargetState,
++  document?: ScreenshotDocument,
++): Promise<void> {
+   const parentPs = target.pageScript;
+   if (!parentPs) return;
+   for (const f of target.frames.values()) {
++    document?.();
++    if (document && f.detached) continue;
+     const child = f.pageScript;
+     if (!child) {
+       if (
++        !document &&
+         f.oopifBlocked &&
+         !f.requestBlocked &&
+         !f.detached &&
+@@ -3877,7 +3951,7 @@ async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<v
+       }
+       continue;
+     }
+-    await pollOopifFrame(ctx, target, f, child, parentPs);
++    await pollOopifFrame(ctx, target, f, child, parentPs, document);
+   }
+ }
+
+@@ -3901,8 +3975,10 @@ async function captureOopifFrames(
+   ctx: DispatchCtx,
+   target: TargetState,
+   budgetMs: number,
++  document?: ScreenshotDocument,
+ ): Promise<void> {
+-  const pass = oopifPass(ctx, target);
++  // A guarded capture only refreshes frames already attached to its pinned document.
++  const pass = document ? pollOopifFrames(ctx, target, document) : oopifPass(ctx, target);
+   if (budgetMs <= 0) {
+     ctx.ctx.waitUntil(pass.catch(() => {}));
+     return;
+@@ -3939,9 +4015,11 @@ async function pollOopifFrame(
+   f: FrameState,
+   child: PageScriptStub,
+   parentPs: PageScriptStub,
++  document?: ScreenshotDocument,
+ ): Promise<void> {
+   try {
+     const { recordAndRasterizeFrame } = await import("../eval/oopif-render.ts");
++    document?.();
+     const manager = getRendererManager(ctx, target);
+     let res;
+     try {
+@@ -3967,6 +4045,7 @@ async function pollOopifFrame(
+       return;
+     }
+     if (ctx.browser.wsClosing) return;
++    document?.();
+     const rc = await withTimeout(
+       parentPs.setFrameBitmap({
+         ownerBackendNodeId: f.ownerBackendNodeId,
+@@ -3977,6 +4056,7 @@ async function pollOopifFrame(
+       OOPIF_POLL_TIMEOUT_MS,
+       "oopif setFrameBitmap",
+     );
++    document?.();
+     if (rc.ok) {
+       f.lastRenderSeq = typeof res.seq === "number" ? res.seq : f.lastRenderSeq;
+     } else {
+diff --git a/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts b/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts
+index d59fe6e63d791c09968286132179dcd11985188f..a80dee089f2bc6783e8b6694e96eb7561d0c6124 100644
+--- a/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts
++++ b/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts
+@@ -68,10 +68,11 @@ test("captures full content and tall clips without changing the viewport", async
+   cdpSession,
+ }) => {
+   await page.setViewport(VIEWPORT);
+-  await setContent(page, tallPage(15_000));
++  const height = 13_000;
++  await setContent(page, tallPage(height));
+
+   const full = await cdpSession.send("Page.captureScreenshot", { captureBeyondViewport: true });
+-  expect(pngDimensions(full.data)).toEqual([1280, 15_000]);
++  expect(pngDimensions(full.data)).toEqual([1280, height]);
+
+   const viewport = await cdpSession.send("Page.captureScreenshot", {});
+   expect(pngDimensions(viewport.data)).toEqual([1280, 720]);
+@@ -79,6 +80,11 @@ test("captures full content and tall clips without changing the viewport", async
+     clip: { x: 0, y: 0, width: 1280, height: 6000, scale: 1 },
+   });
+   expect(pngDimensions(clip.data)).toEqual([1280, 6000]);
++
++  await setContent(page, tallPage(15_000));
++  await expect(
++    cdpSession.send("Page.captureScreenshot", { captureBeyondViewport: true }),
++  ).rejects.toThrow(/outside browserd raster limits/);
+ }, 120_000);
+
+ test("rejects clip scales other than 1", async ({ page, cdpSession }) => {
+@@ -269,3 +275,38 @@ test("a full-page capture waits for an image at the document bottom", async ({ p
+   expect([full.width, full.height]).toEqual([64, 164]);
+   expect(pixel(full, 32, 150)).toEqual([255, 0, 0, 255]);
+ }, 120_000);
++
++test("rejects a full page that grows beyond browserd's raster limits during the drain", async ({
++  page,
++  cdpSession,
++}) => {
++  await page.setViewport({ width: 64, height: 64 });
++  const metrics = await cdpSession.send("Page.getLayoutMetrics");
++  expect(metrics).toHaveProperty("browserdFullPageRasterLimits", {
++    maxWidth: 4096,
++    maxHeight: 16_384,
++    maxPixels: 16_777_216,
++  });
++  await page.goto("http://127.0.0.1:8787/__fixtures/xhr-boot.html", {
++    waitUntil: "domcontentloaded",
++  });
++  await page.evaluate(() => {
++    document.body.innerHTML =
++      '<style>html,body{margin:0}</style><div style="height:16330px"></div>' +
++      '<img style="display:block;width:64px" src="/__fixtures/slow-headers-red.png?ms=1500">';
++  });
++  await expect(
++    cdpSession.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }),
++  ).rejects.toThrow(/outside browserd raster limits/);
++  const viewport = await cdpSession.send("Page.captureScreenshot", { format: "png" });
++  expect(pngDimensions(viewport.data)).toEqual([64, 64]);
++}, 120_000);
++
++test("rejects a browserd capture pinned to a different document", async ({ page, cdpSession }) => {
++  await page.setViewport({ width: 64, height: 64 });
++  await setContent(page, TALL);
++  const params = { captureBeyondViewport: true, browserdDocumentGeneration: Number.MAX_SAFE_INTEGER };
++  await expect(cdpSession.send("Page.captureScreenshot", params)).rejects.toThrow(
++    /browserd document changed/,
++  );
++}, 120_000);
