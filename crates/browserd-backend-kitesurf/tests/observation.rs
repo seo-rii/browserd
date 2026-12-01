@@ -99,10 +99,7 @@ async fn oversized_snapshot_preserves_the_document_connection() {
             .await,
         Err(ObservationError::SnapshotTooLarge)
     ));
-    assert_eq!(
-        page.inspect_session().await.expect("same connection"),
-        guard
-    );
+    assert!(page.inspect_session().await.expect("same connection") == guard);
     server.await.expect("server");
 }
 
