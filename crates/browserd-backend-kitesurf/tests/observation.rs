@@ -246,6 +246,66 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
         let capture = "Page.captureScreenshot";
         let mut replacement = pin.clone();
         replacement["epoch"] = json!(8);
+        // The document is 48px tall when rasterized, then grows to 64px before the next command.
+        for (method, result) in [
+            (inspect, pin.clone()),
+            (measure, metrics(24)),
+            (
+                capture,
+                json!({"data":full["data"],"browserdRasterSize":{"width":16,"height":48}}),
+            ),
+        ] {
+            let req = request(&mut socket, method).await;
+            send(
+                &mut socket,
+                json!({"id":req["id"],"sessionId":"flat","result":result}),
+            )
+            .await;
+        }
+        let raw = socket
+            .next()
+            .await
+            .expect("post-capture command")
+            .expect("message");
+        let req: Value = serde_json::from_slice(&raw.into_data()).expect("command");
+        if req["method"] == measure {
+            send(
+                &mut socket,
+                json!({"id":req["id"],"sessionId":"flat","result":metrics(64)}),
+            )
+            .await;
+            return;
+        }
+        assert_eq!(req["method"], inspect);
+        send(
+            &mut socket,
+            json!({"id":req["id"],"sessionId":"flat","result":pin}),
+        )
+        .await;
+
+        // Invalid raster metadata or bytes of the wrong geometry must still fail.
+        for size in [
+            json!({"width": 16,"height": 49}),
+            json!({"width": 4097,"height": 1}),
+            Value::Null,
+        ] {
+            for (method, result) in [
+                (inspect, pin.clone()),
+                (measure, metrics(24)),
+                (
+                    capture,
+                    json!({"data":full["data"],"browserdRasterSize":size}),
+                ),
+            ] {
+                let req = request(&mut socket, method).await;
+                send(
+                    &mut socket,
+                    json!({"id":req["id"],"sessionId":"flat","result":result}),
+                )
+                .await;
+            }
+        }
+
         for (method, result) in [
             (inspect, pin.clone()),
             (
@@ -286,6 +346,17 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
     let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
         .await
         .expect("open");
+    let raced = page
+        .session_full_page_screenshot(&guard)
+        .await
+        .expect("image from the captured layout");
+    assert_eq!(raced, (png.clone(), 16, 48));
+    for _ in 0..3 {
+        assert!(matches!(
+            page.session_full_page_screenshot(&guard).await,
+            Err(ObservationError::InvalidConfiguration | ObservationError::InvalidResult)
+        ));
+    }
     for reason in ["engine without raster limits", "oversized document"] {
         assert!(
             matches!(

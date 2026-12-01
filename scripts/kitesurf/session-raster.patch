@@ -1,5 +1,5 @@
 diff --git a/packages/engine/src/cdp/page.ts b/packages/engine/src/cdp/page.ts
-index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb3faf7fd3 100644
+index a706e8e47b90df7b008ef5d30a3adc016ee8a008..b5e5f2888549246a767deaa878e7334a5656d922 100644
 --- a/packages/engine/src/cdp/page.ts
 +++ b/packages/engine/src/cdp/page.ts
 @@ -35,6 +35,7 @@ import {
@@ -188,7 +188,20 @@ index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb
                ps = await sessionOf(ctx, target).ready();
                capture = await resolveScreenshotCapture(ctx, target, req.params);
                clip = capture.clip;
-@@ -3860,13 +3927,20 @@ function admitChildFrame(budget: ChildFrameBudget, at: string): boolean {
+@@ -1054,7 +1121,11 @@ export const pageDomain = defineDomain("Page", {
+             throw rendererFailure(viaRenderer.failed, capture.width, capture.height);
+           }
+           if (viaRenderer.bytes && viaRenderer.bytes.length > 0) {
+-            return { data: bytesToBase64(viaRenderer.bytes) };
++            const data = bytesToBase64(viaRenderer.bytes);
++            if (document && capture.fullDocument) {
++              return { data, browserdRasterSize: { width: capture.width, height: capture.height } };
++            }
++            return { data };
+           }
+           throw new Error("Page.captureScreenshot failed: renderer returned no bytes");
+         }
+@@ -3860,13 +3931,20 @@ function admitChildFrame(budget: ChildFrameBudget, at: string): boolean {
 
  const OOPIF_POLL_TIMEOUT_MS = 10_000;
 
@@ -210,7 +223,7 @@ index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb
          f.oopifBlocked &&
          !f.requestBlocked &&
          !f.detached &&
-@@ -3877,7 +3951,7 @@ async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<v
+@@ -3877,7 +3955,7 @@ async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<v
        }
        continue;
      }
@@ -219,7 +232,7 @@ index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb
    }
  }
 
-@@ -3901,8 +3975,10 @@ async function captureOopifFrames(
+@@ -3901,8 +3979,10 @@ async function captureOopifFrames(
    ctx: DispatchCtx,
    target: TargetState,
    budgetMs: number,
@@ -231,7 +244,7 @@ index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb
    if (budgetMs <= 0) {
      ctx.ctx.waitUntil(pass.catch(() => {}));
      return;
-@@ -3939,9 +4015,11 @@ async function pollOopifFrame(
+@@ -3939,9 +4019,11 @@ async function pollOopifFrame(
    f: FrameState,
    child: PageScriptStub,
    parentPs: PageScriptStub,
@@ -243,7 +256,7 @@ index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb
      const manager = getRendererManager(ctx, target);
      let res;
      try {
-@@ -3967,6 +4045,7 @@ async function pollOopifFrame(
+@@ -3967,6 +4049,7 @@ async function pollOopifFrame(
        return;
      }
      if (ctx.browser.wsClosing) return;
@@ -251,7 +264,7 @@ index a706e8e47b90df7b008ef5d30a3adc016ee8a008..cce066e65269bbc5299a9ffcdeafccdb
      const rc = await withTimeout(
        parentPs.setFrameBitmap({
          ownerBackendNodeId: f.ownerBackendNodeId,
-@@ -3977,6 +4056,7 @@ async function pollOopifFrame(
+@@ -3977,6 +4060,7 @@ async function pollOopifFrame(
        OOPIF_POLL_TIMEOUT_MS,
        "oopif setFrameBitmap",
      );

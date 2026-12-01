@@ -496,7 +496,11 @@ impl KitesurfPage {
         };
         let width = dimension("width", limits.max_width)?;
         let height = dimension("height", limits.max_height)?;
-        limits
+        Self::bounded_full_page_size(width, height)
+    }
+
+    fn bounded_full_page_size(width: u32, height: u32) -> Result<(u32, u32), ObservationError> {
+        ScreenshotLimits::for_page(MAX_SCREENSHOT_BYTES)
             .preflight(ScreenshotRequest {
                 width,
                 height,
@@ -558,7 +562,20 @@ impl KitesurfPage {
             .command("Page.captureScreenshot", params, Route::Page)
             .await?;
         let max_decoded = if options.full_page {
-            (width, height) = self.full_page_dimensions().await?;
+            // New hosts return the exact post-drain extent passed to the renderer.
+            // Older hosts require a second layout measurement to detect viewport fallbacks.
+            (width, height) = if let Some(size) = result.get("browserdRasterSize") {
+                #[derive(Deserialize)]
+                struct RasterSize {
+                    width: u32,
+                    height: u32,
+                }
+                let size =
+                    RasterSize::deserialize(size).map_err(|_| ObservationError::InvalidResult)?;
+                Self::bounded_full_page_size(size.width, size.height)?
+            } else {
+                self.full_page_dimensions().await?
+            };
             4 * ScreenshotLimits::for_page(MAX_SCREENSHOT_BYTES).max_pixels as usize
         } else {
             4 * 2560 * 1440
