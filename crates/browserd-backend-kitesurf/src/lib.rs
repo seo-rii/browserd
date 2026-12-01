@@ -577,6 +577,10 @@ impl KitesurfPage {
         height: u32,
         max_decoded: usize,
     ) -> Result<Vec<u8>, ObservationError> {
+        // The pinned renderer can return a valid placeholder PNG alongside an error.
+        if result.get("error").is_some() {
+            return Err(ObservationError::Rejected);
+        }
         let encoded = result["data"]
             .as_str()
             .ok_or(ObservationError::InvalidResult)?;

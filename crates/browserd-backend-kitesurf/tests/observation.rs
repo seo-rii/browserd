@@ -443,6 +443,38 @@ async fn jpeg_captures_use_requested_quality_geometry_and_document() {
     server.await.expect("server");
 }
 
+#[tokio::test]
+async fn a_renderer_error_cannot_be_published_as_a_one_pixel_screenshot() {
+    // The pinned engine returns this decodable transparent PNG alongside some renderer errors.
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=";
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        for result in [
+            json!({"data":PIXEL,"error":"renderHtmlToImage returned empty"}),
+            json!({"data":PIXEL}),
+        ] {
+            let req = request(&mut socket, "Page.captureScreenshot").await;
+            send(
+                &mut socket,
+                json!({"id":req["id"],"sessionId":"flat","result":result}),
+            )
+            .await;
+        }
+    });
+    let fixture = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &fixture)
+        .await
+        .expect("open");
+    assert!(matches!(
+        page.screenshot(1, 1).await,
+        Err(ObservationError::Rejected)
+    ));
+    assert!(page.screenshot(1, 1).await.is_ok());
+    server.await.expect("server");
+}
+
 async fn exercise_mock(last: LastReply) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("socket");
