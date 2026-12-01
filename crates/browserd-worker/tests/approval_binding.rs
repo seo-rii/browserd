@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use browserd_actions::{
     ActionJournalLimits, ActionKind, ActionLedger, FileActionJournal, KnownFailureReason,
@@ -34,6 +34,7 @@ struct Driver {
     approval_inspections: AtomicUsize,
     authorization_attempts: AtomicUsize,
     cancellation_attempts: AtomicUsize,
+    cancellation_started: Mutex<Option<mpsc::Sender<()>>>,
     approved_effect_occurred: AtomicBool,
     skip_authorization_callback: AtomicBool,
     invoke_authorization_callback_twice: AtomicBool,
@@ -260,6 +261,14 @@ impl ChromiumDriver for Driver {
         _action_id: &ActionId,
     ) -> Result<bool, DependencyError> {
         self.cancellation_attempts.fetch_add(1, Ordering::AcqRel);
+        if let Some(started) = self
+            .cancellation_started
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?
+            .take()
+        {
+            started.send(()).map_err(|_| DependencyError::Unavailable)?;
+        }
         if self
             .confirm_cancellation_without_driver_serialization
             .swap(false, Ordering::AcqRel)
@@ -2497,6 +2506,7 @@ fn rejected_callback_ignored_by_driver_is_never_downgraded_to_confirmed_cancella
 
 #[test]
 fn admitted_effect_start_wins_before_driver_confirmed_cancellation() {
+    const DEADLOCK_TIMEOUT: Duration = Duration::from_secs(10);
     let fixture = Fixture::new();
     let payload = b"click-submit";
     let action_id = fixture.submit("effect-start-cancel", payload, fixture.proposal(payload));
@@ -2538,65 +2548,54 @@ fn admitted_effect_start_wins_before_driver_confirmed_cancellation() {
     });
     started.wait();
 
-    let (cancelled_tx, cancelled_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    *fixture
+        .driver
+        .cancellation_started
+        .lock()
+        .expect("driver gate") = Some(started_tx);
     let worker = Arc::clone(&fixture.worker);
     let peer = fixture.peer.clone();
     let session_id = fixture.session_id.clone();
     let fence = fixture.fence.clone();
     let cancel_action_id = action_id.clone();
     let canceller = thread::spawn(move || {
-        let result = worker.cancel_action(
+        worker.cancel_action(
             &peer,
             &session_id,
             &cancel_action_id,
             &fence,
             SessionTime::new(4),
-        );
-        cancelled_tx.send(result).expect("test receiver remains");
+        )
     });
-    let cancellation_deadline = Instant::now() + Duration::from_secs(1);
-    while fixture.driver.cancellation_attempts.load(Ordering::Acquire) == 0
-        && Instant::now() < cancellation_deadline
-    {
-        thread::yield_now();
-    }
-    assert_eq!(
-        fixture.driver.cancellation_attempts.load(Ordering::Acquire),
-        1,
+    let entered_driver = started_rx.recv_timeout(DEADLOCK_TIMEOUT);
+
+    // Keep the effect paused until this thread has read the action. If cancellation ever
+    // holds the session lock across its driver call, release the effect so the test can fail.
+    let (queried_tx, queried_rx) = mpsc::channel();
+    let gate = thread::spawn(move || {
+        let queried = queried_rx.recv_timeout(DEADLOCK_TIMEOUT).is_ok();
+        release.wait();
+        queried
+    });
+    let queried = fixture.worker.get_action(
+        &fixture.peer,
+        &fixture.session_id,
+        &action_id,
+        &fixture.fence,
+    );
+    let cancellation_finished = canceller.is_finished();
+    let _ = queried_tx.send(());
+    let query_completed_while_effect_blocked = gate.join().expect("effect gate should not panic");
+    let cancellation = canceller.join().expect("canceller should not panic");
+    assert!(
+        entered_driver.is_ok(),
         "canceller should reach the driver gate"
     );
     assert!(
-        cancelled_rx
-            .recv_timeout(Duration::from_millis(50))
-            .is_err(),
-        "cancellation must not complete ahead of an already-admitted effect start"
+        !cancellation_finished,
+        "cancellation must wait for the admitted effect"
     );
-    let (queried_tx, queried_rx) = mpsc::channel();
-    let worker = Arc::clone(&fixture.worker);
-    let peer = fixture.peer.clone();
-    let session_id = fixture.session_id.clone();
-    let fence = fixture.fence.clone();
-    let query_action_id = action_id.clone();
-    let query = thread::spawn(move || {
-        queried_tx
-            .send(worker.get_action(&peer, &session_id, &query_action_id, &fence))
-            .expect("test receiver remains");
-    });
-    let query_while_effect_blocked = queried_rx.recv_timeout(Duration::from_millis(50)).ok();
-    let query_completed_while_effect_blocked = query_while_effect_blocked.is_some();
-    release.wait();
-
-    let queried = match query_while_effect_blocked {
-        Some(queried) => queried,
-        None => queried_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("query should finish after the effect gate is released"),
-    };
-    query.join().expect("query should not panic");
-    let cancellation = cancelled_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("cancellation should complete after effect start");
-    canceller.join().expect("canceller should not panic");
     assert!(
         match &cancellation {
             Err(WorkerError::InvalidActionTransition) => true,
