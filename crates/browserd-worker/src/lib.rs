@@ -1747,6 +1747,12 @@ impl ActionApprovalRequirement {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum QueueMode {
+    RunOne,
+    DrainReady,
+}
+
 struct ActionRecord {
     evidence_read: bool,
     snapshot: WorkerActionSnapshot,
@@ -3420,7 +3426,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             now,
         )?;
         while self
-            .run_next_action_owned(session_id, fence, now, &executor)?
+            .run_next_action_owned(session_id, fence, now, &executor, QueueMode::DrainReady)?
             .is_some()
         {}
         Ok(action_id)
@@ -3819,7 +3825,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         self.authorize(peer)?;
         let executor = self.session(session_id)?;
         let _owner = ActionOwner::claim(&executor.action_owner)?;
-        self.run_next_action_owned(session_id, fence, now, &executor)
+        self.run_next_action_owned(session_id, fence, now, &executor, QueueMode::RunOne)
     }
 
     fn run_next_action_owned(
@@ -3828,6 +3834,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         fence: &OwnershipFence,
         now: SessionTime,
         executor: &Arc<SessionExecutor>,
+        mode: QueueMode,
     ) -> Result<Option<WorkerActionSnapshot>, WorkerError> {
         // A queued mutation keeps its place until its predecessor is reconciled. An
         // evidence read may pass it, and policy inspection stays tied to that exact ID.
@@ -3850,7 +3857,20 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             } else {
                 session.action_queue.front()
             };
-            let Some(id) = next else { return Ok(None) };
+            let Some(id) = next else {
+                // A one-step caller asked to dispatch the next queued action. A draining
+                // caller can already have a receipt to return when it reaches this barrier.
+                if mode == QueueMode::RunOne
+                    && session
+                        .action_queue
+                        .front()
+                        .and_then(|id| session.actions.get(id))
+                        .is_some_and(|action| action.snapshot.status == ActionStatus::Queued)
+                {
+                    return Err(WorkerError::InvalidActionTransition);
+                }
+                return Ok(None);
+            };
             id.clone()
         };
         self.prepare_action_policy(session_id, fence, executor, &action_id)?;
@@ -5588,7 +5608,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             now,
         )?;
         while self
-            .run_next_action_owned(session_id, fence, now, &executor)?
+            .run_next_action_owned(session_id, fence, now, &executor, QueueMode::DrainReady)?
             .is_some()
         {}
         Ok(snapshot)

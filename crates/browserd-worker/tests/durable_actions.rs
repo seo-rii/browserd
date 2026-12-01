@@ -401,7 +401,15 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
     assert_eq!(run(2).expect("unknown action").action_id, original);
     let barrier = SessionExecution::ReconciliationRequired(original.clone());
     assert_eq!(execution(), barrier);
-    assert!(run(2).is_none());
+    assert_eq!(
+        worker.run_next_action(
+            &peer,
+            &session.session_id,
+            &session.fence,
+            SessionTime::new(2)
+        ),
+        Err(WorkerError::InvalidActionTransition)
+    );
     assert_eq!(
         enqueue("new", b"click", ActionKind::Mutating, 2),
         Err(WorkerError::InvalidActionTransition)
