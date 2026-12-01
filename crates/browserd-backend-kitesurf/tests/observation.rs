@@ -241,6 +241,8 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
         let inspect = "Kitesurf.inspectBrowserdPage";
         let measure = "Page.getLayoutMetrics";
         let capture = "Page.captureScreenshot";
+        let mut replacement = pin.clone();
+        replacement["epoch"] = json!(2);
         for (method, result) in [
             (inspect, pin.clone()),
             (
@@ -251,13 +253,18 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
             (measure, metrics(u32::MAX)),
             (inspect, pin.clone()),
             (measure, metrics(24)),
-            (capture, full),
+            (capture, full.clone()),
             (measure, metrics(48)),
             (inspect, pin.clone()),
             (inspect, pin.clone()),
             (measure, metrics(16)),
             (capture, fallback),
             (measure, metrics(48)),
+            (inspect, pin),
+            (measure, metrics(48)),
+            (capture, full),
+            (measure, metrics(48)),
+            (inspect, replacement),
         ] {
             let req = request(&mut socket, method).await;
             assert_eq!(req["sessionId"], "flat");
@@ -279,9 +286,7 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
         assert!(
             matches!(
                 page.session_full_page_screenshot(&guard).await,
-                Err(ObservationError::InvalidConfiguration
-                    | ObservationError::InvalidResult
-                    | ObservationError::Rejected)
+                Err(ObservationError::InvalidConfiguration)
             ),
             "{reason}"
         );
@@ -293,7 +298,11 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
     assert_eq!(result, (png, 16, 48));
     assert!(matches!(
         page.session_full_page_screenshot(&guard).await,
-        Err(ObservationError::InvalidResult | ObservationError::Rejected)
+        Err(ObservationError::InvalidResult)
+    ));
+    assert!(matches!(
+        page.session_full_page_screenshot(&guard).await,
+        Err(ObservationError::Rejected)
     ));
     server.await.expect("server");
 }
