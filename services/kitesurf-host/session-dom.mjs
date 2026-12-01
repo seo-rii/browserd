@@ -64,6 +64,8 @@ async function snapshot(pin, live, buildTree) {
   pin.rootId = tree.root.nodeId;
   pin.issued ??= new Map();
   for (const node of nodes) {
+    // Map.set keeps the old insertion position when a document node is observed again.
+    pin.issued.delete(node.nodeId);
     pin.issued.set(node.nodeId, node.role);
     if (pin.issued.size > 16_384) pin.issued.delete(pin.issued.keys().next().value);
   }
