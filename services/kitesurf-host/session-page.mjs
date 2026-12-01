@@ -37,11 +37,13 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
     await requireActive();
     const { targetId, token, field } = req.params ?? {};
     const target = ctx.browser.targets.get(targetId);
-    const attached = () => !dispatching && target?.type === "page" &&
+    const connected = () => !ctx.browser.wsClosing && target?.type === "page" &&
       ctx.browser.targets.get(targetId) === target && typeof req.sessionId === "string" &&
       target.sessions.has(req.sessionId) && (!owner || owner.target === target && owner.sessionId === req.sessionId);
-    if (!attached() || !allowedPage(target.url)) throw new Error("browserd page unavailable");
-    const valid = pin => attached() && pin?.target === target && pin.sessionId === req.sessionId &&
+    // Kitesurf assigns a loader before replacing its PageScript, even on a same-URL reload.
+    const canObserve = () => connected() && !dispatching && !target.pendingNavAbort && allowedPage(target.url);
+    if (!canObserve()) throw new Error("browserd page unavailable");
+    const valid = pin => canObserve() && !target.blankReady && pin?.target === target && pin.sessionId === req.sessionId &&
       pin.loader === target.loaderId && pin.epoch === target.navigateGeneration + 1 &&
       pin.revision === target.nextNavigationHistoryId && pin.index === target.navigationHistoryIndex &&
       pin.url === target.url && pin.page.isLive();
@@ -49,9 +51,9 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
     if (req.method === "Kitesurf.inspectBrowserdPage") {
       if (!valid(observed)) {
         const view = sessionOf(ctx, target);
-        if (!view.isLive()) await view.ready();
+        if (!view.isLive() || target.blankReady) await view.ready();
         const page = view.pin();
-        if (!page || !attached()) throw new Error("browserd page unavailable");
+        if (!page || !canObserve() || target.blankReady) throw new Error("browserd page unavailable");
         const pin = { target, sessionId: req.sessionId, page, loader: target.loaderId, url: target.url,
           epoch: target.navigateGeneration + 1, revision: target.nextNavigationHistoryId,
           index: target.navigationHistoryIndex, token: crypto.randomUUID() };
@@ -106,20 +108,18 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
         method: navigate ? "Page.navigate" : "Page.reload", params: navigate ? { url } : { loaderId: pin.loader } });
       if (!response?.loaderId || response.errorText || target.loaderId !== response.loaderId ||
           target.frameId !== response.frameId) throw new Error("browserd navigation failed");
+      const currentFrame = () => connected() && target.loaderId === response.loaderId &&
+        target.frameId === response.frameId ? target.frames.get(response.frameId) : undefined;
       const deadline = Date.now() + 10_000;
       for (;;) {
-        const frame = target.frames.get(response.frameId);
-        if (target.loaderId !== response.loaderId || frame?.loaderId !== response.loaderId ||
-            ctx.browser.targets.get(targetId) !== target || !target.sessions.has(req.sessionId)) {
-          throw new Error("browserd navigation replaced");
-        }
+        const frame = currentFrame();
+        if (frame?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
         if (frame.lifecycle === "load" || waitUntil === "domcontentloaded" && frame.lifecycle === "dcl") break;
         if (Date.now() >= deadline) throw new Error("browserd navigation incomplete");
         await new Promise(resolve => setTimeout(resolve, 20));
       }
       await requireActive();
-      if (target.loaderId !== response.loaderId || ctx.browser.targets.get(targetId) !== target ||
-          !target.sessions.has(req.sessionId)) throw new Error("browserd navigation replaced");
+      if (currentFrame()?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
       return { handled: true, result: { ok: true } };
     } finally { dispatching = false; }
   };
