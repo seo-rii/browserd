@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use browser_worker::{
@@ -612,35 +612,26 @@ fn large_chunked_input_and_early_error_do_not_deadlock_writer() {
     }
 }
 
-#[test]
-fn size_precheck_and_absolute_deadline_bound_all_protocol_phases() {
+#[tokio::test(start_paused = true)]
+async fn size_precheck_and_absolute_deadline_bound_all_protocol_phases() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("clamd.sock");
-    let scanner = UnixClamAvScanner::new(
-        socket.clone(),
-        uid(),
-        2,
-        Duration::from_millis(50),
-        policy(),
-        fresh_clock(),
-    )
-    .unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let deadline = Duration::from_millis(50);
+    let scanner =
+        UnixClamAvScanner::new(socket.clone(), uid(), 2, deadline, policy(), fresh_clock())
+            .unwrap();
     assert_eq!(
-        runtime.block_on(scanner.scan(b"oversize")),
+        scanner.scan(b"oversize").await,
         Err(DependencyError::Rejected)
     );
-    assert_eq!(
-        runtime.block_on(scanner.scan(b"ok")),
-        Err(DependencyError::Unavailable)
-    );
+    assert_eq!(scanner.scan(b"ok").await, Err(DependencyError::Unavailable));
+
     let listener = UnixListener::bind(socket).unwrap();
-    let (release, wait) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        for complete_scan in [false, true] {
+    for complete_scan in [false, true] {
+        // A blocking Tokio task prevents the paused clock from automatically advancing
+        // while the real socket handshake is still making progress.
+        let listener = listener.try_clone().unwrap();
+        let peer = tokio::task::spawn_blocking(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
@@ -652,22 +643,26 @@ fn size_precheck_and_absolute_deadline_bound_all_protocol_phases() {
                 begin(&mut stream, VERSION);
                 assert_eq!(contents(&mut stream), b"ok");
                 finish_response(&mut stream, VERSION, FOUND);
+            } else {
+                assert_eq!(command(&mut stream), b"zIDSESSION");
+                assert_eq!(command(&mut stream), b"zVERSION");
             }
-            // Only the scanner's deadline can finish first. The second connection completes
-            // FOUND and both VERSION replies, then withholds the required clean EOF.
-            let _ = wait.recv_timeout(Duration::from_secs(2));
-        }
-    });
-    for _ in 0..2 {
-        let start = Instant::now();
+            // Keep the socket open after the first request or after zEND. Only the
+            // scanner's deadline should terminate the scan in either phase.
+            stream
+        });
+        let start = tokio::time::Instant::now();
+        let (result, peer) = tokio::join!(
+            tokio::time::timeout(deadline * 2, scanner.scan_with_observation(b"ok")),
+            peer
+        );
+        let _open_socket = peer.expect("scripted peer reached the required protocol phase");
         assert_eq!(
-            runtime.block_on(scanner.scan_with_observation(b"ok")),
+            result.expect("scanner deadline"),
             Err(DependencyError::Unavailable)
         );
-        assert!(start.elapsed() < Duration::from_secs(1));
-        release.send(()).unwrap();
+        assert!(start.elapsed() >= deadline);
     }
-    server.join().unwrap();
 }
 
 #[test]
