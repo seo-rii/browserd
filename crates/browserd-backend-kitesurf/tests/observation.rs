@@ -349,7 +349,20 @@ async fn jpeg_captures_use_requested_quality_geometry_and_document() {
         ..visible.clone()
     };
 
-    let cases = [(visible.clone(), 16, 32), (clipped, 32, 48), (full, 16, 16)];
+    let cases = [
+        (visible.clone(), 16, 32, None),
+        (clipped, 32, 48, Some(1)),
+        (full, 16, 16, Some(100)),
+        (
+            ScreenshotOptions {
+                quality: Some(37),
+                ..visible.clone()
+            },
+            16,
+            32,
+            Some(37),
+        ),
+    ];
     let expected = cases.clone();
     let server =
         tokio::spawn(async move {
@@ -358,7 +371,7 @@ async fn jpeg_captures_use_requested_quality_geometry_and_document() {
             let measure = "Page.getLayoutMetrics";
             let capture = "Page.captureScreenshot";
             let data = json!({"data": STANDARD.encode(jpeg)});
-            for (options, width, height) in expected {
+            for (options, width, height, engine_quality) in expected {
                 let mut view = pin.clone();
                 view["viewportWidth"] = json!(width);
                 view["viewportHeight"] = json!(height);
@@ -381,7 +394,7 @@ async fn jpeg_captures_use_requested_quality_geometry_and_document() {
                         assert_eq!(params["browserdDocumentGeneration"], 6);
                         assert_eq!(
                             params.get("quality").cloned(),
-                            options.quality.map(|q| json!(q))
+                            engine_quality.map(|q| json!(q))
                         );
                         assert_eq!(params.get("clip").cloned(), options.clip.map(|c|
                         json!({"x":c.x,"y":c.y,"width":c.width,"height":c.height,"scale":1})));
@@ -418,7 +431,7 @@ async fn jpeg_captures_use_requested_quality_geometry_and_document() {
     let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
         .await
         .expect("open");
-    for (options, width, height) in cases {
+    for (options, width, height, _) in cases {
         let view = FixtureReadGuard {
             viewport_width: Some(width),
             viewport_height: Some(height),
