@@ -1,0 +1,131 @@
+diff --git a/packages/engine/src/cdp/input.ts b/packages/engine/src/cdp/input.ts
+index 110af4f9876a291189aa0c175a20b1041aa0e5f7..d8bec73da40de2b0c14c58cbe845930ffce0d3ce 100644
+--- a/packages/engine/src/cdp/input.ts
++++ b/packages/engine/src/cdp/input.ts
+@@ -92,6 +92,8 @@ export interface HandleInputOptions {
+   // Chrome replies once the input is dispatched and reports a navigation it starts through Page
+   // events. The CDP router asks for that; an embedder judging a click by its page leaves it off.
+   replyOnDispatch?: boolean;
++  /** Called after a wheel reaches the embedder's expected document. */
++  onWheelDispatched?: () => void;
+ }
+
+ /** The document an embedder observed, which its input must still reach. */
+@@ -104,6 +106,7 @@ interface InputContext {
+   ctx: DispatchCtx;
+   expected: ExpectedInputDocument | undefined;
+   replyOnDispatch: boolean;
++  onWheelDispatched?: () => void;
+   assertExpected: (target: TargetState | undefined) => void;
+ }
+
+@@ -113,8 +116,10 @@ function inputContext(
+   ctx: DispatchCtx,
+   req: CdpRequest,
+   expected: ExpectedInputDocument | undefined,
+-  { replyOnDispatch = false }: HandleInputOptions,
++  { replyOnDispatch = false, onWheelDispatched }: HandleInputOptions,
+ ): InputContext | Promise<InputContext> {
++  const wheelTarget = expected && onWheelDispatched ? pickTarget(ctx, req.sessionId) : undefined;
++  const wheelPage = wheelTarget?.pageScript;
+   const build = (): InputContext => {
+     const expectedStub = expected ? pickTarget(ctx, req.sessionId)?.pageScript : undefined;
+     const assertExpected = (target: TargetState | undefined): void => {
+@@ -124,13 +129,19 @@ function inputContext(
+           target.targetId !== expected.targetId ||
+           target.navigateGeneration !== expected.generation ||
+           target.pageScript !== expectedStub ||
++          (onWheelDispatched &&
++            (target !== wheelTarget || target.pageScript !== wheelPage ||
++              ctx.browser.targets.get(target.targetId) !== target || ctx.browser.wsClosing ||
++              target.blankReady || target.pendingNavAbort || !req.sessionId ||
++              !target.sessions.has(req.sessionId))) ||
+           !expectedStub)
+       ) {
+         throw new Error("the observed document retired before input");
+       }
+     };
+     if (expected) assertExpected(pickTarget(ctx, req.sessionId));
+-    return { ctx, expected, replyOnDispatch, assertExpected };
++    return { ctx, expected, replyOnDispatch, assertExpected,
++      ...(expected && onWheelDispatched ? { onWheelDispatched } : {}) };
+   };
+   const pendingNavigation = pickTarget(ctx, req.sessionId)?.inputNavigation;
+   return pendingNavigation ? pendingNavigation.then(build) : build();
+@@ -139,7 +150,10 @@ function inputContext(
+ export const inputDomain = defineDomain("Input", {
+   context: inputContext,
+   methods: {
+-    "Input.dispatchMouseEvent": async ({ ctx, expected, replyOnDispatch, assertExpected }, req) => {
++    "Input.dispatchMouseEvent": async (
++      { ctx, expected, replyOnDispatch, assertExpected, onWheelDispatched },
++      req,
++    ) => {
+       const target = pickTarget(ctx, req.sessionId);
+       if (!target || !target.pageScript) {
+         return {};
+@@ -232,7 +246,8 @@ export const inputDomain = defineDomain("Input", {
+         const queue =
+           ownerScreencast?.wheelQueue ??
+           terminalSceneWheelQueue(ctx.browser, target.targetId, req.sessionId);
+-        if (queue) {
++        // An enqueue acknowledgement cannot confirm delivery to the observed document.
++        if (queue && !onWheelDispatched) {
+           await waitForWheelHandoffDrain(ctx.browser, target.targetId, req.sessionId);
+           await flushWheelQueues(ctx.browser, target.targetId, req.sessionId, queue);
+           if (
+@@ -322,6 +337,10 @@ export const inputDomain = defineDomain("Input", {
+             initiatorOriginOf(inputPageScriptUrl) ?? "null",
+           );
+         }
++        if (onWheelDispatched && evType === "wheel" && result.wheelDispatched === true) {
++          assertExpected(target);
++          onWheelDispatched();
++        }
+         return {};
+       } catch (err) {
+         assertExpected(target);
+diff --git a/packages/jsrpc-types/src/page-script.ts b/packages/jsrpc-types/src/page-script.ts
+index 8dcd87705d85d3ba024024d5656e91884d73881e..96486ca68aa0c00307fd471487c318b3d124d534 100644
+--- a/packages/jsrpc-types/src/page-script.ts
++++ b/packages/jsrpc-types/src/page-script.ts
+@@ -248,6 +248,8 @@ export interface KeyDispatchReply extends JsWindowDrain {
+ }
+
+ export interface MouseDispatchReply extends KeyDispatchReply {
++  /** The page completed trusted wheel dispatch, including events canceled by a listener. */
++  wheelDispatched?: true;
+   hashNavigateTo?: string | null;
+   // What the clicked link asks of its navigation's Referer: "no-referrer" for rel=noreferrer,
+   // else its referrerpolicy attribute. Absent when the link asks for nothing.
+diff --git a/packages/page-script/src/index.ts b/packages/page-script/src/index.ts
+index cb8284f10fa9d6bf8abc1a6c3945e2f29735c1fe..a9b0c0588d78952efecf6acf8a3b1049de523221 100644
+--- a/packages/page-script/src/index.ts
++++ b/packages/page-script/src/index.ts
+@@ -5195,6 +5195,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
+         defaultPrevented: false,
+       };
+     }
++    let wheelDispatched = false;
+     let defaultPrevented = false;
+     let navigateTo: string | null = null;
+     let navigateReferrerPolicy = "";
+@@ -5413,7 +5414,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
+         }
+       }
+
++      const trustedWheel =
++        eventType === "wheel" && compatibilityMouseAllowed && __ks_dispatchTrustedEvent !== null;
+       const allowed = compatibilityMouseAllowed ? __ks_dispatchTrusted(targetEl, event) : true;
++      wheelDispatched = trustedWheel;
+       if (compatibilityMouseAllowed || eventType !== "mousedown") {
+         defaultPrevented = !allowed;
+       }
+@@ -5569,6 +5573,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
+       defaultPrevented,
+       navigateTo,
+       ...(navigateReferrerPolicy ? { navigateReferrerPolicy } : {}),
++      ...(wheelDispatched ? { wheelDispatched: true as const } : {}),
+       navigatePost,
+       hashNavigateTo,
+     };
