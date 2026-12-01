@@ -178,6 +178,9 @@ async fn session_capture_accepts_large_pngs_and_rejects_a_replaced_document() {
             ] {
                 let req = request(&mut socket, method).await;
                 assert_eq!(req["sessionId"], "flat");
+                if method == "Page.captureScreenshot" {
+                    assert_eq!(req["params"]["browserdDocumentGeneration"], 0);
+                }
                 send(
                     &mut socket,
                     json!({"id":req["id"],"sessionId":"flat","result":result}),
@@ -228,7 +231,7 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
     let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
     let pin = json!({"token":"00000000-0000-0000-0000-000000000111","leaseId":"lease","instance":"instance",
         "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":url.as_str(),
-        "viewportWidth":16,"viewportHeight":16,"epoch":1,"revision":2});
+        "viewportWidth":16,"viewportHeight":16,"epoch":7,"revision":2});
     let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("address");
@@ -242,7 +245,7 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
         let measure = "Page.getLayoutMetrics";
         let capture = "Page.captureScreenshot";
         let mut replacement = pin.clone();
-        replacement["epoch"] = json!(2);
+        replacement["epoch"] = json!(8);
         for (method, result) in [
             (inspect, pin.clone()),
             (
@@ -270,6 +273,7 @@ async fn full_page_capture_uses_the_settled_document_size_and_ignores_viewport_f
             assert_eq!(req["sessionId"], "flat");
             if method == capture {
                 assert_eq!(req["params"]["captureBeyondViewport"], true);
+                assert_eq!(req["params"]["browserdDocumentGeneration"], 6);
                 assert!(req["params"].get("clip").is_none());
             }
             send(

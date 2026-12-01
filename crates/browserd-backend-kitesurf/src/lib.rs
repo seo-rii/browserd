@@ -58,6 +58,7 @@ pub struct FixtureReadGuard {
     pub viewport_width: Option<u32>,
     #[serde(default, rename = "viewportHeight")]
     pub viewport_height: Option<u32>,
+    /// The host publishes the engine navigation generation plus one.
     pub epoch: u64,
     pub revision: u64,
 }
@@ -454,7 +455,8 @@ impl KitesurfPage {
         if &self.inspect_session().await? != guard {
             return Err(ObservationError::Rejected);
         }
-        let mut params = json!({"format":"png", "fromSurface":true, "captureBeyondViewport":false});
+        let mut params = json!({"format":"png", "fromSurface":true, "captureBeyondViewport":false,
+            "browserdDocumentGeneration":guard.epoch - 1});
         let (width, height) = if let Some((x, y, width, height)) = clip {
             params["clip"] = json!({"x":x,"y":y,"width":width,"height":height,"scale":1});
             (width, height)
@@ -529,7 +531,8 @@ impl KitesurfPage {
         let result = self
             .command(
                 "Page.captureScreenshot",
-                json!({"format":"png","fromSurface":true,"captureBeyondViewport":true}),
+                json!({"format":"png","fromSurface":true,"captureBeyondViewport":true,
+                    "browserdDocumentGeneration":guard.epoch - 1}),
                 Route::Page,
             )
             .await?;
