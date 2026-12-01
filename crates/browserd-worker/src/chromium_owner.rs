@@ -95,7 +95,34 @@ const NODE_SET_CHECKED_FUNCTION: &str = "function (desired) { const el = this; c
 /// `contenteditable` host has its text replaced. A disabled/readonly target or any other element
 /// (e.g. a plain `<div>`) makes no DOM change and returns `false`, so a mis-targeted fill never
 /// clobbers unrelated content (BRD-013). The value is never echoed back in the result.
-const NODE_FILL_FUNCTION: &str = "function (value) { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } const tag = (el.tagName || '').toUpperCase(); const blocked = ['checkbox','radio','button','submit','reset','image','file','range','color','hidden']; if (tag === 'INPUT' && blocked.includes((el.type || '').toLowerCase())) { return false; } if (tag === 'INPUT' || tag === 'TEXTAREA') { if (el.disabled || el.matches(':disabled') || el.readOnly) { return false; } el.focus(); const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, value); } else { el.value = value; } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; } if (el.isContentEditable) { el.focus(); el.textContent = value; el.dispatchEvent(new Event('input', { bubbles: true })); return true; } return false; }";
+const NODE_FILL_FUNCTION: &str = r#"function (value) {
+  const el = this, doc = el.ownerDocument;
+  const live = () => el.isConnected && doc === document && doc.defaultView === globalThis;
+  if (!live()) return false;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    const blocked = ['checkbox','radio','button','submit','reset','image','file','range','color','hidden'];
+    const writable = () => !el.disabled && !el.matches(':disabled') && !el.readOnly &&
+      (tag !== 'INPUT' || !blocked.includes((el.type || '').toLowerCase()));
+    if (!writable()) return false;
+    el.focus();
+    if (!live() || !writable()) return false;
+    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+  if (el.isContentEditable) {
+    el.focus();
+    if (!live() || !el.isContentEditable) return false;
+    el.textContent = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+  return false;
+}"#;
 /// Selects the requested option values in a resolved `<select>` for `select_option`. Applies only
 /// to an enabled `<select>`; any other element makes no DOM change and returns `false` (BRD-013).
 const NODE_SELECT_FUNCTION: &str = "function (values) { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } if ((el.tagName || '').toUpperCase() !== 'SELECT') { return false; } if (el.disabled || el.matches(':disabled')) { return false; } const wanted = new Set(values); for (const option of Array.from(el.options || [])) { option.selected = wanted.has(option.value); } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
