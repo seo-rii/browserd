@@ -58,14 +58,16 @@ test("an in-flight same-URL reload cannot bind the old document to the new loade
   await call("navigate", { token: blank.token, url: "https://example.com/article" });
   const first = (await call("inspect")).result;
 
-  // The pinned engine assigns these before its fetch retires the old PageScript.
   target.pendingNavAbort = new AbortController();
-  target.loaderId = "reload";
   await assert.rejects(call("inspect"));
   await assert.rejects(call("read", { token: first.token, field: "title" }));
 
+  target.loaderId = "reload";
   target.navigateGeneration++;
+  target.installingDocument = target.pendingNavAbort;
   target.pendingNavAbort = null;
+  await assert.rejects(call("inspect"));
+  target.installingDocument = null;
   const next = (await call("inspect")).result;
   assert.equal(next.url, first.url);
   assert.notEqual(next.token, first.token);
