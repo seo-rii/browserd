@@ -14,6 +14,15 @@ impl KitesurfPage {
     ) -> Result<Option<Value>, ObservationError> {
         let action = match command {
             SessionDomCommand::Read if params["field"] == "text" => "text",
+            // Only names with ASCII capitals can differ from a direct CDP attribute-list lookup.
+            SessionDomCommand::Read
+                if params["field"] == "attribute"
+                    && params["name"]
+                        .as_str()
+                        .is_some_and(|name| name.bytes().any(|byte| byte.is_ascii_uppercase())) =>
+            {
+                "attribute"
+            }
             SessionDomCommand::Act if params["action"] == "click" => "click",
             SessionDomCommand::Act if params["action"] == "fill" => "fill",
             _ => return Ok(None),
@@ -27,6 +36,12 @@ impl KitesurfPage {
             .as_ref()
             .ok_or(ObservationError::InvalidConfiguration)?;
         let value = match action {
+            "attribute" => Some(
+                params["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty() && name.len() <= 1024)
+                    .ok_or(ObservationError::InvalidConfiguration)?,
+            ),
             "fill" => Some(
                 params["value"]
                     .as_str()
@@ -78,6 +93,17 @@ impl KitesurfPage {
             return Err(ObservationError::InvalidResult);
         }
         match action {
+            "attribute" => {
+                let value = result
+                    .get("value")
+                    .filter(|value| value.is_string() || value.is_null())
+                    .ok_or(ObservationError::InvalidResult)?;
+                // The host previously checked the document and lease after its attribute read.
+                if &self.inspect_session().await? != guard {
+                    return Err(ObservationError::Rejected);
+                }
+                Ok(Some(json!({"value":value})))
+            }
             "text" => result["text"]
                 .as_str()
                 .map(|text| Some(node_text_result(text)))

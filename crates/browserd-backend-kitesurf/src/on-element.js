@@ -3,6 +3,7 @@ function performNodeAction(action, expectedUrl, value) {
   const live = () => el.isConnected && doc === document && doc.defaultView?.document === doc &&
     doc.location.href === expectedUrl;
   if (!live()) return null;
+  if (action === 'attribute') return {value: el.getAttribute(value)};
   if (action === 'text') {
     const text = el.innerText != null ? el.innerText : el.textContent;
     const value = String(text || '');

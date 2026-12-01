@@ -34,6 +34,16 @@ export async function qualifyGuardedInput(cdp, sessionId, signal) {
   assert.deepEqual(await state(), { value: "", events: "0" });
   const nodeAction = await readFile(new URL("../../../crates/browserd-backend-kitesurf/src/on-element.js",
     import.meta.url), "utf8");
+  const attributes = await read(`(() => {
+    const field = document.querySelector('#field');
+    field.className = 'active';
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 12 12');
+    document.body.appendChild(icon);
+    const lookup = (node, name) => (${nodeAction}).call(node, 'attribute', location.href, name).value;
+    return [lookup(field, 'CLASS'), lookup(icon, 'viewBox'), lookup(icon, 'VIEWBOX')];
+  })()`);
+  assert.deepEqual(attributes, ['active', '0 0 12 12', null]);
   const blocked = await read(`(() => {
     const field = document.createElement('input');
     document.body.appendChild(field);
