@@ -10,6 +10,7 @@ use std::{io::Cursor, net::SocketAddr, path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use browserd_cdp::{CdpCommand, CdpIncoming};
+use browserd_features::MAX_SCREENSHOT_BYTES;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,6 +71,9 @@ pub enum FixtureField {
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+const MAX_SCREENSHOT_BASE64: usize = (MAX_SCREENSHOT_BYTES as usize).div_ceil(3) * 4;
+// The JSON envelope includes the request ID and the escaped, bounded CDP session ID.
+const MAX_SCREENSHOT_MESSAGE: usize = MAX_SCREENSHOT_BASE64 + 4096;
 const MAX_SIDE: u32 = 1024;
 const DOCUMENT: &str = r#"(() => {
   const text = document.body?.innerText;
@@ -238,8 +242,8 @@ impl KitesurfPage {
         request: tokio_tungstenite::tungstenite::handshake::client::Request,
     ) -> Result<Self, ObservationError> {
         let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_MESSAGE))
-            .max_frame_size(Some(MAX_MESSAGE));
+            .max_message_size(Some(MAX_SCREENSHOT_MESSAGE))
+            .max_frame_size(Some(MAX_SCREENSHOT_MESSAGE));
         let (socket, _) = timeout(DEADLINE, async {
             client_async_with_config(request, stream, Some(config))
                 .await
@@ -490,9 +494,15 @@ impl KitesurfPage {
         let encoded = result["data"]
             .as_str()
             .ok_or(ObservationError::InvalidResult)?;
+        if encoded.len() > MAX_SCREENSHOT_BASE64 {
+            return Err(ObservationError::InvalidResult);
+        }
         let png = STANDARD
             .decode(encoded)
             .map_err(|_| ObservationError::InvalidResult)?;
+        if png.len() as u64 > MAX_SCREENSHOT_BYTES {
+            return Err(ObservationError::InvalidResult);
+        }
         let mut decoder = png::Decoder::new(Cursor::new(&png));
         decoder.set_limits(png::Limits { bytes: max_decoded });
         let mut reader = decoder
@@ -585,6 +595,10 @@ impl KitesurfPage {
                     Message::Close(_) => return Err(ObservationError::Disconnected),
                     _ => return Err(ObservationError::Protocol),
                 };
+                let large_frame = message.len() > MAX_MESSAGE;
+                if large_frame && method != "Page.captureScreenshot" {
+                    return Err(ObservationError::Protocol);
+                }
                 match CdpIncoming::from_json(message.as_bytes())
                     .map_err(|_| ObservationError::Protocol)?
                 {
@@ -597,14 +611,14 @@ impl KitesurfPage {
                         id: reply_id,
                         session_id,
                         ..
-                    } if reply_id == id && session_id.as_deref() == session => {
+                    } if !large_frame && reply_id == id && session_id.as_deref() == session => {
                         return Err(ObservationError::Rejected);
                     }
                     CdpIncoming::Event {
                         method,
                         params,
                         session_id,
-                    } => {
+                    } if !large_frame => {
                         let detached = match method.as_str() {
                             "Target.detachedFromTarget" => {
                                 params["sessionId"].as_str() == Some(self.session_id.as_str())
