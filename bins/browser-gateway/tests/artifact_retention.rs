@@ -4,8 +4,8 @@
 //! The scanner supplies explicit test observations; this is not scanner qualification.
 
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,7 +27,9 @@ use browserd_auth::{
     AuthConfig, AuthenticatedPrincipal, RevocationRegistry, ServiceClaims, ServiceTokenSigner,
     ServiceTokenVerifier, VerificationKeySet,
 };
-use browserd_core::{ActionId, ArtifactId, PageId, PrincipalId, SessionId, TenantId, WorkerId};
+use browserd_core::{
+    ActionId, ArtifactId, LeaseId, PageId, PrincipalId, SessionId, TenantId, WorkerId,
+};
 use browserd_http::ArtifactTransport;
 use browserd_policy::CanonicalActionProposal;
 use browserd_sandbox::CleanupReason;
@@ -213,7 +215,15 @@ struct HandlerClient {
     runtime: Arc<Runtime>,
     fault: AtomicUsize,
     requests: AtomicUsize,
+    paused_open: Mutex<Option<PausedOpen>>,
+    closed: Mutex<Option<tokio::sync::oneshot::Sender<LeaseId>>>,
 }
+
+struct PausedOpen {
+    opened: tokio::sync::oneshot::Sender<LeaseId>,
+    release: mpsc::Receiver<()>,
+}
+
 impl GatewayWorkerClient for HandlerClient {
     type PendingAction = NoPending;
     fn create_session(
@@ -245,6 +255,17 @@ impl GatewayWorkerClient for HandlerClient {
             &serde_json::to_vec(&response).map_err(|_| WorkerRpcError::Protocol)?,
         )
         .map_err(|_| WorkerRpcError::Protocol)?;
+        if let WorkerRpcResponse::RetainedArtifactOpened { stream_id, .. } = &response
+            && let Some(gate) = self.paused_open.lock().unwrap().take()
+        {
+            gate.opened.send(stream_id.clone()).unwrap();
+            gate.release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if let WorkerRpcResponse::RetainedArtifactClosed { stream_id, .. } = &response
+            && let Some(closed) = self.closed.lock().unwrap().take()
+        {
+            closed.send(stream_id.clone()).unwrap();
+        }
         let fault = self.fault.load(Ordering::SeqCst);
         match &mut response {
             WorkerRpcResponse::RetainedArtifact(receipt)
@@ -669,6 +690,8 @@ impl Fixture {
             runtime: runtime.clone(),
             fault: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
+            paused_open: Mutex::default(),
+            closed: Mutex::default(),
         });
         let gateway = Arc::new(
             GatewayWorkerRuntime::new(
@@ -1113,4 +1136,37 @@ fn retained_download_tokens_bind_whole_receipt_and_stream_checksum() {
         );
     });
     f.assert_browser_unused();
+}
+
+#[test]
+fn cancelling_download_open_releases_the_worker_stream() {
+    let f = Fixture::new();
+    let id = f.artifacts[0].0.key().artifact_id();
+    let token = f.download_token(id);
+    let (release, wait) = mpsc::channel();
+    let (opened, opened_id) = tokio::sync::oneshot::channel();
+    let (closed, closed_id) = tokio::sync::oneshot::channel();
+    *f.client.paused_open.lock().unwrap() = Some(PausedOpen {
+        opened,
+        release: wait,
+    });
+    *f.client.closed.lock().unwrap() = Some(closed);
+
+    f.runtime.block_on(async {
+        let mut open = Box::pin(
+            f.gateway
+                .consume(&f.principal, &f.scope.session_id, id, &token),
+        );
+        let stream_id = tokio::select! {
+            result = opened_id => result.unwrap(),
+            _ = &mut open => panic!("worker response must still be paused"),
+        };
+        drop(open);
+        release.send(()).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(3), closed_id)
+            .await
+            .expect("cancelled open must close the worker stream")
+            .unwrap();
+        assert_eq!(closed, stream_id);
+    });
 }

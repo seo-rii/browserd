@@ -111,42 +111,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             session_id: artifact.fence.session_id.clone(),
         };
         self.validate_retained_artifact(&scope, &artifact.artifact_id, &expected)?;
-        let request = WorkerRpcRequest::OpenRetainedArtifact {
-            scope: scope.clone(),
-            publication: expected.publication.clone(),
-            max_chunk_bytes: 64 * 1024,
-        };
-        let pinned_client = self.client_for_worker_id(&scope.worker_id)?;
-        let client = Arc::clone(&pinned_client);
-        let response = tokio::task::spawn_blocking(move || client.request(request))
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
-        let WorkerRpcResponse::RetainedArtifactOpened { receipt, stream_id } = response else {
-            return Err(unavailable());
-        };
-        let mut stream = DownloadStream {
-            client: pinned_client,
-            fence: artifact.fence.clone(),
-            retained_scope: Some(scope),
-            expires_at_unix_millis: Some(expected.publication.expires_at_unix_millis),
-            stream_id,
-            next_sequence: 0,
-            closed: false,
-            pending: None,
-            bytes_read: 0,
-            expected_size: artifact.size_bytes,
-            expected_checksum: artifact.checksum_sha256,
-            hash: Sha256::new(),
-        };
-        if receipt != expected {
-            stream.abort();
-            return Err(unavailable());
-        }
-        Ok(ArtifactDownloadBody {
-            size_bytes: artifact.size_bytes,
-            stream: Box::new(stream),
-        })
+        let client = self.client_for_worker_id(&scope.worker_id)?;
+        DownloadStream::open(client, artifact.clone(), Some((scope, expected))).await
     }
 
     pub(super) fn upload_artifact(
@@ -268,51 +234,14 @@ impl<C: GatewayWorkerClient> ArtifactTransport for GatewayWorkerRuntime<C> {
         }
         let expected = token_record.receipt;
         self.validate_current_fence(principal.tenant_id(), session_id, &expected.fence)?;
-        let request = WorkerRpcRequest::OpenArtifact {
-            fence: expected.fence.clone(),
-            artifact_id: artifact_id.clone(),
-        };
-        let pinned_client = self.client_for_fence(&expected.fence)?;
-        let client = Arc::clone(&pinned_client);
-        let response = tokio::task::spawn_blocking(move || client.request(request))
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
-        let WorkerRpcResponse::ArtifactOpened {
-            fence,
-            stream_id,
-            artifact,
-        } = response
-        else {
-            return Err(unavailable());
-        };
-        let mut stream = DownloadStream {
-            client: pinned_client,
-            fence: fence.clone(),
-            retained_scope: None,
-            expires_at_unix_millis: None,
-            stream_id,
-            next_sequence: 0,
-            closed: false,
-            pending: None,
-            bytes_read: 0,
-            expected_size: expected.size_bytes,
-            expected_checksum: expected.checksum_sha256,
-            hash: Sha256::new(),
-        };
-        if fence != expected.fence || artifact != expected {
-            stream.abort();
-            return Err(unavailable());
-        }
-        Ok(ArtifactDownloadBody {
-            size_bytes: expected.size_bytes,
-            stream: Box::new(stream),
-        })
+        let client = self.client_for_fence(&expected.fence)?;
+        DownloadStream::open(client, expected, None).await
     }
 }
 
 struct DownloadStream<C: GatewayWorkerClient> {
     client: Arc<C>,
+    runtime: tokio::runtime::Handle,
     fence: WorkerSessionFence,
     retained_scope: Option<WorkerRetainedArtifactScope>,
     expires_at_unix_millis: Option<u64>,
@@ -327,6 +256,82 @@ struct DownloadStream<C: GatewayWorkerClient> {
 }
 
 impl<C: GatewayWorkerClient> DownloadStream<C> {
+    async fn open(
+        client: Arc<C>,
+        expected: WorkerArtifactReceipt,
+        retained: Option<(WorkerRetainedArtifactScope, WorkerRetainedArtifactReceipt)>,
+    ) -> Result<ArtifactDownloadBody, ApiError> {
+        let runtime = tokio::runtime::Handle::current();
+        // The blocking RPC keeps running if the HTTP request goes away. Give its
+        // result an owner before handing it across that cancellation boundary.
+        tokio::task::spawn_blocking(move || {
+            let (stream_id, valid, retained_scope, expires_at_unix_millis) = match retained {
+                Some((scope, retained)) => {
+                    let request = WorkerRpcRequest::OpenRetainedArtifact {
+                        scope: scope.clone(),
+                        publication: retained.publication.clone(),
+                        max_chunk_bytes: 64 * 1024,
+                    };
+                    let WorkerRpcResponse::RetainedArtifactOpened { receipt, stream_id } =
+                        client.request(request).map_err(|_| unavailable())?
+                    else {
+                        return Err(unavailable());
+                    };
+                    (
+                        stream_id,
+                        receipt == retained,
+                        Some(scope),
+                        Some(retained.publication.expires_at_unix_millis),
+                    )
+                }
+                None => {
+                    let request = WorkerRpcRequest::OpenArtifact {
+                        fence: expected.fence.clone(),
+                        artifact_id: expected.artifact_id.clone(),
+                    };
+                    let WorkerRpcResponse::ArtifactOpened {
+                        fence,
+                        artifact,
+                        stream_id,
+                    } = client.request(request).map_err(|_| unavailable())?
+                    else {
+                        return Err(unavailable());
+                    };
+                    (
+                        stream_id,
+                        fence == expected.fence && artifact == expected,
+                        None,
+                        None,
+                    )
+                }
+            };
+            let stream = Self {
+                client,
+                runtime,
+                fence: expected.fence,
+                retained_scope,
+                expires_at_unix_millis,
+                stream_id,
+                next_sequence: 0,
+                closed: false,
+                pending: None,
+                bytes_read: 0,
+                expected_size: expected.size_bytes,
+                expected_checksum: expected.checksum_sha256,
+                hash: Sha256::new(),
+            };
+            if !valid {
+                return Err(unavailable());
+            }
+            Ok(ArtifactDownloadBody {
+                size_bytes: expected.size_bytes,
+                stream: Box::new(stream),
+            })
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
     async fn read(&mut self) -> Result<Option<Vec<u8>>, ApiError> {
         if let Some(expiry) = self.expires_at_unix_millis {
             let now = u64::try_from(Utc::now().timestamp_millis()).map_err(|_| unavailable())?;
@@ -454,11 +459,9 @@ impl<C: GatewayWorkerClient> ArtifactBody for DownloadStream<C> {
             }
         };
         let client = Arc::clone(&self.client);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(move || {
-                let _ = client.request(request);
-            });
-        }
+        self.runtime.spawn_blocking(move || {
+            let _ = client.request(request);
+        });
         // Worker idle expiry also covers gateway crashes and runtimes that have shut down.
     }
 }
@@ -475,6 +478,7 @@ mod tests {
     struct TestClient {
         chunks: Mutex<std::collections::VecDeque<Vec<u8>>>,
         wrong_fence: bool,
+        closed: Mutex<Option<tokio::sync::oneshot::Sender<WorkerSessionFence>>>,
     }
     struct NoPending;
     impl GatewayWorkerPending for NoPending {
@@ -518,7 +522,29 @@ mod tests {
                         bytes,
                     })
                 }
-                WorkerRpcRequest::CloseArtifact { .. } => Ok(WorkerRpcResponse::Empty),
+                WorkerRpcRequest::OpenArtifact { fence, artifact_id } => {
+                    let artifact = WorkerArtifactReceipt {
+                        fence: fence.clone(),
+                        artifact_id,
+                        ..receipt()
+                    };
+                    Ok(WorkerRpcResponse::ArtifactOpened {
+                        fence,
+                        artifact,
+                        stream_id: LeaseId::new(),
+                    })
+                }
+                WorkerRpcRequest::CloseArtifact { fence, .. } => {
+                    if let Some(closed) = self
+                        .closed
+                        .lock()
+                        .map_err(|_| WorkerRpcError::InvalidConfig)?
+                        .take()
+                    {
+                        let _ = closed.send(fence);
+                    }
+                    Ok(WorkerRpcResponse::Empty)
+                }
                 _ => Err(WorkerRpcError::InvalidConfig),
             }
         }
@@ -528,7 +554,9 @@ mod tests {
             client: Arc::new(TestClient {
                 chunks: Mutex::new(chunks.into()),
                 wrong_fence,
+                closed: Mutex::default(),
             }),
+            runtime: tokio::runtime::Handle::current(),
             fence: receipt().fence,
             retained_scope: None,
             expires_at_unix_millis: None,
@@ -581,6 +609,31 @@ mod tests {
             object_generation: [2; 32],
         }
     }
+    #[test]
+    fn dropping_live_download_outside_the_runtime_closes_its_worker_stream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (closed, acknowledged) = tokio::sync::oneshot::channel();
+        let client = Arc::new(TestClient {
+            chunks: Mutex::default(),
+            wrong_fence: false,
+            closed: Mutex::new(Some(closed)),
+        });
+        let expected = receipt();
+        let fence = expected.fence.clone();
+        let body = runtime
+            .block_on(DownloadStream::open(client, expected, None))
+            .map_err(|_| "open failed")?;
+        drop(body);
+        let actual = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), acknowledged).await
+        })??;
+        assert_eq!(actual, fence);
+        Ok(())
+    }
+
     #[test]
     fn tokens_are_scoped_one_use_expiring_and_bounded() -> Result<(), ApiError> {
         let mut tokens = DownloadTokens::default();
