@@ -10,7 +10,7 @@ function session({ onPageState, onActive } = {}) {
   const scope = { leaseId: "public-id", generation: "2", instanceId: "instance", id: "private-key" };
   let active = true;
   const calls = [];
-  const view = () => { const generation = target.navigateGeneration; return { isLive: () => true, pin: () => ({
+  const view = () => { const generation = target.navigateGeneration; return { isLive: () => true, ready: () => target.blankReady, pin: () => ({
     isLive: () => target.navigateGeneration === generation, call: { getPageState: async () => {
       const state = { href: target.url, title: "Example" };
       onPageState?.();
@@ -30,6 +30,27 @@ function session({ onPageState, onActive } = {}) {
     call: (method, params, sessionId = "attached") => run(ctx, { method: "Kitesurf." + method + "BrowserdPage",
       id: 1, sessionId, params: { targetId: "target", ...params } }) };
 }
+
+test("initial inspection waits for blank setup and refuses a retained failure gate", async () => {
+  let reads = 0;
+  const { call, target } = session({ onPageState: () => { reads++; } });
+  let finish;
+  target.blankReady = new Promise(resolve => { finish = resolve; });
+  const pending = call("inspect");
+  // The engine clears its own gate only after the isolate and its bindings are ready.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 0);
+  target.blankReady = null;
+  finish();
+  const { result: blank } = await pending;
+  assert.equal(blank.url, "about:blank");
+  assert.equal(reads, 1);
+
+  target.blankReady = Promise.resolve();
+  await assert.rejects(call("inspect"));
+  await assert.rejects(call("read", { token: blank.token, field: "title" }));
+  assert.equal(reads, 1);
+});
 
 test("approved session navigates from blank, repins real documents, and fences reloads and reads", async () => {
   const { call, calls, revoke } = session();
