@@ -10,12 +10,12 @@ impl KitesurfDriver {
         &self,
         guard: &FixtureReadGuard,
         options: &ScreenshotOptions,
+        deadline: Instant,
     ) -> Result<(u32, u32), ApprovedActionError> {
         if self.isolation != WorkerIsolationProfile::DedicatedProcess
             || !options.validate()
             || options.format != ScreenshotFormat::Png
             || options.omit_background
-            || options.full_page
         {
             return Err(ApprovedActionError::DispatchRevoked);
         }
@@ -33,6 +33,17 @@ impl KitesurfDriver {
             })
         {
             return Err(ApprovedActionError::DispatchRevoked);
+        }
+        if options.full_page {
+            let reader = Arc::clone(&self.reader);
+            self.wait(deadline, async move {
+                reader
+                    .lock()
+                    .await
+                    .full_page_dimensions()
+                    .await
+                    .map_err(|_| ApprovedActionError::DispatchRevoked)
+            })?;
         }
         Ok((width, height))
     }
@@ -63,7 +74,8 @@ impl KitesurfDriver {
             return Err(ApprovedActionError::DispatchRevoked);
         }
         let (guard, current) = self.inspect(deadline)?;
-        let (viewport_width, viewport_height) = self.screenshot_geometry(&guard, &options)?;
+        let (viewport_width, viewport_height) =
+            self.screenshot_geometry(&guard, &options, deadline)?;
         if let Some(reason) = expected.live.stale_reason(&current.live) {
             return Err(ApprovedActionError::ApprovalStale(reason));
         }
@@ -73,21 +85,27 @@ impl KitesurfDriver {
         authorize_and_commit(&current)?;
         let owner = Arc::clone(&self.reader);
         let clip = options.clip.map(|c| (c.x, c.y, c.width, c.height));
-        let png = self.wait(deadline, async move {
-            owner
-                .lock()
-                .await
+        let (png, width, height) = self.wait(deadline, async move {
+            let mut reader = owner.lock().await;
+            if options.full_page {
+                return reader
+                    .session_full_page_screenshot(&guard)
+                    .await
+                    .map_err(|_| ApprovedActionError::Unavailable);
+            }
+            let png = reader
                 .session_screenshot(&guard, clip)
                 .await
-                .map_err(|_| ApprovedActionError::Unavailable)
+                .map_err(|_| ApprovedActionError::Unavailable)?;
+            let (width, height) = options
+                .clip
+                .map(|c| (c.width, c.height))
+                .unwrap_or((viewport_width, viewport_height));
+            Ok((png, width, height))
         })?;
         if png.len() as u64 > request.max_bytes() || Instant::now() >= deadline {
             return Err(ApprovedActionError::Unavailable);
         }
-        let (width, height) = options
-            .clip
-            .map(|c| (c.width, c.height))
-            .unwrap_or((viewport_width, viewport_height));
         let metadata = json!({"width":width,"height":height,"device_scale_factor":1,"viewport":{"width":viewport_width,"height":viewport_height}});
         let sink = store
             .begin_generated_artifact(&request)

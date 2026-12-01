@@ -17,9 +17,11 @@ or other settings outside this profile select Chromium when `backend` is omitted
 
 The Kitesurf worker runs one page per session. It supports navigation, reload,
 snapshots, page and node reads, approved clicks and fills, scrolling and PNG
-screenshots of the viewport or a clip within its dimensions. Set
-`"backend": "chromium"` for workflows that need file transfer, checkpointing,
-full-page screenshots or viewer control. Set `"backend": "kitesurf"` to require that engine. An
+screenshots of the viewport or a clip within its dimensions. The current self-hosted
+Kitesurf runtime also supports `"full_page": true` for PNG screenshots up to 4096 pixels
+wide, 16384 pixels high and 16,777,216 pixels total, with an 8 MiB file limit.
+Older runtime builds need an upgrade for full-page capture. Set
+`"backend": "chromium"` for workflows that need file transfer, checkpointing or viewer control. Set `"backend": "kitesurf"` to require that engine. An
 explicit Kitesurf request with unsupported settings fails during admission.
 Install the [self-hosted Kitesurf runtime](services/kitesurf-host/README.md#build-and-configure-the-self-hosted-runtime)
 on the workers that serve these sessions.

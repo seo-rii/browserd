@@ -126,21 +126,15 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 }
                 let pixel_width = bounded_dimension(width * f64::from(dpr))?;
                 let pixel_height = bounded_dimension(height * f64::from(dpr))?;
-                ScreenshotLimits {
-                    max_width: 4096,
-                    max_height: 16384,
-                    max_pixels: 16_777_216,
-                    max_encoded_bytes: request.max_bytes(),
-                    max_capture_time: Duration::from_secs(60),
-                }
-                .preflight(ScreenshotRequest {
-                    width: pixel_width,
-                    height: pixel_height,
-                    capture_timeout: deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(60)),
-                })
-                .map_err(|_| OwnerActorError::Rejected)?;
+                ScreenshotLimits::for_page(request.max_bytes())
+                    .preflight(ScreenshotRequest {
+                        width: pixel_width,
+                        height: pixel_height,
+                        capture_timeout: deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(60)),
+                    })
+                    .map_err(|_| OwnerActorError::Rejected)?;
                 let mut params = json!({"format":match options.format {ScreenshotFormat::Png=>"png",ScreenshotFormat::Jpeg=>"jpeg"},
                     "fromSurface":true,"captureBeyondViewport": options.full_page || options.clip.is_some(),
                     "clip":{"x":x,"y":y,"width":width,"height":height,"scale":1}});
