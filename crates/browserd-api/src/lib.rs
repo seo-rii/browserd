@@ -183,6 +183,9 @@ pub struct SessionCreateRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub backend: Option<browserd_core::SessionBackend>,
+    /// The workflow needs browser file inputs or browser-initiated downloads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_file_transfer: bool,
     pub workload_class_hint: String,
     pub viewport: ViewportRequest,
     pub locale: String,
@@ -287,7 +290,8 @@ impl SessionCreateRequest {
             network_policy_id: &self.network_policy_id,
         }
         .supported()
-            && self.isolation != IsolationRequest::DedicatedWorker;
+            && self.isolation != IsolationRequest::DedicatedWorker
+            && !self.requires_file_transfer;
         match self.backend {
             Some(Kitesurf) if !supports_options => None,
             Some(backend) => Some(backend),
@@ -300,6 +304,14 @@ impl SessionCreateRequest {
     pub fn from_admitted_intent(intent: &RecoverableCreateIntent) -> Result<Self, ApiError> {
         let mut body: Self = serde_json::from_value(intent.canonical_request().clone())
             .map_err(|_| ApiError::new(ErrorCode::Internal, "stored create intent is invalid"))?;
+        if let Some(requirement) = intent.policy_context().get("requires_file_transfer") {
+            body.requires_file_transfer = requirement.as_bool().ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    "invalid stored file transfer requirement",
+                )
+            })?;
+        }
         // Records written before backend selection always refer to Chromium. A stored explicit
         // selection requires a matching admission result, including after a gateway restart.
         let selected_backend: browserd_core::SessionBackend =
@@ -307,7 +319,9 @@ impl SessionCreateRequest {
                 Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
                     ApiError::new(ErrorCode::Internal, "invalid stored session backend")
                 })?,
-                None if body.backend.is_none() => browserd_core::SessionBackend::Chromium,
+                None if body.backend.is_none() && !body.requires_file_transfer => {
+                    browserd_core::SessionBackend::Chromium
+                }
                 None => {
                     return Err(ApiError::new(
                         ErrorCode::Internal,
@@ -318,6 +332,8 @@ impl SessionCreateRequest {
         if body
             .backend
             .is_some_and(|requested| requested != selected_backend)
+            || (body.requires_file_transfer
+                && selected_backend != browserd_core::SessionBackend::Chromium)
         {
             return Err(ApiError::new(
                 ErrorCode::Internal,
@@ -2784,7 +2800,7 @@ where
     ) -> Result<ApiEnvelope<SessionCreateResponse>, ApiError> {
         body.validate()?;
         let parsed_key = validate_idempotency_key(idempotency_key)?;
-        let request_json = serde_json::to_value(&body)
+        let mut request_json = serde_json::to_value(&body)
             .map_err(|_| ApiError::new(ErrorCode::Internal, "request canonicalization failed"))?;
         let request_hash = CanonicalRequestHash::from_session_create(&request_json);
         let now = Utc::now();
@@ -2792,16 +2808,25 @@ where
             .checked_add_signed(ChronoDuration::seconds(30))
             .ok_or_else(|| ApiError::new(ErrorCode::Internal, "admission deadline overflow"))?;
         let operation_id = OperationId::new();
+        let mut policy_context = if let Some(selected) = body.backend_for_new_session() {
+            serde_json::json!({"backend": selected})
+        } else {
+            serde_json::json!({"backend_admitted": false})
+        };
+        // The hash above binds the client's full request. Store this admission-only field
+        // alongside the election so older readers can still deserialize the dispatch body.
+        if let Some(requirement) = request_json
+            .as_object_mut()
+            .and_then(|fields| fields.remove("requires_file_transfer"))
+        {
+            policy_context["requires_file_transfer"] = requirement;
+        }
         let intent = RecoverableCreateIntent::new(
             &operation_id,
             request_json,
             now,
             deadline,
-            if let Some(selected) = body.backend_for_new_session() {
-                serde_json::json!({"backend": selected})
-            } else {
-                serde_json::json!({"backend_admitted": false})
-            },
+            policy_context,
         )
         .map_err(Self::map_coordination_error)?;
         let claim = ClaimCreateOperation::new(

@@ -13,12 +13,12 @@ pub const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct CanonicalRequestHash([u8; 32]);
 
 impl CanonicalRequestHash {
-    /// Omitted backend preserves legacy idempotency keys byte-for-byte. Explicit selection
-    /// opts into v2, binding the whole canonical request (including the requested engine).
+    /// Admission options opt into v2 and bind the entire request. Legacy requests
+    /// retain their original unprefixed canonical hash.
     #[must_use]
     pub fn from_session_create(request: &Value) -> Self {
         let raw = Self::from_json(request);
-        if request.get("backend").is_none() {
+        if request.get("backend").is_none() && request.get("requires_file_transfer").is_none() {
             return raw;
         }
         let mut digest = Sha256::new();
