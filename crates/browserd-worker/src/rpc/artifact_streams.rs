@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -9,7 +9,6 @@ use super::{
 use crate::ArtifactPublication;
 use crate::ArtifactReadStream;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 enum StreamScope {
     Live(WorkerSessionFence),
     Retained {
@@ -17,15 +16,31 @@ enum StreamScope {
         publication: Box<ArtifactPublication>,
     },
 }
+
+impl StreamScope {
+    fn live(&self, fence: &WorkerSessionFence) -> bool {
+        matches!(self, Self::Live(owner) if owner == fence)
+    }
+
+    fn retained(&self, scope: &WorkerRetainedArtifactScope) -> bool {
+        matches!(self, Self::Retained { scope: owner, .. } if owner == scope)
+    }
+}
+
 struct Stream {
     scope: StreamScope,
+    cursor: Mutex<Option<StreamCursor>>,
+}
+struct StreamCursor {
     reader: Box<dyn ArtifactReadStream>,
     next_sequence: u64,
     expires: Instant,
 }
 
+type StreamTable = HashMap<LeaseId, Arc<Stream>>;
+
 pub(super) struct ArtifactStreams {
-    streams: Mutex<HashMap<LeaseId, Stream>>,
+    streams: Mutex<StreamTable>,
     capacity: usize,
     ttl: Duration,
 }
@@ -38,11 +53,20 @@ fn failure() -> WorkerRpcFailure {
 }
 
 impl ArtifactStreams {
+    fn live_streams(&self) -> Result<MutexGuard<'_, StreamTable>, WorkerRpcFailure> {
+        let mut streams = self.streams.lock().map_err(|_| failure())?;
+        let now = Instant::now();
+        streams.retain(|_, stream| match stream.cursor.try_lock() {
+            Ok(cursor) => cursor.as_ref().is_some_and(|active| active.expires > now),
+            // Active reads retain their capacity without delaying registry operations.
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(_)) => false,
+        });
+        Ok(streams)
+    }
+
     pub(super) fn prune(&self) -> Result<(), WorkerRpcFailure> {
-        self.streams
-            .lock()
-            .map_err(|_| failure())?
-            .retain(|_, stream| stream.expires > Instant::now());
+        drop(self.live_streams()?);
         Ok(())
     }
     pub(super) fn new(capacity: usize, ttl: Duration) -> Self {
@@ -58,21 +82,30 @@ impl ArtifactStreams {
         fence: WorkerSessionFence,
         reader: Box<dyn ArtifactReadStream>,
     ) -> Result<LeaseId, WorkerRpcFailure> {
-        let mut streams = self.streams.lock().map_err(|_| failure())?;
-        let now = Instant::now();
-        streams.retain(|_, stream| stream.expires > now);
+        self.insert(StreamScope::Live(fence), reader, self.ttl)
+    }
+
+    fn insert(
+        &self,
+        scope: StreamScope,
+        reader: Box<dyn ArtifactReadStream>,
+        ttl: Duration,
+    ) -> Result<LeaseId, WorkerRpcFailure> {
+        let mut streams = self.live_streams()?;
         if streams.len() >= self.capacity {
             return Err(failure());
         }
         let id = LeaseId::new();
         streams.insert(
             id.clone(),
-            Stream {
-                scope: StreamScope::Live(fence),
-                reader,
-                next_sequence: 0,
-                expires: now + self.ttl,
-            },
+            Arc::new(Stream {
+                scope,
+                cursor: Mutex::new(Some(StreamCursor {
+                    reader,
+                    next_sequence: 0,
+                    expires: Instant::now() + ttl,
+                })),
+            }),
         );
         Ok(id)
     }
@@ -94,37 +127,26 @@ impl ArtifactStreams {
         {
             return Err(failure());
         }
-        let mut streams = self.streams.lock().map_err(|_| failure())?;
-        let now = Instant::now();
-        streams.retain(|_, stream| stream.expires > now);
-        if streams.len() >= self.capacity {
-            return Err(failure());
-        }
         let ttl = self.ttl.min(Duration::from_millis(
             publication.expires_at_unix_millis() - now_unix_millis,
         ));
-        let id = LeaseId::new();
-        streams.insert(
-            id.clone(),
-            Stream {
-                scope: StreamScope::Retained {
-                    scope,
-                    publication: Box::new(publication),
-                },
-                reader,
-                next_sequence: 0,
-                expires: now + ttl,
+        self.insert(
+            StreamScope::Retained {
+                scope,
+                publication: Box::new(publication),
             },
-        );
-        Ok(id)
+            reader,
+            ttl,
+        )
     }
+
     pub(super) fn read(
         &self,
         fence: &WorkerSessionFence,
         id: &LeaseId,
         sequence: u64,
     ) -> Result<Option<Vec<u8>>, WorkerRpcFailure> {
-        self.read_scoped(&StreamScope::Live(fence.clone()), id, sequence, None)
+        self.read_scoped(id, sequence, None, |scope| scope.live(fence))
     }
     pub(super) fn read_retained(
         &self,
@@ -133,38 +155,33 @@ impl ArtifactStreams {
         sequence: u64,
         now_unix_millis: u64,
     ) -> Result<Option<Vec<u8>>, WorkerRpcFailure> {
-        let publication = {
-            let streams = self.streams.lock().map_err(|_| failure())?;
-            match &streams.get(id).ok_or_else(failure)?.scope {
-                StreamScope::Retained {
-                    scope: owner,
-                    publication,
-                } if owner == scope => publication.clone(),
-                _ => return Err(failure()),
-            }
-        };
-        self.read_scoped(
-            &StreamScope::Retained {
-                scope: scope.clone(),
-                publication,
-            },
-            id,
-            sequence,
-            Some(now_unix_millis),
-        )
+        self.read_scoped(id, sequence, Some(now_unix_millis), |candidate| {
+            candidate.retained(scope)
+        })
     }
+
     fn read_scoped(
         &self,
-        scope: &StreamScope,
         id: &LeaseId,
         sequence: u64,
         now_unix_millis: Option<u64>,
+        matches: impl FnOnce(&StreamScope) -> bool,
     ) -> Result<Option<Vec<u8>>, WorkerRpcFailure> {
-        let mut streams = self.streams.lock().map_err(|_| failure())?;
+        let stream = self
+            .streams
+            .lock()
+            .map_err(|_| failure())?
+            .get(id)
+            .cloned()
+            .ok_or_else(failure)?;
+        if !matches(&stream.scope) {
+            return Err(failure());
+        }
+        let mut active = stream.cursor.lock().map_err(|_| failure())?;
+        let cursor = active.as_mut().ok_or_else(failure)?;
         let now = Instant::now();
-        streams.retain(|_, stream| stream.expires > now);
-        let stream = streams.get_mut(id).ok_or_else(failure)?;
-        if &stream.scope != scope {
+        if cursor.expires <= now {
+            self.retire(id, &mut active)?;
             return Err(failure());
         }
         let ttl = match (&stream.scope, now_unix_millis) {
@@ -178,61 +195,69 @@ impl ArtifactStreams {
                 ))
             }
             _ => {
-                streams.remove(id);
+                self.retire(id, &mut active)?;
                 return Err(failure());
             }
         };
         // A lost response fails the download; never silently skip a chunk on retry.
-        if sequence != stream.next_sequence {
+        if sequence != cursor.next_sequence {
             return Err(failure());
         }
-        match stream.reader.next_chunk() {
+        match cursor.reader.next_chunk() {
             Ok(Some(bytes)) if !bytes.is_empty() && bytes.len() <= 64 * 1024 => {
-                stream.next_sequence = stream.next_sequence.checked_add(1).ok_or_else(failure)?;
-                stream.expires = now + ttl;
+                cursor.next_sequence = cursor.next_sequence.checked_add(1).ok_or_else(failure)?;
+                cursor.expires = now + ttl;
                 Ok(Some(bytes))
             }
             Ok(None) => {
-                streams.remove(id);
+                self.retire(id, &mut active)?;
                 Ok(None)
             }
             _ => {
-                streams.remove(id);
+                self.retire(id, &mut active)?;
                 Err(failure())
             }
         }
     }
+
+    fn retire(
+        &self,
+        id: &LeaseId,
+        cursor: &mut Option<StreamCursor>,
+    ) -> Result<(), WorkerRpcFailure> {
+        // A request that already looked up this stream may still be waiting for its cursor.
+        *cursor = None;
+        self.streams.lock().map_err(|_| failure())?.remove(id);
+        Ok(())
+    }
+
     pub(super) fn close(
         &self,
         fence: &WorkerSessionFence,
         id: &LeaseId,
     ) -> Result<(), WorkerRpcFailure> {
-        self.close_scoped(id, |scope| scope == &StreamScope::Live(fence.clone()))
+        self.close_scoped(id, |scope| scope.live(fence))
     }
     pub(super) fn close_retained(
         &self,
         owner: &WorkerRetainedArtifactScope,
         id: &LeaseId,
     ) -> Result<(), WorkerRpcFailure> {
-        self.close_scoped(
-            id,
-            |scope| matches!(scope,StreamScope::Retained{scope,..} if scope == owner),
-        )
+        self.close_scoped(id, |scope| scope.retained(owner))
     }
     fn close_scoped(
         &self,
         id: &LeaseId,
         matches: impl FnOnce(&StreamScope) -> bool,
     ) -> Result<(), WorkerRpcFailure> {
-        let mut streams = self.streams.lock().map_err(|_| failure())?;
-        if streams
-            .get(id)
-            .is_some_and(|stream| !matches(&stream.scope))
-        {
+        let Some(stream) = self.streams.lock().map_err(|_| failure())?.get(id).cloned() else {
+            return Ok(());
+        };
+        if !matches(&stream.scope) {
             return Err(failure());
         }
-        streams.remove(id);
-        Ok(())
+        let mut cursor = stream.cursor.lock().map_err(|_| failure())?;
+        self.retire(id, &mut cursor)
     }
 }
 
@@ -273,6 +298,70 @@ mod tests {
         assert_eq!(streams.read(&owner, &id, 1)?, None);
         assert!(streams.open(owner, Box::new(Reader(None))).is_ok());
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn an_active_storage_read_does_not_block_other_streams_or_worker_pruning()
+    -> Result<(), WorkerRpcFailure> {
+        use std::sync::mpsc;
+
+        struct PausedReader {
+            started: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl ArtifactReadStream for PausedReader {
+            fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, DependencyError> {
+                self.started
+                    .send(())
+                    .map_err(|_| DependencyError::Unavailable)?;
+                self.resume
+                    .recv_timeout(Duration::from_secs(15))
+                    .map_err(|_| DependencyError::Unavailable)?;
+                Ok(None)
+            }
+        }
+
+        let streams = ArtifactStreams::new(2, Duration::from_secs(60));
+        let owner = fence();
+        let other = fence();
+        let (started, reading) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let paused = streams.open(
+            owner.clone(),
+            Box::new(PausedReader {
+                started,
+                resume: resumed,
+            }),
+        )?;
+        let ready = streams.open(other.clone(), Box::new(Reader(Some(vec![7]))))?;
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| streams.read(&owner, &paused, 0));
+            reading
+                .recv_timeout(Duration::from_secs(5))
+                .expect("storage read started");
+            let (sent, received) = mpsc::channel();
+            let registry = &streams;
+            let other = &other;
+            scope.spawn(move || {
+                let result = registry.prune().and_then(|()| {
+                    let capacity_held = registry
+                        .open(other.clone(), Box::new(Reader(None)))
+                        .is_err();
+                    let bytes = registry.read(other, &ready, 0)?;
+                    Ok((capacity_held, bytes))
+                });
+                let _ = sent.send(result);
+            });
+            let concurrent_read = received.recv_timeout(Duration::from_secs(5));
+            resume.send(()).expect("resume original reader");
+            assert_eq!(first.join().expect("first read completed")?, None);
+            assert_eq!(
+                concurrent_read.expect("independent read finished while storage was paused")?,
+                (true, Some(vec![7]))
+            );
+            Ok(())
+        })
     }
 
     #[test]
