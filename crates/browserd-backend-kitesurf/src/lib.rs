@@ -101,6 +101,8 @@ pub enum ObservationError {
     Rejected,
     #[error("Kitesurf did not return the requested observation")]
     InvalidResult,
+    #[error("the snapshot exceeds the configured result size")]
+    SnapshotTooLarge,
     #[error("could not confirm that Kitesurf removed the target")]
     CloseUnconfirmed,
 }
@@ -164,7 +166,11 @@ impl KitesurfPage {
         };
         params["targetId"] = json!(self.target_id);
         params["token"] = json!(guard.token);
-        self.command(method, params, Route::Page).await
+        let reply = self.command(method, params, Route::Page).await?;
+        if matches!(command, SessionDomCommand::Snapshot) && reply == json!({"tooLarge":true}) {
+            return Err(ObservationError::SnapshotTooLarge);
+        }
+        Ok(reply)
     }
 
     /// Opens a fresh target and navigates it once. The caller supplies a fixture it controls.

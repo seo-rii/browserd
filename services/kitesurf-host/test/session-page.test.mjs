@@ -91,3 +91,32 @@ test("a wheel at a boundary succeeds only after delivery to the pinned document"
   await assert.rejects(wheel(false), /scroll outcome unconfirmed/);
   assert.equal(sends, 2);
 });
+
+test("a snapshot exceeding the JSON budget leaves its document usable", async () => {
+  const { documentCommand } = await import("../session-dom.mjs");
+  const name = "\u0001".repeat(4096);
+  const nodes = Array.from({ length: 500 }, (_, i) => ({ nodeId: i + 2, nodeType: 1 }));
+  const tree = {
+    root: { nodeId: 1, children: nodes },
+    nodes: nodes.map(({ nodeId }) => ({
+      backendDOMNodeId: nodeId, role: { value: "button" }, name: { value: name },
+    })),
+  };
+  let rects = 0;
+  const pin = { target: { frameId: "main" }, page: { tryCall: { getRect: async () => { rects++; } } } };
+  const snapshot = () => documentCommand({}, { method: "Kitesurf.snapshotBrowserdPage" },
+    pin, () => true, async () => tree);
+  const oversized = await snapshot();
+  // JSON escaping expands the 2 MiB of names to nearly 12 MiB on the wire.
+  assert.equal(oversized.tooLarge, true);
+  assert.equal(JSON.stringify(oversized), '{"tooLarge":true}');
+  assert.equal(rects, 0);
+  assert.equal(pin.issued, undefined);
+
+  tree.nodes.length = 1;
+  const next = await snapshot();
+  assert.equal(next.total, 1);
+  assert.equal(next.nodes[0].name, name);
+  assert.equal(pin.issued.get(2), "button");
+  assert.equal(rects, 1);
+});
