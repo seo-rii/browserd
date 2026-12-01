@@ -374,15 +374,13 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
             SessionTime::new(tick),
         )
     };
-    let run = |tick| {
-        worker
-            .run_next_action(
-                &peer,
-                &session.session_id,
-                &session.fence,
-                SessionTime::new(tick),
-            )
-            .expect("run next action")
+    let poll = |tick| {
+        worker.run_next_action(
+            &peer,
+            &session.session_id,
+            &session.fence,
+            SessionTime::new(tick),
+        )
     };
     let execution = || {
         worker
@@ -398,18 +396,16 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
         .lock()
         .expect("results")
         .push_back(ActionExecutionResult::OutcomeUnknown);
-    assert_eq!(run(2).expect("unknown action").action_id, original);
+    assert_eq!(
+        poll(2)
+            .expect("dispatch original")
+            .expect("unknown action")
+            .action_id,
+        original
+    );
     let barrier = SessionExecution::ReconciliationRequired(original.clone());
     assert_eq!(execution(), barrier);
-    assert_eq!(
-        worker.run_next_action(
-            &peer,
-            &session.session_id,
-            &session.fence,
-            SessionTime::new(2)
-        ),
-        Err(WorkerError::InvalidActionTransition)
-    );
+    assert_eq!(poll(2), Err(WorkerError::InvalidActionTransition));
     assert_eq!(
         enqueue("new", b"click", ActionKind::Mutating, 2),
         Err(WorkerError::InvalidActionTransition)
@@ -425,12 +421,28 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
     );
 
     let title = serde_json::to_vec(&browserd_worker::WorkerActionCommand::GetTitle).expect("title");
-    let read = enqueue("title", &title, ActionKind::ReadOnly, 3).expect("evidence read");
-    assert_eq!(run(3).expect("title result").action_id, read);
-    assert_eq!(
-        enqueue("title", &title, ActionKind::ReadOnly, 3).expect("idempotent read"),
-        read
-    );
+    let read = ActionId::new();
+    let submit_title = || {
+        worker.submit_and_run_action_with_identity(
+            &peer,
+            session.requester.clone(),
+            &session.session_id,
+            &session.fence,
+            read.clone(),
+            browserd_actions::ActionSequence::new(3),
+            "title",
+            [1; 32],
+            ActionKind::ReadOnly,
+            None,
+            Some(session.primary_page_id.clone()),
+            title.clone(),
+            None,
+            Duration::from_secs(1),
+            SessionTime::new(3),
+        )
+    };
+    assert_eq!(submit_title().expect("RPC returns the read receipt"), read);
+    assert_eq!(submit_title().expect("idempotent read"), read);
     assert_eq!(execution(), barrier);
     let snap =
         serde_json::to_vec(&browserd_worker::WorkerActionCommand::Snapshot).expect("snapshot");
@@ -440,7 +452,9 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
         .lock()
         .expect("results")
         .push_back(ActionExecutionResult::OutcomeUnknown);
-    let unknown_read = run(4).expect("unknown snapshot");
+    let unknown_read = poll(4)
+        .expect("dispatch snapshot")
+        .expect("unknown snapshot");
     assert_eq!(unknown_read.action_id, snapshot);
     assert_eq!(
         unknown_read.status,
@@ -460,7 +474,7 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
         )
         .expect("annotate only the uncertain snapshot");
     assert_eq!(execution(), barrier);
-    assert!(run(5).is_none());
+    assert_eq!(poll(5), Err(WorkerError::InvalidActionTransition));
     let resolved = worker
         .resolve_action(
             &peer,
@@ -479,7 +493,10 @@ fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation()
     );
     assert_eq!(execution(), SessionExecution::Idle);
     assert_eq!(
-        run(7).expect("queued mutation can now run").action_id,
+        poll(7)
+            .expect("dispatch mutation")
+            .expect("queued mutation can now run")
+            .action_id,
         pending
     );
     assert_eq!(
