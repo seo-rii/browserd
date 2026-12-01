@@ -17,6 +17,7 @@ enum LastReply {
     Detached,
     Disconnected,
     WrongSession,
+    WrongErrorId,
 }
 
 async fn request(socket: &mut WebSocketStream<TcpStream>, expected: &str) -> Value {
@@ -146,6 +147,10 @@ async fn exercise_mock(last: LastReply) {
             }
             LastReply::Disconnected => return,
             LastReply::WrongSession => reply["sessionId"] = json!("other-target-session"),
+            LastReply::WrongErrorId => {
+                reply =
+                    json!({"id":0,"sessionId":"flat","error":{"code":-32000,"message":"rejected"}});
+            }
         }
         send(&mut socket, reply).await;
     });
@@ -173,7 +178,9 @@ async fn exercise_mock(last: LastReply) {
     let screenshot = page.screenshot(8, 8).await;
     match last {
         LastReply::Empty => assert!(matches!(screenshot, Err(ObservationError::InvalidResult))),
-        LastReply::WrongSession => assert!(matches!(screenshot, Err(ObservationError::Protocol))),
+        LastReply::WrongSession | LastReply::WrongErrorId => {
+            assert!(matches!(screenshot, Err(ObservationError::Protocol)));
+        }
         _ => assert!(matches!(screenshot, Err(ObservationError::Disconnected))),
     }
     if !matches!(last, LastReply::Empty) {
@@ -193,9 +200,46 @@ async fn replies_are_bound_to_the_assigned_page_and_socket() {
         LastReply::Detached,
         LastReply::Disconnected,
         LastReply::WrongSession,
+        LastReply::WrongErrorId,
     ] {
         exercise_mock(last).await;
     }
+}
+
+#[tokio::test]
+async fn a_rejected_command_leaves_the_session_available_for_another_observation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        let rejected = request(&mut socket, "Page.captureScreenshot").await;
+        send(
+            &mut socket,
+            json!({"id":rejected["id"],"sessionId":"flat","error":{"code":-32000,"message":"capture unavailable"}}),
+        ).await;
+        let read = request(&mut socket, "Runtime.evaluate").await;
+        assert_eq!(read["sessionId"], "flat");
+        send(
+            &mut socket,
+            json!({"id":read["id"],"sessionId":"flat","result":{"result":{"type":"object","value":{
+                "url":"https://fixture.browserd.test/read","title":"Still open","text":"same document"
+            }}}}),
+        ).await;
+    });
+
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    assert!(matches!(
+        page.screenshot(8, 8).await,
+        Err(ObservationError::Rejected)
+    ));
+    assert_eq!(
+        page.document().await.expect("same session").text,
+        "same document"
+    );
+    server.await.expect("server");
 }
 
 #[tokio::test]

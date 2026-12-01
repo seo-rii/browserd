@@ -634,9 +634,12 @@ impl KitesurfPage {
             Err(ObservationError::Protocol)
         })
         .await
-        .map_err(|_| ObservationError::Timeout)??;
-        self.socket = Some(socket);
-        Ok(result)
+        .map_err(|_| ObservationError::Timeout)?;
+        // A matching success or error completes the outstanding request on this session.
+        if matches!(result, Ok(_) | Err(ObservationError::Rejected)) {
+            self.socket = Some(socket);
+        }
+        result
     }
 }
 
