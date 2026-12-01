@@ -10,7 +10,10 @@ use std::{io::Cursor, net::SocketAddr, path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use browserd_cdp::{CdpCommand, CdpIncoming};
-use browserd_features::{MAX_SCREENSHOT_BYTES, ScreenshotLimits, ScreenshotRequest};
+use browserd_features::{
+    MAX_SCREENSHOT_BYTES, ScreenshotClip, ScreenshotFormat, ScreenshotLimits, ScreenshotOptions,
+    ScreenshotRequest,
+};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -443,7 +446,10 @@ impl KitesurfPage {
         }
         let params =
             json!({"format":"png","clip":{"x":0,"y":0,"width":width,"height":height,"scale":1}});
-        self.capture_png(params, width, height, MAX_MESSAGE).await
+        let result = self
+            .command("Page.captureScreenshot", params, Route::Page)
+            .await?;
+        Self::decode_screenshot(&result, ScreenshotFormat::Png, width, height, MAX_MESSAGE)
     }
 
     /// Capture the attached viewport or document-coordinate clip while its owner and document remain current.
@@ -452,34 +458,16 @@ impl KitesurfPage {
         guard: &FixtureReadGuard,
         clip: Option<(u32, u32, u32, u32)>,
     ) -> Result<Vec<u8>, ObservationError> {
-        if &self.inspect_session().await? != guard {
-            return Err(ObservationError::Rejected);
-        }
-        let mut params = json!({"format":"png", "fromSurface":true, "captureBeyondViewport":false,
-            "browserdDocumentGeneration":guard.epoch - 1});
-        let (width, height) = if let Some((x, y, width, height)) = clip {
-            params["clip"] = json!({"x":x,"y":y,"width":width,"height":height,"scale":1});
-            (width, height)
-        } else {
-            (
-                guard
-                    .viewport_width
-                    .ok_or(ObservationError::InvalidResult)?,
-                guard
-                    .viewport_height
-                    .ok_or(ObservationError::InvalidResult)?,
-            )
+        let options = ScreenshotOptions {
+            clip: clip.map(|(x, y, width, height)| ScreenshotClip {
+                x,
+                y,
+                width,
+                height,
+            }),
+            ..Default::default()
         };
-        let pixels = u64::from(width) * u64::from(height);
-        if width == 0 || height == 0 || width > 2560 || height > 2560 || pixels > 2560 * 1440 {
-            return Err(ObservationError::InvalidConfiguration);
-        }
-        let png = self
-            .capture_png(params, width, height, 4 * 2560 * 1440)
-            .await?;
-        if &self.inspect_session().await? != guard {
-            return Err(ObservationError::Rejected);
-        }
+        let (png, _, _) = self.capture_session_screenshot(guard, &options).await?;
         Ok(png)
     }
 
@@ -523,43 +511,68 @@ impl KitesurfPage {
         &mut self,
         guard: &FixtureReadGuard,
     ) -> Result<(Vec<u8>, u32, u32), ObservationError> {
-        if &self.inspect_session().await? != guard {
-            return Err(ObservationError::Rejected);
-        }
-        self.full_page_dimensions().await?;
-        // With no clip Kitesurf drains the whole document and preserves fixed-element placement.
-        let result = self
-            .command(
-                "Page.captureScreenshot",
-                json!({"format":"png","fromSurface":true,"captureBeyondViewport":true,
-                    "browserdDocumentGeneration":guard.epoch - 1}),
-                Route::Page,
-            )
-            .await?;
-        let (width, height) = self.full_page_dimensions().await?;
-        let max_decoded = 4 * ScreenshotLimits::for_page(MAX_SCREENSHOT_BYTES).max_pixels as usize;
-        let png = Self::decode_png(&result, width, height, max_decoded)?;
-        if &self.inspect_session().await? != guard {
-            return Err(ObservationError::Rejected);
-        }
-        Ok((png, width, height))
+        let options = ScreenshotOptions {
+            full_page: true,
+            ..Default::default()
+        };
+        self.capture_session_screenshot(guard, &options).await
     }
 
-    async fn capture_png(
+    /// Captures and validates the requested encoding while the approved document remains current.
+    pub async fn capture_session_screenshot(
         &mut self,
-        params: Value,
-        width: u32,
-        height: u32,
-        max_decoded: usize,
-    ) -> Result<Vec<u8>, ObservationError> {
+        guard: &FixtureReadGuard,
+        options: &ScreenshotOptions,
+    ) -> Result<(Vec<u8>, u32, u32), ObservationError> {
+        if !options.validate() || options.omit_background {
+            return Err(ObservationError::InvalidConfiguration);
+        }
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        // Native whole-document mode drains offscreen resources and preserves fixed-element placement.
+        let mut params = json!({"format":options.format, "fromSurface":true,
+            "captureBeyondViewport":options.full_page, "browserdDocumentGeneration":guard.epoch - 1});
+        if let Some(quality) = options.quality {
+            params["quality"] = json!(quality);
+        }
+        let (mut width, mut height) = if options.full_page {
+            self.full_page_dimensions().await?
+        } else {
+            let (width, height) = if let Some(clip) = options.clip {
+                params["clip"] = json!({"x":clip.x,"y":clip.y,"width":clip.width,"height":clip.height,"scale":1});
+                (clip.width, clip.height)
+            } else {
+                guard
+                    .viewport_width
+                    .zip(guard.viewport_height)
+                    .ok_or(ObservationError::InvalidResult)?
+            };
+            let pixels = u64::from(width) * u64::from(height);
+            if width == 0 || height == 0 || width > 2560 || height > 2560 || pixels > 2560 * 1440 {
+                return Err(ObservationError::InvalidConfiguration);
+            }
+            (width, height)
+        };
         let result = self
             .command("Page.captureScreenshot", params, Route::Page)
             .await?;
-        Self::decode_png(&result, width, height, max_decoded)
+        let max_decoded = if options.full_page {
+            (width, height) = self.full_page_dimensions().await?;
+            4 * ScreenshotLimits::for_page(MAX_SCREENSHOT_BYTES).max_pixels as usize
+        } else {
+            4 * 2560 * 1440
+        };
+        let bytes = Self::decode_screenshot(&result, options.format, width, height, max_decoded)?;
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
+        Ok((bytes, width, height))
     }
 
-    fn decode_png(
+    fn decode_screenshot(
         result: &Value,
+        format: ScreenshotFormat,
         width: u32,
         height: u32,
         max_decoded: usize,
@@ -570,13 +583,43 @@ impl KitesurfPage {
         if encoded.len() > MAX_SCREENSHOT_BASE64 {
             return Err(ObservationError::InvalidResult);
         }
-        let png = STANDARD
+        let bytes = STANDARD
             .decode(encoded)
             .map_err(|_| ObservationError::InvalidResult)?;
-        if png.len() as u64 > MAX_SCREENSHOT_BYTES {
+        if bytes.len() as u64 > MAX_SCREENSHOT_BYTES {
             return Err(ObservationError::InvalidResult);
         }
-        let mut decoder = png::Decoder::new(Cursor::new(&png));
+        match format {
+            ScreenshotFormat::Png => Self::validate_png(&bytes, width, height, max_decoded)?,
+            ScreenshotFormat::Jpeg => {
+                let mut remaining = bytes.as_slice();
+                let mut decoder = jpeg_decoder::Decoder::new(&mut remaining);
+                decoder.set_max_decoding_buffer_size(max_decoded);
+                decoder
+                    .read_info()
+                    .map_err(|_| ObservationError::InvalidResult)?;
+                let info = decoder.info().ok_or(ObservationError::InvalidResult)?;
+                if (u32::from(info.width), u32::from(info.height)) != (width, height) {
+                    return Err(ObservationError::InvalidResult);
+                }
+                decoder
+                    .decode()
+                    .map_err(|_| ObservationError::InvalidResult)?;
+                if !remaining.is_empty() {
+                    return Err(ObservationError::InvalidResult);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn validate_png(
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        max_decoded: usize,
+    ) -> Result<(), ObservationError> {
+        let mut decoder = png::Decoder::new(Cursor::new(bytes));
         decoder.set_limits(png::Limits { bytes: max_decoded });
         let mut reader = decoder
             .read_info()
@@ -594,7 +637,7 @@ impl KitesurfPage {
         reader
             .finish()
             .map_err(|_| ObservationError::InvalidResult)?;
-        Ok(png)
+        Ok(())
     }
 
     /// Closes the target once and verifies its removal from the CDP inventory.
