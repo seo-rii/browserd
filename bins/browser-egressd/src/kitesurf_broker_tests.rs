@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used)]
 
-use super::{ENGINE, PROFILE, now_millis, routes};
+use super::{Broker, ENGINE, PROFILE, broker_routes, now_millis};
 use crate::tests::{runtime_fence, runtime_state};
 use crate::{AppState, PreparedRouteRequest};
 use axum::http::StatusCode;
@@ -25,6 +25,7 @@ struct ForwardReceipts {
 }
 
 struct BrokerFixture {
+    broker: Broker,
     forward_receipts: Arc<ForwardReceipts>,
     app: AppState,
     server: JoinHandle<()>,
@@ -73,7 +74,8 @@ impl BrokerFixture {
         let address = listener.local_addr()?;
         let forward_receipts = Arc::new(ForwardReceipts::default());
         let observed = Arc::clone(&forward_receipts);
-        let router = routes(app.clone(), 4).layer(axum::middleware::from_fn(
+        let broker = Broker::new(app.clone(), 4, None);
+        let router = broker_routes(broker.clone()).layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let observed = Arc::clone(&observed);
                 async move {
@@ -99,6 +101,7 @@ impl BrokerFixture {
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {
+            broker,
             forward_receipts,
             app,
             server,
@@ -646,6 +649,36 @@ async fn session_route_binds_worker_renewal_and_checks_native_destinations() -> 
         );
     }
     no_connections(&blocked).await;
+    // Hold a real forward at its first I/O wait. The native route guard is still
+    // owned while the worker asks if this session can release its reservation.
+    let grant = fixture.broker.entries().expect("entries")[&super::digest(id)]
+        .grant
+        .clone();
+    let mut pending = Box::pin(grant.forward(
+        axum::http::Method::GET,
+        &url,
+        axum::http::HeaderMap::new(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    ));
+    tokio::select! {
+        biased;
+        _ = &mut pending => anyhow::bail!("forward completed before I/O wait"),
+        () = std::future::ready(()) => {}
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            fixture
+                .post("sessions/end", &worker, &scope)
+                .await?
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(
+        fixture.post("read-active", id, &status).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    drop(pending);
     assert_eq!(
         fixture
             .post("sessions/end", &worker, &scope)
