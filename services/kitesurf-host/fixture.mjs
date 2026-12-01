@@ -17,12 +17,26 @@ if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output
 const checkout = await realpath(source);
 const git = (...args) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
 const diff = git("diff", "--full-index", "--no-color", "--no-ext-diff", "HEAD").replace(/^ $/gm, "");
-const [localePatch, rasterPatch, wheelPatch] = await Promise.all(["session-locale.patch", "session-raster.patch", "session-wheel.patch"].map(name =>
+const [localePatch, rasterPatch, wheelPatch, navigationPatch] = await Promise.all(
+  ["session-locale.patch", "session-raster.patch", "session-wheel.patch", "session-navigation.patch"].map(name =>
   readFile(new URL(`../../scripts/kitesurf/${name}`, import.meta.url), "utf8")));
 const byFile = patch => patch.trim().split(/(?=^diff --git )/m).map(section => section.trimEnd()).sort().join("\n");
-const sessionSource = byFile(diff) === byFile(localePatch + rasterPatch + wheelPatch);
+// The raster and navigation patches both edit page.ts. Compare the final blob id and
+// file mode for every changed path, including changes on the prepared checkout.
+function patchedFiles(patch) {
+  const files = new Map();
+  for (const section of patch.trim().split(/(?=^diff --git )/m)) {
+    const header = /^(diff --git [^\n]+)\nindex [0-9a-f]{40}\.\.([0-9a-f]{40} [0-7]{6})\n/.exec(section);
+    if (!header) return null;
+    files.set(header[1], header[2]);
+  }
+  return JSON.stringify([...files].sort());
+}
+const expectedFiles = patchedFiles(localePatch + rasterPatch + wheelPatch + navigationPatch);
+const sessionSource = expectedFiles !== null && patchedFiles(diff) === expectedFiles;
 const fixtureSource = mode !== "bundle-session" &&
-  (diff === "" || diff === localePatch.trim() || byFile(diff) === byFile(localePatch + rasterPatch));
+  (diff === "" || diff === localePatch.trim() || byFile(diff) === byFile(localePatch + rasterPatch) ||
+   byFile(diff) === byFile(localePatch + rasterPatch + wheelPatch));
 if (git("rev-parse", "HEAD") !== ENGINE_REVISION || !(sessionSource || fixtureSource)) {
   throw new Error("apply the browserd session patches to the pinned Kitesurf source before building the session runtime");
 }
