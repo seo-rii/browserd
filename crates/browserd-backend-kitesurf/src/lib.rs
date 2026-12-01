@@ -620,7 +620,8 @@ impl KitesurfPage {
         height: u32,
         max_decoded: usize,
     ) -> Result<(), ObservationError> {
-        let mut decoder = png::Decoder::new(Cursor::new(bytes));
+        let mut input = Cursor::new(bytes);
+        let mut decoder = png::Decoder::new(&mut input);
         decoder.set_limits(png::Limits { bytes: max_decoded });
         let mut reader = decoder
             .read_info()
@@ -638,6 +639,9 @@ impl KitesurfPage {
         reader
             .finish()
             .map_err(|_| ObservationError::InvalidResult)?;
+        if input.position() != bytes.len() as u64 {
+            return Err(ObservationError::InvalidResult);
+        }
         Ok(())
     }
 
@@ -780,4 +784,25 @@ fn read_id(reply: &Value, key: &str) -> Result<String, ObservationError> {
         .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
         .map(str::to_owned)
         .ok_or(ObservationError::InvalidResult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_capture_ends_at_the_first_complete_image() -> Result<(), png::EncodingError> {
+        let mut bytes = Vec::new();
+        let mut writer = png::Encoder::new(&mut bytes, 1, 1).write_header()?;
+        writer.write_image_data(&[23])?;
+        writer.finish()?;
+        assert!(KitesurfPage::validate_png(&bytes, 1, 1, MAX_MESSAGE).is_ok());
+
+        bytes.extend_from_within(..);
+        assert!(matches!(
+            KitesurfPage::validate_png(&bytes, 1, 1, MAX_MESSAGE),
+            Err(ObservationError::InvalidResult)
+        ));
+        Ok(())
+    }
 }
