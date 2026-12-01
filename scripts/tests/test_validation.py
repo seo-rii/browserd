@@ -609,6 +609,38 @@ class ValidationTests(unittest.TestCase):
             ],
         })
 
+    def test_qualifier_failures_report_the_closed_reply_without_publishing_its_message(self):
+        root = self.source_tree(
+            '#[test]\nfn qualification() {\n    assert_eq!(factory.qualify_daemon(), Ok(()));\n}\n'
+        )
+        (root / "peer.rs").write_text('fn respond() {\n    let method = "Target.disposeBrowserContext";\n'
+                                      '    panic!("CDP {method} response should be writable: {error}");\n}\n')
+        subprocess.run(["git", "add", "peer.rs"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=probe-test", "-c", "user.email=probe@example.invalid",
+                        "commit", "-qm", "scripted peer"], cwd=root, check=True, capture_output=True)
+        log = self.root / "output.txt"
+        worker = "thread 'tokio-rt-worker' (33) panicked at peer.rs:"
+        assertion = "thread 'qualification' (12) panicked at entry.rs:3:5:"
+        log.write_text("\n".join([
+            "test qualification ... FAILED", "failures:", "---- qualification stdout ----",
+            worker + "3:5:", "CDP Target.disposeBrowserContext response should be writable: private value (os error 32)",
+            worker + "2:5:", "CDP Target.disposeBrowserContext response should be writable: wrong site (os error 32)",
+            assertion, "assertion `left == right` failed", "  left: Err(OutcomeUncertain)", " right: Ok(())",
+            "---- other stdout ----", worker + "3:5:",
+            "CDP Target.privateMethod response should be writable: private text (os error 13)",
+        ]))
+        location, = validation.rust_failure_diagnostics(log, root)["failed_rust_test_locations"]
+        self.assertEqual(location, {
+            "name": "qualification", "path": "entry.rs", "line": 3,
+            "qualification_error": "OutcomeUncertain",
+            "scripted_cdp_write_errors": [{"path": "peer.rs", "line": 3, "method": "Target.disposeBrowserContext", "errno": "EPIPE"}],
+        })
+        full_log = log.read_text()
+        for wrong in ("Target.privateMethod", "Target.disposeBrowserContext?credential"):
+            log.write_text(full_log.replace("CDP Target.disposeBrowserContext", "CDP " + wrong))
+            self.assertNotIn("scripted_cdp_write_errors",
+                             validation.rust_failure_diagnostics(log, root)["failed_rust_test_locations"][0])
+
     def test_rust_diagnostics_skip_unverified_panic_locations(self):
         root = self.source_tree("#[test]\nfn checked_failure() {}\n")
         (root / "entry.rs").write_text("#[test]\nfn checked_failure() {}\n" * 50)

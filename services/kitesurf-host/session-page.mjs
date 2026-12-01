@@ -40,8 +40,9 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
     const connected = () => !ctx.browser.wsClosing && target?.type === "page" &&
       ctx.browser.targets.get(targetId) === target && typeof req.sessionId === "string" &&
       target.sessions.has(req.sessionId) && (!owner || owner.target === target && owner.sessionId === req.sessionId);
-    // Kitesurf assigns a loader before replacing its PageScript, even on a same-URL reload.
-    const canObserve = () => connected() && !dispatching && !target.pendingNavAbort && allowedPage(target.url);
+    // A successor can finish fetching while a previous document is still being installed.
+    const canObserve = () => connected() && !dispatching && !target.pendingNavAbort &&
+      !target.installingDocument && allowedPage(target.url);
     if (!canObserve()) throw new Error("browserd page unavailable");
     const valid = pin => canObserve() && !target.blankReady && pin?.target === target && pin.sessionId === req.sessionId &&
       pin.loader === target.loaderId && pin.epoch === target.navigateGeneration + 1 &&

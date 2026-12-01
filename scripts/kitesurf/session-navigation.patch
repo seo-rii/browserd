@@ -1,0 +1,323 @@
+diff --git a/packages/engine/src/cdp/page.ts b/packages/engine/src/cdp/page.ts
+index b5e5f2888549246a767deaa878e7334a5656d922..bcc8bf2e4f4eff42dd9ca42e08971d43c89d31f6 100644
+--- a/packages/engine/src/cdp/page.ts
++++ b/packages/engine/src/cdp/page.ts
+@@ -1514,10 +1514,32 @@ async function navigatePage(
+   { ctx, target }: PageContext,
+   req: CdpRequestOf<"Page.navigate"> | InternalHistoryNavigateRequest,
+ ): Promise<Protocol.Page.NavigateResponse> {
+-  let url = req.params?.url ?? "about:blank";
++  const url = req.params?.url ?? "about:blank";
++  if (url !== "about:blank" && url !== "") {
++    try {
++      new URL(url);
++    } catch {
++      throw new Error("Cannot navigate to invalid URL");
++    }
++  }
++  // Abort the previous signal so its redirect walk and egress request can stop.
++  target.pendingNavAbort?.abort();
++  const navAbort = new AbortController();
++  target.pendingNavAbort = navAbort;
++  try {
++    return await navigateDocument({ ctx, target }, req, url, navAbort);
++  } finally {
++    clearPendingNavAbort(target, navAbort);
++  }
++}
++
++async function navigateDocument(
++  { ctx, target }: PageContext,
++  req: CdpRequestOf<"Page.navigate"> | InternalHistoryNavigateRequest,
++  url: string,
++  navAbort: AbortController,
++): Promise<Protocol.Page.NavigateResponse> {
+   const ksParams = req.params;
+-  // target.url and its policy already name an earlier navigation's URL while it runs, and
+-  // still do after one that failed; the page that starts this one is the committed one.
+   const committed = target.committedDocument ?? {
+     url: target.url,
+     referrerPolicy: target.docReferrerPolicy ?? null,
+@@ -1542,30 +1564,22 @@ async function navigatePage(
+         `gen=${target.navigateGeneration}`,
+     );
+   }
+-  if (url !== "about:blank" && url !== "") {
+-    try {
+-      new URL(url);
+-    } catch {
+-      throw new Error("Cannot navigate to invalid URL");
+-    }
+-  }
+-  // Before this navigation takes over the target: a reopened document's lifecycle it may
+-  // replay belongs to the loader the old document still has.
+-  if (/^https?:/i.test(url)) await drainBeforeNavigate(ctx, target);
+-  // Abort the previous signal so its redirect walk and egress request can stop.
+-  target.pendingNavAbort?.abort();
+-  const navAbort = new AbortController();
+-  target.pendingNavAbort = navAbort;
+   // An input-started navigation announced its loader in Page.frameStartedNavigating.
+-  target.loaderId =
++  const loaderId =
+     ksParams?._kitesurfInternal === true && typeof ksParams._kitesurfLoaderId === "string"
+       ? ksParams._kitesurfLoaderId
+       : makeTargetId();
+-  const loaderId = target.loaderId;
++  const replaced = () => navAbort.signal.aborted || target.pendingNavAbort !== navAbort ||
++    ctx.browser.wsClosing || ctx.browser.targets.get(target.targetId) !== target;
++  if (/^https?:/i.test(url)) {
++    await drainBeforeNavigate(ctx, target);
++    if (replaced()) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
++  }
++  let refetchOnPushState = false;
+
+   try {
+     const parsedNavUrl = new URL(url);
+-    target.refetchOnPushState = parsedNavUrl.searchParams.get("ks_refetch_on_pushstate") === "1";
++    refetchOnPushState = parsedNavUrl.searchParams.get("ks_refetch_on_pushstate") === "1";
+     if (parsedNavUrl.searchParams.has("ks_refetch_on_pushstate")) {
+       parsedNavUrl.searchParams.delete("ks_refetch_on_pushstate");
+       url = parsedNavUrl.toString();
+@@ -1577,30 +1591,45 @@ async function navigatePage(
+       url = parsedNavUrl.toString();
+     }
+   } catch {}
+-  target.url = url;
+-  target.title = "";
+-  target.html = "";
+-  target.fallbackHtmlReleased = false;
+-  releaseTargetDom(target);
+-  target.docScan = null;
+-  target.docCsp = null;
+-  target.docCspReportOnly = null;
+-  target.docReferrerPolicy = null;
+-  target.docReferrer = null;
+-  target.docCharset = null;
+-  teardownOopifStubs(target, "parent navigate", ctx);
+-  ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
+-  target.frames = new Map();
+-  target.frames.set(target.frameId, makeMainFrameState({ frameId: target.frameId, loaderId, url }));
++  // A rejected or superseded response never replaces the live document or its frame tree.
++  const installationIsCurrent = () =>
++    target.installingDocument === navAbort && !ctx.browser.wsClosing &&
++    ctx.browser.targets.get(target.targetId) === target;
++  const installDocument = (documentUrl: string) => {
++    target.installingDocument = navAbort;
++    target.loaderId = loaderId;
++    target.refetchOnPushState = refetchOnPushState;
++    target.url = documentUrl;
++    target.title = "";
++    target.html = "";
++    target.fallbackHtmlReleased = false;
++    releaseTargetDom(target);
++    target.docScan = null;
++    target.docCsp = null;
++    target.docCspReportOnly = null;
++    target.docReferrerPolicy = null;
++    target.docReferrer = null;
++    target.docCharset = null;
++    teardownOopifStubs(target, "parent navigate", ctx);
++    ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
++    target.frames = new Map();
++    target.frames.set(
++      target.frameId,
++      makeMainFrameState({ frameId: target.frameId, loaderId, url: documentUrl }),
++    );
+
+-  ctx.browser.networkEvents.setTargetAttribution(
+-    target.frameId,
+-    loaderId,
+-    targetSessionsNetwork(target, req.sessionId),
+-  );
+-  ctx.browser.networkEvents.dropStaleLoaderBodies(target.frameId);
++    ctx.browser.networkEvents.setTargetAttribution(
++      target.frameId,
++      loaderId,
++      targetSessionsNetwork(target, req.sessionId),
++    );
++    ctx.browser.networkEvents.dropStaleLoaderBodies(target.frameId);
++  };
+
+   if (url === "about:blank" || url === "") {
++    if (target.blankReady) await target.blankReady;
++    if (replaced()) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
++    installDocument(url);
+     const html = "<html><head></head><body></body></html>";
+     target.html = html;
+     target.fallbackHtmlReleased = false;
+@@ -1618,13 +1647,14 @@ async function navigatePage(
+       cdpMutations,
+       exceptions,
+     } = await pushNavigateToPageScript(ctx, target, html, blitzUrl);
++    if (!installationIsCurrent()) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+     recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
+     emitNavigationLifecycle(ctx, target, req.sessionId);
+     emitExecutionContextCreated(ctx, target, req.sessionId);
+     emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
+     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
+     emitMutations(ctx, target, cdpMutations);
+-    clearPendingNavAbort(target, navAbort);
++    target.installingDocument = null;
+     return navigateReply(target.frameId, loaderId);
+   }
+
+@@ -1683,7 +1713,7 @@ async function navigatePage(
+     }
+     const sentReferer =
+       Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === "referer")?.[1] ?? null;
+-    target.docReferrer = sentReferer;
++    let documentReferrer = sentReferer;
+
+     if (ksPostData !== null) {
+       reqHeaders["content-type"] = ksPostContentType;
+@@ -1698,6 +1728,7 @@ async function navigatePage(
+       loaderId,
+       frameId: target.frameId,
+       requestId: loaderId,
++      sessionIds: targetSessionsNetwork(target, req.sessionId),
+     });
+     // Flush requestWillBeSent before egress can complete the document request.
+     ctx.browser.networkEvents.drain();
+@@ -1717,7 +1748,7 @@ async function navigatePage(
+       // ("null") still reaches privateNetworkRefusal, which treats it as public.
+       privateNetworkInitiator: ksInitiatorOrigin === null ? undefined : ksInitiatorOrigin,
+       mainFrameId: target.frameId,
+-      mainLoaderId: target.loaderId,
++      mainLoaderId: loaderId,
+       interceptConnectionId: ctx.connectionId,
+       cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+       allowDocumentBypass: true,
+@@ -1814,7 +1845,7 @@ async function navigatePage(
+       currentUrl = walk.finalUrl;
+       // A cross-origin hop cuts the Referer down to its origin, so the
+       // terminal hop's value replaces the one the first request sent.
+-      target.docReferrer = walk.referrer || null;
++      documentReferrer = walk.referrer || null;
+     } catch (fetchErr) {
+       const errorText = navErrorText(fetchErr, navAbort.signal.aborted);
+       ctx.browser.networkEvents.failRequest(
+@@ -1839,34 +1870,35 @@ async function navigatePage(
+         errorText: "net::ERR_ABORTED",
+       });
+       ctx.browser.networkEvents.drain();
+-      clearPendingNavAbort(target, navAbort);
+       return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+     }
+     const finalUrl = currentUrl;
+-    target.url = finalUrl;
+-    target.docReferrerPolicy = resp.headers.get("referrer-policy");
+-    target.docCsp = resp.headers.get("content-security-policy");
+-    target.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
+-    recordNavigationHistory(target, finalUrl, req.params?.transitionType ?? "typed");
+-
+     const setCookies = readSetCookieHeaders(resp);
+     for (const sc of setCookies) {
+       jarForTarget(ctx, target).setFromHeader(finalUrl, sc);
+     }
+
+     const ct = resp.headers.get("content-type") ?? "text/html";
++    const readBody = () => readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId);
++    const read = docKind === "html"
++      ? await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", readBody)
++      : await readBody();
++    // Let any document already being installed finish retiring its own isolate first.
++    if (read.ok && target.blankReady) await target.blankReady;
++    if (!read.ok || replaced()) {
++      const errorText = read.ok ? "net::ERR_ABORTED" : cappedErrorText(read.failure);
++      ctx.browser.networkEvents.failRequest(requestId, errorText);
++      return navigateReply(target.frameId, loaderId, errorText);
++    }
++    installDocument(finalUrl);
++    target.docReferrer = documentReferrer;
++    target.docReferrerPolicy = resp.headers.get("referrer-policy");
++    target.docCsp = resp.headers.get("content-security-policy");
++    target.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
++    recordNavigationHistory(target, finalUrl, req.params?.transitionType ?? "typed");
+     let pageHtml: string;
+     let networkBody: { body: string; length: number } | null = null;
+     if (docKind === "html") {
+-      const read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
+-        readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId),
+-      );
+-      if (!read.ok) {
+-        const errorText = cappedErrorText(read.failure);
+-        ctx.browser.networkEvents.failRequest(requestId, errorText);
+-        clearPendingNavAbort(target, navAbort);
+-        return navigateReply(target.frameId, loaderId, errorText);
+-      }
+       const buf = read.bytes;
+       const decoded = decodeHtmlBytes(buf, ct);
+       let html = decoded.html;
+@@ -1887,13 +1919,6 @@ async function navigatePage(
+       target.title = target.docScan.title;
+       pageHtml = html;
+     } else {
+-      const read = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId);
+-      if (!read.ok) {
+-        const errorText = cappedErrorText(read.failure);
+-        ctx.browser.networkEvents.failRequest(requestId, errorText);
+-        clearPendingNavAbort(target, navAbort);
+-        return navigateReply(target.frameId, loaderId, errorText);
+-      }
+       let wrapper: string;
+       if (docKind === "image") {
+         const base64 = bytesToBase64(read.bytes);
+@@ -1974,11 +1999,13 @@ async function navigatePage(
+       cdpMutations,
+       exceptions,
+     } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate);
++    if (!installationIsCurrent()) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+     if (target.pageScript) {
+       releaseTargetDom(target);
+       releaseFallbackHtml(target);
+     }
+     await backfillIframeOwnerNodeIds(target);
++    if (!installationIsCurrent()) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+     emitFrameDclComplete(ctx, target, mainFrame(target), req.sessionId);
+     scheduleLoadCompleteEmit(ctx, target, req.sessionId, armedIframeGate);
+     emitExecutionContextCreated(ctx, target, req.sessionId);
+@@ -1987,7 +2014,7 @@ async function navigatePage(
+     emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
+     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
+     emitMutations(ctx, target, cdpMutations);
+-    if (target.pendingNavAbort === navAbort) target.pendingNavAbort = null;
++    target.installingDocument = null;
+     return navigateReply(target.frameId, loaderId);
+   } catch (err) {
+     const errorText = err instanceof Error ? err.message : String(err);
+diff --git a/packages/engine/src/cdp/types.ts b/packages/engine/src/cdp/types.ts
+index 10b8545f5d068886fd61ac6b7b0a641506be4444..272eccc85d83b0c615354403032be4cf65c84b9f 100644
+--- a/packages/engine/src/cdp/types.ts
++++ b/packages/engine/src/cdp/types.ts
+@@ -334,6 +334,8 @@ export interface TargetState {
+   defaultContextId: number;
+   retiredContextIds?: Set<number>;
+   pendingNavAbort?: AbortController | null;
++  // Distinct from the pending request: a successor can fail while this document is installing.
++  installingDocument?: AbortController | null;
+   // Applied to subresource and child-frame requests for this document.
+   docReferrerPolicy?: string | null;
+   // The live document's URL and Referrer-Policy. A navigation in flight or one that failed
+diff --git a/packages/engine/test/e2e/navigate-reply-shape.e2e.test.ts b/packages/engine/test/e2e/navigate-reply-shape.e2e.test.ts
+index 38ff0c742eb524628a81fdc1e520b388caa603ac..84db8257099cb78decc7501671184a411829ce61 100644
+--- a/packages/engine/test/e2e/navigate-reply-shape.e2e.test.ts
++++ b/packages/engine/test/e2e/navigate-reply-shape.e2e.test.ts
+@@ -12,8 +12,18 @@ test("Page.navigate replies with Chrome's keys, isDownload included", async ({
+   const loaded = await cdp.send("Page.navigate", { url: "data:text/html,<p>loaded</p>" });
+   expect(loaded).toStrictEqual(reply);
+   expect(await cdp.send("Page.navigate", { url: "about:blank" })).toStrictEqual(reply);
++  await cdp.send("Page.navigate", { url: "https://ks.invalid/__fixtures/lifecycle.html" });
++  await cdp.send("Runtime.evaluate", { expression: "document.title = 'surviving document'" });
++  const frame = (await cdp.send("Page.getFrameTree")).frameTree.frame;
++  const history = await cdp.send("Page.getNavigationHistory");
+   const noContent = await cdp.send("Page.navigate", {
+     url: "https://ks.invalid/__fixtures/status-204",
+   });
+   expect(noContent).toStrictEqual({ ...reply, errorText: "net::ERR_ABORTED" });
++  expect(noContent.loaderId).not.toBe(frame.loaderId);
++  expect((await cdp.send("Page.getFrameTree")).frameTree.frame).toEqual(frame);
++  expect(await cdp.send("Page.getNavigationHistory")).toEqual(history);
++  const title = await cdp.send("Runtime.evaluate", { expression: "document.title" });
++  expect(title.result.value).toBe("surviving document");
++  await cdp.send("Page.reload", { loaderId: frame.loaderId });
+ }, 60_000);
