@@ -331,6 +331,61 @@ impl FleetTransaction<'_> {
         self.remove(field);
         Ok(())
     }
+    fn dequeue(
+        &mut self,
+        row: &GatewaySessionAdmissionSnapshot,
+        usage: &mut TenantTotals,
+        totals: &mut FleetTotals,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        let tenant = row.request().key().tenant_id();
+        usage.queued = subtract(usage.queued)?;
+        totals.queued = subtract(totals.queued)?;
+        self.index(&queue_index(tenant), queue_member(row), false);
+        if usage.queued == 0 {
+            usage.deficit = 0;
+            totals.queued_tenants = subtract(totals.queued_tenants)?;
+            if totals.active_tenant.as_ref() == Some(tenant) {
+                totals.active_tenant = None;
+            }
+            self.index("tenants", tenant.to_string(), false);
+        }
+        Ok(())
+    }
+
+    async fn expire_due(
+        &mut self,
+        row: &mut GatewaySessionAdmissionSnapshot,
+    ) -> Result<bool, GatewayActionCoordinationError> {
+        let due = match row.state() {
+            GatewaySessionAdmissionState::Queued => millis(row.request().admission_deadline())?,
+            GatewaySessionAdmissionState::Reserved => {
+                required(row.reservation())?.provider_deadline_millis()
+            }
+            _ => return Ok(false),
+        };
+        if due > self.now {
+            return Ok(false);
+        }
+        let tenant = tenant_field(row.request().key().tenant_id());
+        self.read_rows(std::slice::from_ref(&tenant), false).await?;
+        let mut totals: FleetTotals = required(self.row("totals")?)?;
+        let mut usage: TenantTotals = required(self.row(&tenant)?)?;
+        if let Some(res) = row.reservation() {
+            usage.live = subtract(usage.live)?;
+            totals.live = subtract(totals.live)?;
+            usage.resources = checked_sub(usage.resources, res.resources().components())?;
+            totals.resources = checked_sub(totals.resources, res.resources().components())?;
+            self.clear_shadow(res).await?;
+            self.index("reserved", expiry_member(res), false);
+        } else {
+            self.dequeue(row, &mut usage, &mut totals)?;
+        }
+        *row = row.expire(self.now)?;
+        self.put(admission_field(row.request().key()), row)?;
+        self.put(tenant, &usage)?;
+        self.put("totals".into(), &totals)?;
+        Ok(true)
+    }
     async fn expire_reserved(&mut self) -> Result<(), GatewayActionCoordinationError> {
         // Deadline index is exact decimal lexicographic, never a floating ZSET score.
         let due = self.range("reserved", None, 64).await?;
@@ -346,27 +401,12 @@ impl FleetTransaction<'_> {
             }
             let key = parse_admission_member(key)?;
             let mut row = required(self.admission(&key).await?)?;
-            let res = required(row.reservation().cloned())?;
-            if expiry_member(&res) != member
-                || row.state() != GatewaySessionAdmissionState::Reserved
+            let res = required(row.reservation())?;
+            if expiry_member(res) != member || row.state() != GatewaySessionAdmissionState::Reserved
             {
                 return Err(GatewayActionCoordinationError::InvalidRedisResponse);
             }
-            let tenant = tenant_field(key.tenant_id());
-            self.read_rows(std::slice::from_ref(&tenant), false).await?;
-            let mut totals: FleetTotals = required(self.row("totals")?)?;
-            let mut policy: TenantTotals = required(self.row(&tenant)?)?;
-            totals.live = subtract(totals.live)?;
-            policy.live = subtract(policy.live)?;
-            totals.resources = checked_sub(totals.resources, res.resources().components())?;
-            policy.resources = checked_sub(policy.resources, res.resources().components())?;
-            self.clear_shadow(&res).await?;
-            // Preserve exact old reservation identity after releasing its unexposed charge.
-            row = row.expire(self.now)?;
-            self.put("totals".into(), &totals)?;
-            self.put(tenant, &policy)?;
-            self.put(admission_field(&key), &row)?;
-            self.index("reserved", member, false);
+            self.expire_due(&mut row).await?;
         }
         Ok(())
     }
@@ -436,7 +476,13 @@ impl RedisGatewayActionStore {
     ) -> Result<Option<GatewaySessionAdmissionSnapshot>, GatewayActionCoordinationError> {
         fleet_retry!(self, {
             let mut tx = FleetTransaction::begin(self).await?;
-            tx.admission(key).await
+            let mut row = tx.admission(key).await?;
+            if let Some(row) = &mut row
+                && tx.expire_due(row).await?
+            {
+                tx.commit().await?;
+            }
+            Ok(row)
         })
     }
     pub(super) async fn fleet_observe(
@@ -597,17 +643,9 @@ impl RedisGatewayActionStore {
                         .min(64);
                 }
                 if millis(row.request().admission_deadline())? <= tx.now {
-                    row.revision = increment(row.revision)?;
-                    row.state = GatewaySessionAdmissionState::Expired;
-                    usage.queued = subtract(usage.queued)?;
-                    totals.queued = subtract(totals.queued)?;
+                    tx.dequeue(&row, &mut usage, &mut totals)?;
+                    row = row.expire(tx.now)?;
                     tx.put(admission_field(&key), &row)?;
-                    tx.index(&queue_index(&tenant), member.clone(), false);
-                    if usage.queued == 0 {
-                        usage.deficit = 0;
-                        totals.queued_tenants = subtract(totals.queued_tenants)?;
-                        tx.index("tenants", tenant_raw, false);
-                    }
                     tx.put(field, &usage)?;
                     continue;
                 }
@@ -656,20 +694,13 @@ impl RedisGatewayActionStore {
                     worker_row.shadow = checked_add(worker_row.shadow, resources)?;
                     usage.deficit -= u64::from(profile.drr_cost());
                     usage.live = increment(usage.live)?;
-                    usage.queued = subtract(usage.queued)?;
+                    tx.dequeue(&row, &mut usage, &mut totals)?;
                     usage.resources = tenant_next;
                     totals.live = increment(totals.live)?;
-                    totals.queued = subtract(totals.queued)?;
                     totals.resources = fleet_next;
-                    if usage.queued == 0 {
-                        usage.deficit = 0;
-                        totals.queued_tenants = subtract(totals.queued_tenants)?;
-                        tx.index("tenants", tenant_raw.clone(), false);
-                    }
                     tx.put(worker_field, &worker_row)?;
                     tx.put(shadow_field(&key), res)?;
                     tx.put(admission_field(&key), &reserved)?;
-                    tx.index(&queue_index(&tenant), member.clone(), false);
                     tx.index("reserved", expiry_member(res), true);
                     if usage.queued > 0 && usage.deficit > 0 {
                         totals.active_tenant = Some(tenant.clone());
@@ -1039,12 +1070,14 @@ return expires>now and 0 or 1
             tx.read_rows(&keys.iter().map(admission_field).collect::<Vec<_>>(), false)
                 .await?;
             let mut rows = Vec::with_capacity(keys.len());
+            let mut expired = false;
             for key in &keys {
-                let row: GatewaySessionAdmissionSnapshot =
+                let mut row: GatewaySessionAdmissionSnapshot =
                     required(tx.row(&admission_field(key))?)?;
                 if row.request().key() != key {
                     return Err(GatewayActionCoordinationError::InvalidRedisResponse);
                 }
+                expired |= tx.expire_due(&mut row).await?;
                 if matches!(
                     row.state(),
                     GatewaySessionAdmissionState::Queued
@@ -1063,6 +1096,9 @@ return expires>now and 0 or 1
             } else {
                 GatewaySessionAdmissionCursor::after(required(keys.last())?)
             };
+            if expired {
+                tx.commit().await?;
+            }
             GatewaySessionAdmissionPage::new(rows, next, complete, examined)
         })
     }
