@@ -66,6 +66,44 @@ async fn open_mock(listener: TcpListener) -> WebSocketStream<TcpStream> {
 }
 
 #[tokio::test]
+async fn oversized_snapshot_preserves_the_document_connection() {
+    use browserd_backend_kitesurf::{
+        ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE, SessionDomCommand,
+    };
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let pin = json!({"token":"01234567-89ab-cdef-0123-456789abcdef","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":url.as_str(),"epoch":1,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        for (method, result) in [
+            ("Kitesurf.snapshotBrowserdPage", json!({"tooLarge":true})),
+            ("Kitesurf.inspectBrowserdPage", pin),
+        ] {
+            let req = request(&mut socket, method).await;
+            assert_eq!(req["sessionId"], "flat");
+            send(
+                &mut socket,
+                json!({"id":req["id"],"sessionId":"flat","result":result}),
+            )
+            .await;
+        }
+    });
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    assert!(matches!(
+        page.document_command(&guard, SessionDomCommand::Snapshot, json!({}))
+            .await,
+        Err(ObservationError::SnapshotTooLarge)
+    ));
+    assert!(page.inspect_session().await.expect("same connection") == guard);
+    server.await.expect("server");
+}
+
+#[tokio::test]
 async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results() {
     use browserd_backend_kitesurf::{
         ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE, SessionDomCommand,

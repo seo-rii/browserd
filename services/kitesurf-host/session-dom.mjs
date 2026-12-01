@@ -34,6 +34,7 @@ async function snapshot(pin, live, buildTree) {
   }
   const nodes = [];
   let total = 0;
+  let resultBytes = 0;
   for (const ax of tree.nodes) {
     const id = ax.backendDOMNodeId;
     if (ax.ignored || !Number.isSafeInteger(id) || id <= 0 || !main.has(id) ||
@@ -42,7 +43,12 @@ async function snapshot(pin, live, buildTree) {
     if (nodes.length === 3000) continue;
     const states = (ax.properties ?? []).filter(p => p.value?.value === true && typeof p.name === "string")
       .map(p => bounded(p.name, 256));
-    nodes.push({ nodeId: id, role: bounded(ax.role.value, 4096), name: bounded(ax.name?.value, 4096), states });
+    const fields = { role: bounded(ax.role.value, 4096), name: bounded(ax.name?.value, 4096), states };
+    // Every returned node includes these fields in the 4 MiB public snapshot budget.
+    // Count escaped UTF-8 before geometry RPCs or publishing node references.
+    resultBytes += encoder.encode(JSON.stringify(fields)).byteLength;
+    if (resultBytes > 4 * 1024 * 1024) return { tooLarge: true };
+    nodes.push({ nodeId: id, ...fields });
   }
   // Rects use the same live renderer geometry as public DOM.getBoxModel.
   for (let start = 0; start < nodes.length; start += 16) {

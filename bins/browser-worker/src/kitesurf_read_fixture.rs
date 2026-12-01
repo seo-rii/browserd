@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use browserd_backend_kitesurf::{
-    ENGINE_REVISION, FixtureField, FixtureReadGuard, KitesurfPage, READER_FIXTURE, SESSION_PROFILE,
+    ENGINE_REVISION, FixtureField, FixtureReadGuard, KitesurfPage, ObservationError,
+    READER_FIXTURE, SESSION_PROFILE,
 };
 use browserd_core::{
     ActionId, EngineInstance, IsolationProfile, PageId, SessionId, TenantId, WorkerId,
@@ -444,7 +445,7 @@ impl BrowserDriver for KitesurfDriver {
             if Instant::now() >= deadline {
                 return Err(ApprovedActionError::DeadlineBeforeDispatch);
             }
-            match operation {
+            Ok(match operation {
                 Operation::Document(op) => {
                     op.execute(
                         &mut owner,
@@ -460,29 +461,27 @@ impl BrowserDriver for KitesurfDriver {
                     owner.navigate_session(&guard, Some((&url, wait))).await
                 }
                 Operation::Reload => owner.navigate_session(&guard, None).await,
-            }
-            .map_err(|_| ApprovedActionError::Unavailable)
+            })
         });
-        Ok(
-            match result
-                .and_then(|v| serde_json::to_vec(&v).map_err(|_| ApprovedActionError::Unavailable))
-            {
-                Ok(bytes)
-                    if bytes.len()
-                        <= if snapshot {
-                            browserd_core::SnapshotLimits::default().max_result_bytes as usize
-                        } else {
-                            65536
-                        } =>
-                {
-                    ActionExecutionResult::Succeeded(bytes)
-                }
-                Ok(_) if snapshot => {
-                    ActionExecutionResult::FailedKnown("snapshot_too_large".into())
-                }
-                _ => ActionExecutionResult::OutcomeUnknown,
-            },
-        )
+        let value = match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(ObservationError::SnapshotTooLarge)) if snapshot => {
+                return Ok(ActionExecutionResult::FailedKnown(
+                    "snapshot_too_large".into(),
+                ));
+            }
+            _ => return Ok(ActionExecutionResult::OutcomeUnknown),
+        };
+        let limit = if snapshot {
+            browserd_core::SnapshotLimits::default().max_result_bytes as usize
+        } else {
+            65536
+        };
+        Ok(match serde_json::to_vec(&value) {
+            Ok(bytes) if bytes.len() <= limit => ActionExecutionResult::Succeeded(bytes),
+            Ok(_) if snapshot => ActionExecutionResult::FailedKnown("snapshot_too_large".into()),
+            _ => ActionExecutionResult::OutcomeUnknown,
+        })
     }
 
     fn qualify(&self) -> Result<(), DependencyError> {
