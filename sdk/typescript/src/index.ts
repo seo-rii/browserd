@@ -136,7 +136,7 @@ export interface RequestOptions {
   waitMs?: number;
 }
 
-type ReplayMode = "read" | "pre-dispatch" | "unsafe";
+type ReplayMode = "read" | "pre-dispatch" | "unsafe" | "consume";
 
 const PRE_DISPATCH_CODES = new Set([
   "action_admission_timeout",
@@ -443,6 +443,21 @@ export class BrowserdClient {
     return this.request("POST", `/v1/sessions/${this.segment(sessionId)}/artifacts/${this.segment(artifactId)}/download`, { replay: "unsafe", ...options });
   }
 
+  /** Consumes one download token and buffers the complete artifact. */
+  async getArtifactContent(
+    sessionId: string,
+    artifactId: string,
+    downloadToken: string,
+    options: { requestId?: string; signal?: AbortSignal } = {},
+  ): Promise<Uint8Array> {
+    if ([sessionId, artifactId].some(id => !id || id === "." || id === "..")) {
+      throw new TypeError("invalid artifact path");
+    }
+    return this.request("GET", `/v1/sessions/${this.segment(sessionId)}/artifacts/${this.segment(artifactId)}/content`, {
+      replay: "consume", downloadToken, requestId: options.requestId, signal: options.signal,
+    });
+  }
+
   async listApprovals(options: { state?: string; sessionId?: string; limit?: number; pageToken?: string; requestId?: string } = {}): Promise<ApprovalListPage> {
     return this.request("GET", this.withQuery("/v1/approvals", {
       state: options.state,
@@ -512,16 +527,24 @@ export class BrowserdClient {
     return encoded ? `${path}?${encoded}` : path;
   }
 
-  private async request<T>(method: string, path: string, options: RequestOptions & { body?: unknown; replay: ReplayMode }): Promise<T> {
+  private async request<T>(method: string, path: string, options: RequestOptions & { body?: unknown; replay: ReplayMode; downloadToken?: string; signal?: AbortSignal }): Promise<T> {
     const requestId = options.requestId ?? crypto.randomUUID();
     const idempotencyKey = options.idempotencyKey ?? (options.replay === "pre-dispatch" ? crypto.randomUUID() : undefined);
     const headers = new Headers({ "accept": "application/json", "x-request-id": requestId });
+    if (options.downloadToken !== undefined) {
+      headers.set("accept", "application/octet-stream");
+      headers.set("x-browserd-download-token", options.downloadToken);
+    }
     if (this.token) headers.set("authorization", `Bearer ${this.token}`);
     if (options.body !== undefined) headers.set("content-type", "application/json");
     if (idempotencyKey) headers.set("idempotency-key", idempotencyKey);
     if (options.waitMs !== undefined) headers.set("prefer", `wait=${Math.max(0, Math.floor(options.waitMs))}`);
     const init: RequestInit = { method, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) };
 
+    if (options.replay === "consume") {
+      init.redirect = "error";
+      init.signal = options.signal;
+    }
     for (let attempt = 0; ; attempt += 1) {
       let response: Response;
       try {
@@ -531,16 +554,31 @@ export class BrowserdClient {
           await this.sleep(this.retryBaseMs * 2 ** attempt);
           continue;
         }
-        if (options.replay !== "read") throw new DispatchUncertainError(requestId, idempotencyKey, cause);
+        if (options.replay === "unsafe" || options.replay === "pre-dispatch") throw new DispatchUncertainError(requestId, idempotencyKey, cause);
         throw new TransportError(requestId, cause);
       }
       let decoded: unknown;
       try {
+        if (options.replay === "consume" && response.ok) {
+          const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+          if (response.status !== 200 || type !== "application/octet-stream") {
+            await response.body?.cancel();
+            throw new Error("unexpected artifact content response");
+          }
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          const length = response.headers.get("content-length");
+          // Fetch transparently decodes content codings. Their wire length describes the encoded body.
+          const coding = response.headers.get("content-encoding")?.toLowerCase();
+          if ((!coding || coding === "identity") && length !== null && (!/^\d+$/.test(length) || Number(length) !== bytes.length)) {
+            throw new Error("incomplete artifact content");
+          }
+          return bytes as T;
+        }
         const text = await response.text();
         decoded = text ? JSON.parse(text) : null;
         if (response.ok) return decodeSuccess(decoded, method, path) as T;
       } catch (cause) {
-        if (options.replay !== "read") {
+        if (options.replay === "unsafe" || options.replay === "pre-dispatch") {
           throw new DispatchUncertainError(requestId, idempotencyKey, cause);
         }
         throw new TransportError(requestId, cause);
