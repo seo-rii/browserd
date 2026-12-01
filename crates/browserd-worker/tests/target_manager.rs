@@ -16,7 +16,7 @@ use browserd_worker::{
     TargetManagedShardRuntime, TargetManagerBackend, TargetManagerDrain, TargetManagerEvent,
     TargetManagerIngressError, WorkerSessionOptionsV1, WorkerViewport,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 struct Backend {
@@ -98,6 +98,7 @@ struct OwnershipForwardingRuntime {
     owned_creates: Mutex<Vec<(TenantId, SessionId, OwnershipFence)>>,
     owned_options: Mutex<Vec<(TenantId, SessionId, OwnershipFence, WorkerSessionOptionsV1)>>,
     unfenced_creates: AtomicUsize,
+    termination: Option<(Notify, Notify)>,
 }
 
 #[async_trait::async_trait]
@@ -164,6 +165,10 @@ impl BrowserShardRuntime for OwnershipForwardingRuntime {
     }
 
     async fn terminate(&self, _fence: &ShardFence) -> Result<(), ShardRuntimeError> {
+        if let Some((entered, release)) = &self.termination {
+            entered.notify_one();
+            release.notified().await;
+        }
         Ok(())
     }
 }
@@ -177,6 +182,67 @@ fn fence() -> ShardFence {
         ShardId::new(),
         LaunchGeneration::new(1).unwrap(),
     )
+}
+
+#[tokio::test]
+async fn graceful_termination_processes_detaches_until_context_disposal_finishes() {
+    let snapshot =
+        TargetBootstrapSnapshot::new(vec![PausedTarget::new("live", TargetKind::Page)], vec![])
+            .unwrap();
+    let backend = Backend {
+        snapshot: Mutex::new(Some(snapshot)),
+        stages: Mutex::new(Vec::new()),
+        fail_resume: false,
+    };
+    let drain = Arc::new(Drain(AtomicBool::new(false)));
+    let shard = fence();
+    let (manager, ingress) =
+        ProductionTargetManager::new_bounded(shard.clone(), backend, 4, drain.clone()).unwrap();
+    let manager = Arc::new(manager);
+    manager.bootstrap().await.unwrap();
+    let inner = Arc::new(OwnershipForwardingRuntime {
+        termination: Some((Notify::new(), Notify::new())),
+        ..Default::default()
+    });
+    let runtime = TargetManagedShardRuntime::new(inner.clone(), manager.clone());
+    let (entered, release) = inner.termination.as_ref().unwrap();
+
+    let (_, result) = tokio::join!(
+        async {
+            entered.notified().await;
+            assert!(drain.0.load(Ordering::SeqCst));
+            assert!(!manager.is_ready());
+            ingress
+                .try_send(TargetManagerEvent::Attached(PausedTarget::new(
+                    "late",
+                    TargetKind::Page,
+                )))
+                .unwrap();
+            ingress
+                .try_send(TargetManagerEvent::Detached {
+                    target_id: "live".into(),
+                })
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while manager.has_ready_target("live") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!manager.has_ready_target("late"));
+            assert!(!manager.is_tainted());
+            release.notify_one();
+        },
+        runtime.terminate(&shard)
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        ingress.try_send(TargetManagerEvent::Detached {
+            target_id: "late".into()
+        }),
+        Err(TargetManagerIngressError::Closed)
+    );
 }
 
 #[tokio::test]
