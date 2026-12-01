@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 browserd-core = { path = "../browserd-core" }
+hashlink = "0.11"
 uuid.workspace = true
 
 [lints]

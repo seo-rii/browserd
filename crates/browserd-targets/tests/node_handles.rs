@@ -208,6 +208,32 @@ fn capacity_uses_lru_and_successful_resolution_refreshes_recency() {
 }
 
 #[test]
+fn expiry_reclaims_a_recently_used_handle_before_evicting_a_live_one() {
+    let mut store = NodeHandleStore::new(2, Duration::from_millis(10));
+    let first = store.insert(binding(101), TargetTime::new(0));
+    let second = store.insert(binding(102), TargetTime::new(5));
+    assert!(
+        store
+            .resolve(&first, &context(), TargetTime::new(9))
+            .is_ok()
+    );
+
+    let third = store.insert(binding(103), TargetTime::new(10));
+    assert_eq!(
+        store.lookup_binding(&first, TargetTime::new(10)),
+        Err(NodeResolutionError::StaleNodeRef)
+    );
+    assert_eq!(
+        store.lookup_binding(&second, TargetTime::new(10)),
+        Ok(binding(102))
+    );
+    assert_eq!(
+        store.lookup_binding(&third, TargetTime::new(10)),
+        Ok(binding(103))
+    );
+}
+
+#[test]
 fn session_target_and_snapshot_fences_are_stale_node_refs() {
     let cases = [
         NodeResolutionContext {

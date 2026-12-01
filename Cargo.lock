@@ -694,6 +694,7 @@ name = "browserd-targets"
 version = "0.1.0"
 dependencies = [
  "browserd-core",
+ "hashlink",
  "uuid",
 ]
 
