@@ -73,6 +73,35 @@ test("only connected nodes from this document can yield stamped element handles"
   await assert.rejects(run("resolveBrowserdNode", { nodeId: 2 }));
 });
 
+test("nodes in the current snapshot stay usable when old snapshots fill the registry", async () => {
+  const { documentCommand } = await import("../session-dom.mjs");
+  const element = nodeId => ({ nodeType: 1, nodeId, backendNodeId: nodeId, localName: "button" });
+  const pin = { target: { frameId: "main" }, page: {
+    tryCall: { getRect: async () => ({}) },
+    call: {
+      nodeAncestors: async () => ({ ancestorIds: [1] }),
+      describeNode: async ({ nodeId }) => ({ node: element(nodeId) }),
+    },
+  } };
+  let nextId = 3;
+  const buildTree = async () => {
+    const children = [element(2), ...Array.from({ length: 2999 }, () => element(nextId++))];
+    return {
+      root: { nodeId: 1, children },
+      nodes: children.map(node => ({ backendDOMNodeId: node.nodeId, role: { value: "button" } })),
+    };
+  };
+  const run = (method, params = {}) => documentCommand({}, { method: "Kitesurf." + method, params },
+    pin, () => true, buildTree);
+  for (let i = 0; i < 6; i++) {
+    const { nodes } = await run("snapshotBrowserdPage");
+    assert.equal(nodes[0].nodeId, 2);
+  }
+  assert.equal((await run("inspectBrowserdNode", { nodeId: 2 })).role, "button");
+  assert.equal((await run("inspectBrowserdNode", { nodeId: nextId - 1 })).role, "button");
+  await assert.rejects(run("inspectBrowserdNode", { nodeId: 3 }), /unknown browserd node/);
+});
+
 test("a wheel at a boundary succeeds only after delivery to the pinned document", async () => {
   const { documentCommand } = await import("../session-dom.mjs");
   const pin = { target: { targetId: "target" }, epoch: 2 };
