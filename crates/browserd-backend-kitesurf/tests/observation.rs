@@ -66,6 +66,80 @@ async fn open_mock(listener: TcpListener) -> WebSocketStream<TcpStream> {
 }
 
 #[tokio::test]
+async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results() {
+    use browserd_backend_kitesurf::{
+        ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE, SessionDomCommand,
+    };
+    let url = Url::parse("https://fixture.browserd.test/read").expect("URL");
+    let pin = json!({"token":"01234567-89ab-cdef-0123-456789abcdef","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":url.as_str(),"epoch":1,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let endpoint = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let mut socket = open_mock(listener).await;
+        for (name, value, replaced) in [
+            ("CLASS", json!("active"), false),
+            ("viewBox", Value::Null, false),
+            ("CLASS", json!("stale"), true),
+        ] {
+            let mut after = pin.clone();
+            if replaced {
+                after["epoch"] = json!(2);
+            }
+            for (method, result) in [
+                (
+                    "Kitesurf.resolveBrowserdNode",
+                    json!({"objectId":"ps:doc:42"}),
+                ),
+                (
+                    "Runtime.callFunctionOn",
+                    json!({"result":{"type":"object","value":{"value":value}}}),
+                ),
+                ("Runtime.releaseObject", json!({})),
+                ("Kitesurf.inspectBrowserdPage", after),
+            ] {
+                let req = request(&mut socket, method).await;
+                assert_eq!(req["sessionId"], "flat");
+                if method == "Runtime.callFunctionOn" {
+                    assert_eq!(req["params"]["objectId"], "ps:doc:42");
+                    assert_eq!(req["params"]["arguments"][2]["value"], name);
+                }
+                send(
+                    &mut socket,
+                    json!({"id":req["id"],"sessionId":"flat","result":result}),
+                )
+                .await;
+            }
+        }
+    });
+    let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+        .await
+        .expect("open");
+    for (name, value) in [("CLASS", json!("active")), ("viewBox", Value::Null)] {
+        let read = page
+            .document_command(
+                &guard,
+                SessionDomCommand::Read,
+                json!({"nodeId":42,"field":"attribute","name":name}),
+            )
+            .await
+            .expect("read attribute");
+        assert_eq!(read, json!({"value":value}));
+    }
+    assert!(matches!(
+        page.document_command(
+            &guard,
+            SessionDomCommand::Read,
+            json!({"nodeId":42,"field":"attribute","name":"CLASS"})
+        )
+        .await,
+        Err(ObservationError::Rejected)
+    ));
+    server.await.expect("server");
+}
+
+#[tokio::test]
 async fn session_capture_discards_a_png_if_the_document_changes_during_render() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use browserd_backend_kitesurf::{ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE};
