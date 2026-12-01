@@ -188,6 +188,36 @@ async fn live_owner_mutations_respect_editability_and_native_controlled_setters(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicit sandbox-enabled BROWSERD_TEST_CHROMIUM; functional, not security qualification"]
+async fn live_owner_skips_fill_when_a_focus_listener_changes_the_control() {
+    let live = LiveChromium::start().await;
+    for change in [
+        "field.type='hidden'",
+        "field.readOnly=true",
+        "field.disabled=true",
+        "field.remove()",
+    ] {
+        live.evaluate(&format!(
+            "document.body.innerHTML='<input id=field value=original>'; window.testField=document.querySelector('input'); window.inputEvents=0; testField.onfocus=()=>{{{change}}}; testField.oninput=testField.onchange=()=>{{inputEvents++}}"
+        )).await;
+        let node = live.node("#field").await;
+        assert!(
+            matches!(
+                live.action(json!({"type":"fill","node_ref":node,"value":"replacement"}))
+                    .await,
+                ActionExecutionResult::FailedKnown(_)
+            ),
+            "{change}"
+        );
+        assert_eq!(
+            live.evaluate("[testField.value, inputEvents]").await,
+            json!(["original", 0]),
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires explicit sandbox-enabled BROWSERD_TEST_CHROMIUM; functional, not security qualification"]
 async fn live_owner_oopif_children_are_not_exposed_as_top_document_handles() {
     let child = FixtureServer::new(
         "127.0.0.2",
