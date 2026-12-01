@@ -96,7 +96,10 @@ async function pageInput(ctx, req, pin, live, handleInput) {
   await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 0, y: 0, deltaX, deltaY });
   const after = await pin.page.call.layoutMetrics({});
   const clipped = (start, delta, max) => Math.min(Math.max(0, max), Math.max(0, start + delta));
+  // The engine can acknowledge a wheel it failed to forward. At a boundary, the
+  // expected offset alone cannot distinguish that failure from a delivered wheel.
   if (!Number.isFinite(before.scrollX) || !Number.isFinite(before.scrollY) ||
+      (after.scrollX === before.scrollX && after.scrollY === before.scrollY) ||
       after.scrollX !== clipped(before.scrollX, deltaX, before.contentWidth - before.viewportWidth) ||
       after.scrollY !== clipped(before.scrollY, deltaY, before.contentHeight - before.viewportHeight)) {
     throw new Error("scroll outcome unconfirmed");
