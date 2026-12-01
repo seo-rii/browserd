@@ -1307,6 +1307,58 @@ fn a_mismatched_worker_receipt_cannot_complete_the_create_operation() -> Result<
 }
 
 #[test]
+fn a_weaker_isolation_receipt_stays_unconfirmed_and_out_of_the_catalog()
+-> Result<(), Box<dyn Error>> {
+    use browserd_coordination::{
+        CoordinationActorConfig, CoordinationBlockingClient, MemoryCreateSessionStore,
+    };
+
+    let principal = authenticated_principal(TenantId::new())?;
+    let worker = Arc::new(RecordingWorker {
+        request: Mutex::new(None),
+        session_id: SessionId::new(),
+        corrupt_epoch: false,
+        closed: AtomicBool::new(false),
+    });
+    let coordination = CoordinationBlockingClient::spawn(
+        Arc::new(MemoryCreateSessionStore::default()),
+        CoordinationActorConfig::new(8, 2, Duration::from_secs(2), Duration::from_secs(2))?,
+    )?;
+    let runtime = Arc::new(GatewayWorkerRuntime::new(
+        worker.clone(),
+        gateway_placement()?,
+    )?);
+    let router = browserd_api::DurableApiRouter::new(runtime, coordination.clone());
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.isolation = browserd_api::IsolationRequest::DedicatedProcess;
+    let request = ApiRequest::CreateSession {
+        body,
+        idempotency_key: Uuid::new_v4().to_string(),
+        received_at: Instant::now(),
+    };
+
+    let error = router
+        .execute(&principal, request)
+        .expect_err("worker returned shared context");
+    assert_eq!(error.code(), ErrorCode::PlacementMismatch);
+    let create = worker.request.lock().unwrap().clone().unwrap();
+    let stored = coordination
+        .get(principal.tenant_id(), &create.operation_id)?
+        .unwrap();
+    assert_eq!(stored.state(), CreateOperationState::Creating);
+    assert!(stored.result().is_none());
+    let ApiResponse::Sessions(sessions) = router.execute(
+        &principal,
+        ApiRequest::ListSessions(browserd_api::SessionListQuery::default()),
+    )?
+    else {
+        return Err("unexpected session catalog response".into());
+    };
+    assert!(sessions.data().items().is_empty());
+    Ok(())
+}
+
+#[test]
 fn created_sessions_are_read_and_closed_through_the_same_exact_worker_fence()
 -> Result<(), Box<dyn Error>> {
     let tenant_id = TenantId::new();
