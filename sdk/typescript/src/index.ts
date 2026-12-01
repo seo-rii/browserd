@@ -589,6 +589,14 @@ export class BrowserdClient {
         throw new TransportError(requestId, cause);
       }
       const raw = isObject(decoded) && isObject(decoded.error) ? decoded.error as Partial<ErrorEnvelope> : undefined;
+      if ((options.replay === "unsafe" || options.replay === "pre-dispatch") && !(
+        raw && typeof raw.code === "string" && raw.code.length > 0
+        && typeof raw.message === "string" && typeof raw.retryable === "boolean"
+        && isObject(raw.details) && typeof raw.trace_id === "string" && raw.trace_id.length > 0
+      )) {
+        const cause = new Error(`HTTP ${response.status} without a browserd error envelope`);
+        throw new DispatchUncertainError(requestId, idempotencyKey, cause);
+      }
       const envelope: ErrorEnvelope = {
         code: raw?.code ?? "internal",
         message: raw?.message ?? `browserd returned HTTP ${response.status}`,

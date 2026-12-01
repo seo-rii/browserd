@@ -935,6 +935,15 @@ class BrowserdClient:
                 raise TransportError(request_id, cause) from cause
             raw = decoded.get("error") if isinstance(decoded, dict) else None
             envelope = raw if isinstance(raw, dict) else {}
+            if replay in {"unsafe", "pre-dispatch"} and not (
+                isinstance(envelope.get("code"), str) and envelope["code"]
+                and isinstance(envelope.get("message"), str)
+                and isinstance(envelope.get("retryable"), bool)
+                and isinstance(envelope.get("details"), dict)
+                and isinstance(envelope.get("trace_id"), str) and envelope["trace_id"]
+            ):
+                cause = ValueError(f"HTTP {response.status} without a browserd error envelope")
+                raise DispatchUncertainError(request_id, idempotency_key, cause) from cause
             error = BrowserdError(
                 status=response.status,
                 code=str(envelope.get("code", "internal")),
