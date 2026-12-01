@@ -17,10 +17,13 @@ if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output
 const checkout = await realpath(source);
 const git = (...args) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
 const diff = git("diff", "--full-index", "--no-color", "--no-ext-diff", "HEAD").replace(/^ $/gm, "");
-const expected = (await readFile(new URL("../../scripts/kitesurf/session-locale.patch", import.meta.url), "utf8")).trim();
-if (git("rev-parse", "HEAD") !== ENGINE_REVISION ||
-    (diff !== expected && (mode === "bundle-session" || diff !== ""))) {
-  throw new Error("use the pinned Kitesurf source and apply scripts/kitesurf/session-locale.patch before building the session runtime");
+const [localePatch, rasterPatch] = await Promise.all(["session-locale.patch", "session-raster.patch"].map(name =>
+  readFile(new URL(`../../scripts/kitesurf/${name}`, import.meta.url), "utf8")));
+const byFile = patch => patch.trim().split(/(?=^diff --git )/m).map(section => section.trimEnd()).sort().join("\n");
+const sessionSource = byFile(diff) === byFile(localePatch + rasterPatch);
+const fixtureSource = mode !== "bundle-session" && (diff === "" || diff === localePatch.trim());
+if (git("rev-parse", "HEAD") !== ENGINE_REVISION || !(sessionSource || fixtureSource)) {
+  throw new Error("apply the browserd session patches to the pinned Kitesurf source before building the session runtime");
 }
 const engine = join(checkout, "packages", "engine");
 const wrangler = join(engine, "node_modules/.bin/wrangler");

@@ -1,0 +1,96 @@
+diff --git a/packages/engine/src/cdp/page.ts b/packages/engine/src/cdp/page.ts
+index a706e8e47b90df7b008ef5d30a3adc016ee8a008..d9346476ec3b624968ac41e512fb2493b66f4602 100644
+--- a/packages/engine/src/cdp/page.ts
++++ b/packages/engine/src/cdp/page.ts
+@@ -237,6 +237,11 @@ const DEFAULT_IMAGE_QUALITY = 80;
+ // At 16 MiB that leaves room for a 40-60 MB baseline in a 128 MB isolate.
+ const MAX_SCREENSHOT_ENCODED_BYTES = 16 * 1024 * 1024;
+ const MAX_SCREENSHOT_DIMENSION = 65_535;
++const browserdFullPageRasterLimits = Object.freeze({
++  maxWidth: 4096,
++  maxHeight: 16_384,
++  maxPixels: 16_777_216,
++});
+ // The band rasterizer walks the whole scene once per 128-row band, so a large area is minutes of
+ // work even when both sides are legal. 64M px admits a 1280x40000 full-page capture.
+ const MAX_SCREENSHOT_PIXELS = 64 * 1024 * 1024;
+@@ -468,12 +473,20 @@ async function resolveScreenshotCapture(
+   const clip =
+     requestedClip ??
+     (metrics ? { x: 0, y: 0, width: metrics.contentWidth, height: metrics.contentHeight } : null);
+-  return {
+-    clip,
+-    fullDocument,
+-    width: Math.ceil(clip?.width ?? target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH),
+-    height: Math.ceil(clip?.height ?? target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT),
+-  };
++  const width = Math.ceil(clip?.width ?? target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH);
++  const height = Math.ceil(clip?.height ?? target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT);
++  // Check every measurement, including growth during the resource drain, before raster allocation.
++  if (fullDocument) {
++    const { maxWidth, maxHeight, maxPixels } = browserdFullPageRasterLimits;
++    if (
++      !(width > 0 && width <= maxWidth) ||
++      !(height > 0 && height <= maxHeight) ||
++      width * height > maxPixels
++    ) {
++      throw new Error("Page.captureScreenshot failed: full document outside browserd raster limits");
++    }
++  }
++  return { clip, fullDocument, width, height };
+ }
+
+ // The drain can land resources that grow the document, so a full-document capture measures again.
+@@ -666,7 +679,9 @@ function firstConsoleWarningOrError(entries: ConsoleEntry[] | undefined): string
+ // are 1 and the deprecated device-pixel fields equal the CSS ones.
+ function layoutMetricsResponse(
+   m: QueryDomResult<"layoutMetrics">,
+-): Protocol.Page.GetLayoutMetricsResponse {
++): Protocol.Page.GetLayoutMetricsResponse & {
++  browserdFullPageRasterLimits: typeof browserdFullPageRasterLimits;
++} {
+   const layoutViewport: Protocol.Page.LayoutViewport = {
+     pageX: m.scrollX,
+     pageY: m.scrollY,
+@@ -690,6 +705,7 @@ function layoutMetricsResponse(
+     height: m.contentHeight,
+   };
+   return {
++    browserdFullPageRasterLimits,
+     layoutViewport,
+     visualViewport,
+     contentSize,
+diff --git a/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts b/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts
+index d59fe6e63d791c09968286132179dcd11985188f..4af35003076ae538d3e3f9793fbe35d0b81824c7 100644
+--- a/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts
++++ b/packages/engine/test/e2e/screenshot-full-page.e2e.test.ts
+@@ -269,3 +269,29 @@ test("a full-page capture waits for an image at the document bottom", async ({ p
+   expect([full.width, full.height]).toEqual([64, 164]);
+   expect(pixel(full, 32, 150)).toEqual([255, 0, 0, 255]);
+ }, 120_000);
++
++test("rejects a full page that grows beyond browserd's raster limits during the drain", async ({
++  page,
++  cdpSession,
++}) => {
++  await page.setViewport({ width: 64, height: 64 });
++  const metrics = await cdpSession.send("Page.getLayoutMetrics");
++  expect(metrics).toHaveProperty("browserdFullPageRasterLimits", {
++    maxWidth: 4096,
++    maxHeight: 16_384,
++    maxPixels: 16_777_216,
++  });
++  await page.goto("http://127.0.0.1:8787/__fixtures/xhr-boot.html", {
++    waitUntil: "domcontentloaded",
++  });
++  await page.evaluate(() => {
++    document.body.innerHTML =
++      '<style>html,body{margin:0}</style><div style="height:16330px"></div>' +
++      '<img style="display:block;width:64px" src="/__fixtures/slow-headers-red.png?ms=1500">';
++  });
++  await expect(
++    cdpSession.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }),
++  ).rejects.toThrow(/outside browserd raster limits/);
++  const viewport = await cdpSession.send("Page.captureScreenshot", { format: "png" });
++  expect(pngDimensions(viewport.data)).toEqual([64, 64]);
++}, 120_000);

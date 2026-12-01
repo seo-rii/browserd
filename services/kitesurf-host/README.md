@@ -6,13 +6,14 @@ The host accepts browserd CDP connections on `/devtools/browser`. Each connectio
 
 The single-host release includes the engine and host assets under `$BROWSERD_RELEASE_ROOT/kitesurf`. The packaged worker launcher uses these paths automatically.
 
-To build the bundle for a release on Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a checkout at browserd's pinned engine revision, apply browserd's locale patch and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
+To build the bundle for a release on Linux x86-64, use Node 24.22+, pnpm 9.15.4 and Bazelisk installed as `bazel`. Prepare a checkout at browserd's pinned engine revision, apply browserd's locale and full-page raster patches and build the runtime from the browserd repository root. The output path must be new. [Upstream build requirements](https://github.com/cloudflare/kitesurf/blob/615b974a367b8a1751893c2e569330a447c84f97/README.md)
 
 ```sh
 git -C "$KITESURF_SOURCE" checkout --detach 615b974a367b8a1751893c2e569330a447c84f97
-locale_patch="$PWD/scripts/kitesurf/session-locale.patch"
-git -C "$KITESURF_SOURCE" apply --reverse --check "$locale_patch" 2>/dev/null ||
-  git -C "$KITESURF_SOURCE" apply "$locale_patch"
+for patch in "$PWD/scripts/kitesurf/session-locale.patch" "$PWD/scripts/kitesurf/session-raster.patch"; do
+  git -C "$KITESURF_SOURCE" apply --reverse --check "$patch" 2>/dev/null ||
+    git -C "$KITESURF_SOURCE" apply "$patch" || exit 1
+done
 pnpm --dir "$KITESURF_SOURCE" install --frozen-lockfile
 pnpm --dir "$KITESURF_SOURCE" run build
 node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"
