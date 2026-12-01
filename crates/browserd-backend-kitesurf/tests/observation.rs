@@ -114,13 +114,37 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
     let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let endpoint = listener.local_addr().expect("address");
+    let cases = [
+        (
+            json!({"field":"attribute","name":"CLASS"}),
+            json!({"value":"active"}),
+            false,
+        ),
+        (
+            json!({"field":"attribute","name":"viewBox"}),
+            json!({"value":null}),
+            false,
+        ),
+        (
+            json!({"field":"attribute","name":"CLASS"}),
+            json!({"value":"stale"}),
+            true,
+        ),
+        (
+            json!({"field":"text"}),
+            json!({"text":"previous document"}),
+            true,
+        ),
+        (
+            json!({"field":"text"}),
+            json!({"text":"current document"}),
+            false,
+        ),
+    ];
+    let replies = cases.clone();
     let server = tokio::spawn(async move {
         let mut socket = open_mock(listener).await;
-        for (name, value, replaced) in [
-            ("CLASS", json!("active"), false),
-            ("viewBox", Value::Null, false),
-            ("CLASS", json!("stale"), true),
-        ] {
+        for (params, result, replaced) in replies {
             let mut after = pin.clone();
             if replaced {
                 after["epoch"] = json!(2);
@@ -132,7 +156,7 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
                 ),
                 (
                     "Runtime.callFunctionOn",
-                    json!({"result":{"type":"object","value":{"value":value}}}),
+                    json!({"result":{"type":"object","value":result}}),
                 ),
                 ("Runtime.releaseObject", json!({})),
                 ("Kitesurf.inspectBrowserdPage", after),
@@ -141,7 +165,8 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
                 assert_eq!(req["sessionId"], "flat");
                 if method == "Runtime.callFunctionOn" {
                     assert_eq!(req["params"]["objectId"], "ps:doc:42");
-                    assert_eq!(req["params"]["arguments"][2]["value"], name);
+                    assert_eq!(req["params"]["arguments"][0]["value"], params["field"]);
+                    assert_eq!(req["params"]["arguments"][2]["value"], params["name"]);
                 }
                 send(
                     &mut socket,
@@ -154,26 +179,17 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
     let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
         .await
         .expect("open");
-    for (name, value) in [("CLASS", json!("active")), ("viewBox", Value::Null)] {
+    for (mut params, expected, replaced) in cases {
+        params["nodeId"] = json!(42);
         let read = page
-            .document_command(
-                &guard,
-                SessionDomCommand::Read,
-                json!({"nodeId":42,"field":"attribute","name":name}),
-            )
-            .await
-            .expect("read attribute");
-        assert_eq!(read, json!({"value":value}));
+            .document_command(&guard, SessionDomCommand::Read, params)
+            .await;
+        if replaced {
+            assert!(matches!(read, Err(ObservationError::Rejected)));
+        } else {
+            assert_eq!(read.expect("read stamped node"), expected);
+        }
     }
-    assert!(matches!(
-        page.document_command(
-            &guard,
-            SessionDomCommand::Read,
-            json!({"nodeId":42,"field":"attribute","name":"CLASS"})
-        )
-        .await,
-        Err(ObservationError::Rejected)
-    ));
     server.await.expect("server");
 }
 

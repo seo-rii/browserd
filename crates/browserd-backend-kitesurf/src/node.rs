@@ -92,25 +92,27 @@ impl KitesurfPage {
         {
             return Err(ObservationError::InvalidResult);
         }
-        match action {
+        let read = match action {
             "attribute" => {
                 let value = result
                     .get("value")
                     .filter(|value| value.is_string() || value.is_null())
                     .ok_or(ObservationError::InvalidResult)?;
-                // The host previously checked the document and lease after its attribute read.
-                if &self.inspect_session().await? != guard {
-                    return Err(ObservationError::Rejected);
-                }
-                Ok(Some(json!({"value":value})))
+                json!({"value":value})
             }
-            "text" => result["text"]
-                .as_str()
-                .map(|text| Some(node_text_result(text)))
-                .ok_or(ObservationError::InvalidResult),
-            "click" | "fill" if result["ok"] == true => Ok(Some(json!({"ok":true}))),
-            _ => Err(ObservationError::InvalidResult),
+            "text" => node_text_result(
+                result["text"]
+                    .as_str()
+                    .ok_or(ObservationError::InvalidResult)?,
+            ),
+            "click" | "fill" if result["ok"] == true => return Ok(Some(json!({"ok":true}))),
+            _ => return Err(ObservationError::InvalidResult),
+        };
+        // Reads are valid only while their original document and lease remain current.
+        if &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
         }
+        Ok(Some(read))
     }
 }
 
