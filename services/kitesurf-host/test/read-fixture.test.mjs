@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fixtureReader, READ_FIXTURE } from "../read-fixture.mjs";
 
-function setup() {
+function setup(ready) {
   const lease = { id: "private-egress-credential", leaseId: "unprivileged-lease-id", generation: "9", instanceId: "host", expiresAt: Date.now() + 60_000 };
   const target = { type: "page", sessions: new Set(["attached"]), loaderId: "initial", url: READ_FIXTURE,
     navigateGeneration: 7, nextNavigationHistoryId: 4, navigationHistoryIndex: 2 };
   const page = { isLive: () => true, call: { getPageState: async () => ({ href: READ_FIXTURE, title: "fixture" }) } };
   const ctx = { browser: { targets: new Map([["target", target]]) } };
   let active = true;
-  const reader = fixtureReader(() => ({ isLive: () => true, pin: () => page }), () => lease, "engine", "profile", async scope => { if (!active) throw new Error(scope.id); return true; });
+  const reader = fixtureReader(() => ({ isLive: () => !ready, ready, pin: () => page }), () => lease, "engine", "profile", async scope => { if (!active) throw new Error(scope.id); return true; });
   const request = (method, params = {}, sessionId = "attached") => reader(ctx, {
     method: "Kitesurf." + method + "BrowserdFixture", sessionId, params: { targetId: "target", loaderId: "initial", ...params },
   });
@@ -47,6 +47,43 @@ test("a dead generation, a changed history revision or expired lease cannot rele
     };
     await assert.rejects(s.request("read", { token, field: "title" }));
   }
+});
+
+test("fixture reads and inspections honor connection and navigation transitions", async () => {
+  for (const transition of [
+    ({ ctx }) => { ctx.browser.wsClosing = true; },
+    ({ target }) => { target.pendingNavAbort = new AbortController(); },
+    ({ target }) => { target.installingDocument = new AbortController(); },
+    ({ target }) => { target.blankReady = Promise.resolve(); },
+  ]) {
+    const starting = setup();
+    transition(starting);
+    await assert.rejects(starting.request("inspect"), /fixture document unavailable/);
+
+    const s = setup();
+    const { result: { token } } = await s.request("inspect");
+    s.page.call.getPageState = async () => {
+      transition(s);
+      return { href: READ_FIXTURE, title: "fixture" };
+    };
+    await assert.rejects(s.request("read", { token, field: "title" }));
+    await assert.rejects(s.request("inspect"));
+  }
+});
+
+test("a lease revoked during first document initialization cannot issue a fixture pin", async () => {
+  const s = setup(async () => { s.revoke(); });
+  await assert.rejects(s.request("inspect"), /fixture lease revoked or unavailable/);
+});
+
+test("a navigation ending without a replacement restores the original fixture pin", async () => {
+  const s = setup();
+  const { result: { token } } = await s.request("inspect");
+  s.target.pendingNavAbort = new AbortController();
+  await assert.rejects(s.request("read", { token, field: "title" }));
+  s.target.pendingNavAbort = null;
+  assert.equal((await s.request("inspect")).result.token, token);
+  assert.equal((await s.request("read", { token, field: "title" })).result.title, "fixture");
 });
 
 test("document HTML is bounded and short streams produce no result", async () => {
