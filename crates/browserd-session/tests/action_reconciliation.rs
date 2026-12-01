@@ -127,3 +127,57 @@ fn concurrent_duplicate_resolve_has_exactly_one_winner() {
         assert_eq!(machine.snapshot().execution, SessionExecution::Idle);
     }
 }
+
+#[test]
+fn evidence_read_does_not_replace_or_resolve_the_original_outcome() {
+    let Some((mut machine, fence, mutation)) = running_action() else {
+        return;
+    };
+    let t = SessionTime::new(3);
+    let read = ActionId::new();
+    let blocked = SessionExecution::ReconciliationRequired(mutation.clone());
+    assert_eq!(
+        machine.mark_action_outcome_unknown(&fence, &mutation, t),
+        Ok(())
+    );
+    assert_eq!(
+        machine.begin_read_action(&fence, mutation.clone(), t),
+        Err(SessionError::ActionAlreadyRunning)
+    );
+    assert_eq!(machine.begin_read_action(&fence, read.clone(), t), Ok(()));
+    assert_eq!(machine.running_action_id(), Some(&read));
+    assert_eq!(machine.snapshot().execution, blocked);
+    assert_eq!(
+        machine.begin_read_action(&fence, ActionId::new(), t),
+        Err(SessionError::ActionAlreadyRunning)
+    );
+    assert_eq!(
+        machine.mark_action_outcome_unknown(&fence, &read, t),
+        Ok(())
+    );
+    assert_eq!(machine.running_action_id(), None);
+    assert_eq!(machine.resolve_read_action(&fence, &read, t), Ok(()));
+    assert_eq!(machine.snapshot().execution, blocked);
+    assert_eq!(
+        machine.begin_action(&fence, ActionId::new(), t),
+        Err(SessionError::ActionAlreadyRunning)
+    );
+
+    let next = ActionId::new();
+    assert_eq!(machine.begin_read_action(&fence, next.clone(), t), Ok(()));
+    assert_eq!(machine.resolve_action(&fence, &mutation, t), Ok(()));
+    assert_eq!(
+        machine.snapshot().execution,
+        SessionExecution::Running(next.clone())
+    );
+    assert_eq!(
+        machine.acquire_human_control(&fence, t),
+        Err(SessionError::ExecutionNotIdle)
+    );
+    assert_eq!(
+        machine.begin_action(&fence, ActionId::new(), t),
+        Err(SessionError::ActionAlreadyRunning)
+    );
+    assert_eq!(machine.finish_action(&fence, &next, t), Ok(()));
+    assert_eq!(machine.snapshot().execution, SessionExecution::Idle);
+}

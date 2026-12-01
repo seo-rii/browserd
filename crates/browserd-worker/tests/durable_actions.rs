@@ -355,6 +355,157 @@ fn submit(
 }
 
 #[test]
+fn evidence_reads_can_pass_a_blocked_mutation_without_releasing_reconciliation() {
+    let (worker, peer, driver, _sandbox, _journal_root) = worker(128, 8);
+    let session = create_session(&worker, &peer);
+    let enqueue = |key: &str, payload: &[u8], kind, tick| {
+        worker.submit_action(
+            &peer,
+            session.requester.clone(),
+            &session.session_id,
+            &session.fence,
+            key,
+            [1; 32],
+            kind,
+            None,
+            Some(session.primary_page_id.clone()),
+            payload.to_vec(),
+            None,
+            SessionTime::new(tick),
+        )
+    };
+    let poll = |tick| {
+        worker.run_next_action(
+            &peer,
+            &session.session_id,
+            &session.fence,
+            SessionTime::new(tick),
+        )
+    };
+    let execution = || {
+        worker
+            .get_session(&peer, &session.session_id, &session.fence)
+            .expect("live session")
+            .execution
+    };
+
+    let original = enqueue("original", b"navigate", ActionKind::Mutating, 1).expect("original");
+    let pending = enqueue("pending", b"click", ActionKind::Mutating, 1).expect("pending mutation");
+    driver
+        .results
+        .lock()
+        .expect("results")
+        .push_back(ActionExecutionResult::OutcomeUnknown);
+    assert_eq!(
+        poll(2)
+            .expect("dispatch original")
+            .expect("unknown action")
+            .action_id,
+        original
+    );
+    let barrier = SessionExecution::ReconciliationRequired(original.clone());
+    assert_eq!(execution(), barrier);
+    assert_eq!(poll(2), Err(WorkerError::InvalidActionTransition));
+    assert_eq!(
+        enqueue("new", b"click", ActionKind::Mutating, 2),
+        Err(WorkerError::InvalidActionTransition)
+    );
+    let reload = serde_json::to_vec(&browserd_worker::WorkerActionCommand::Reload).expect("reload");
+    assert_eq!(
+        enqueue("misclassified", &reload, ActionKind::ReadOnly, 2),
+        Err(WorkerError::InvalidActionTransition)
+    );
+    assert_eq!(
+        enqueue("opaque", b"opaque", ActionKind::ReadOnly, 2),
+        Err(WorkerError::InvalidActionTransition)
+    );
+
+    let title = serde_json::to_vec(&browserd_worker::WorkerActionCommand::GetTitle).expect("title");
+    let read = ActionId::new();
+    let submit_title = || {
+        worker.submit_and_run_action_with_identity(
+            &peer,
+            session.requester.clone(),
+            &session.session_id,
+            &session.fence,
+            read.clone(),
+            browserd_actions::ActionSequence::new(3),
+            "title",
+            [1; 32],
+            ActionKind::ReadOnly,
+            None,
+            Some(session.primary_page_id.clone()),
+            title.clone(),
+            None,
+            Duration::from_secs(1),
+            SessionTime::new(3),
+        )
+    };
+    assert_eq!(submit_title().expect("RPC returns the read receipt"), read);
+    assert_eq!(submit_title().expect("idempotent read"), read);
+    assert_eq!(execution(), barrier);
+    let snap =
+        serde_json::to_vec(&browserd_worker::WorkerActionCommand::Snapshot).expect("snapshot");
+    let snapshot = enqueue("snapshot", &snap, ActionKind::ReadOnly, 4).expect("snapshot read");
+    driver
+        .results
+        .lock()
+        .expect("results")
+        .push_back(ActionExecutionResult::OutcomeUnknown);
+    let unknown_read = poll(4)
+        .expect("dispatch snapshot")
+        .expect("unknown snapshot");
+    assert_eq!(unknown_read.action_id, snapshot);
+    assert_eq!(
+        unknown_read.status,
+        browserd_worker::ActionStatus::OutcomeUnknown
+    );
+    assert_eq!(execution(), barrier);
+    worker
+        .resolve_action(
+            &peer,
+            &session.session_id,
+            &snapshot,
+            &session.fence,
+            browserd_actions::ResolutionKind::Abandoned,
+            session.requester.clone(),
+            "snapshot unavailable",
+            SessionTime::new(5),
+        )
+        .expect("annotate only the uncertain snapshot");
+    assert_eq!(execution(), barrier);
+    assert_eq!(poll(5), Err(WorkerError::InvalidActionTransition));
+    let resolved = worker
+        .resolve_action(
+            &peer,
+            &session.session_id,
+            &original,
+            &session.fence,
+            browserd_actions::ResolutionKind::Abandoned,
+            session.requester.clone(),
+            "evidence reviewed",
+            SessionTime::new(6),
+        )
+        .expect("explicitly resolve the original mutation");
+    assert_eq!(
+        resolved.status,
+        browserd_worker::ActionStatus::OutcomeUnknown
+    );
+    assert_eq!(execution(), SessionExecution::Idle);
+    assert_eq!(
+        poll(7)
+            .expect("dispatch mutation")
+            .expect("queued mutation can now run")
+            .action_id,
+        pending
+    );
+    assert_eq!(
+        *driver.payloads.lock().expect("payloads"),
+        vec![b"navigate".to_vec(), title, snap, b"click".to_vec()]
+    );
+}
+
+#[test]
 fn session_journal_exists_before_sandbox_provisioning() {
     let (worker, peer, _driver, sandbox, _journal_root) = worker(64, 8);
 
