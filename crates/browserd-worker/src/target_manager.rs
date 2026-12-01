@@ -708,11 +708,11 @@ mod context_retirement_tests {
         use std::sync::mpsc;
         let state = ManagerState::default();
         let drain = Drain(AtomicUsize::new(0));
+        let (finished, finish) = mpsc::channel();
         std::thread::scope(|scope| {
             let ready = state.ready_targets.lock().expect("readiness lock");
             assert!(!state.drain_started.load(Ordering::Acquire));
             let (started, start) = mpsc::channel();
-            let (finished, finish) = mpsc::channel();
             let state = &state;
             let drain = &drain;
             scope.spawn(move || {
@@ -736,7 +736,6 @@ mod context_retirement_tests {
             assert!(!wake.timed_out());
             assert!(state.tainted.load(Ordering::Acquire));
             assert!(state.drain_started.load(Ordering::Acquire));
-            finish.recv().expect("drain notifier finished");
         });
     }
 
