@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sessionPage } from "../session-page.mjs";
 
-function session() {
+function session({ onPageState, onActive } = {}) {
   const target = { type: "page", url: "about:blank", sessions: new Set(["attached"]), loaderId: "initial",
     frameId: "frame", viewportWidth: 1024, viewportHeight: 768,
     frames: new Map(), navigationHistoryIndex: 0, nextNavigationHistoryId: 2, navigateGeneration: 0 };
@@ -11,7 +11,11 @@ function session() {
   let active = true;
   const calls = [];
   const view = () => { const generation = target.navigateGeneration; return { isLive: () => true, pin: () => ({
-    isLive: () => target.navigateGeneration === generation, call: { getPageState: async () => ({ href: target.url, title: "Example" }) },
+    isLive: () => target.navigateGeneration === generation, call: { getPageState: async () => {
+      const state = { href: target.url, title: "Example" };
+      onPageState?.();
+      return state;
+    } },
   }) }; };
   const run = sessionPage(view, async (_, request) => {
     calls.push(request);
@@ -21,8 +25,8 @@ function session() {
     target.nextNavigationHistoryId++;
     target.frames.set("frame", { loaderId, lifecycle: "load" });
     return { loaderId, frameId: "frame" };
-  }, () => scope, async () => active);
-  return { calls, target, revoke: () => { active = false; },
+  }, () => scope, async () => { onActive?.(); return active; });
+  return { calls, target, browser: ctx.browser, revoke: () => { active = false; },
     call: (method, params, sessionId = "attached") => run(ctx, { method: "Kitesurf." + method + "BrowserdPage",
       id: 1, sessionId, params: { targetId: "target", ...params } }) };
 }
@@ -46,6 +50,43 @@ test("approved session navigates from blank, repins real documents, and fences r
   revoke();
   await assert.rejects(call("inspect"));
   assert.equal(calls.length, 2);
+});
+
+test("an in-flight same-URL reload cannot bind the old document to the new loader", async () => {
+  const { call, target } = session();
+  const blank = (await call("inspect")).result;
+  await call("navigate", { token: blank.token, url: "https://example.com/article" });
+  const first = (await call("inspect")).result;
+
+  // The pinned engine assigns these before its fetch retires the old PageScript.
+  target.pendingNavAbort = new AbortController();
+  target.loaderId = "reload";
+  await assert.rejects(call("inspect"));
+  await assert.rejects(call("read", { token: first.token, field: "title" }));
+
+  target.navigateGeneration++;
+  target.pendingNavAbort = null;
+  const next = (await call("inspect")).result;
+  assert.equal(next.url, first.url);
+  assert.notEqual(next.token, first.token);
+  assert.equal(next.epoch, first.epoch + 1);
+  assert.equal((await call("read", { token: next.token, field: "title" })).result.title, "Example");
+});
+
+test("a read is discarded if the connection starts closing before its reply", async () => {
+  let closing = false;
+  const { call, browser } = session({ onPageState: () => { if (closing) browser.wsClosing = true; } });
+  const pin = (await call("inspect")).result;
+  closing = true;
+  await assert.rejects(call("read", { token: pin.token, field: "title" }));
+  await assert.rejects(call("inspect"));
+});
+
+test("navigation cannot report success after its connection closes during the final lease check", async () => {
+  const { call, calls, browser } = session({ onActive: () => { if (calls.length) browser.wsClosing = true; } });
+  const pin = (await call("inspect")).result;
+  await assert.rejects(call("navigate", { token: pin.token, url: "https://example.com/article" }));
+  assert.equal(calls.length, 1);
 });
 
 test("only connected nodes from this document can yield stamped element handles", async () => {
