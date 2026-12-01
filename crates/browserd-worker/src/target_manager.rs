@@ -175,7 +175,7 @@ impl TargetReadiness {
             .lock()
             .map_err(|_| ShardRuntimeError::Unavailable)?;
         loop {
-            if self.state.tainted.load(Ordering::Acquire) {
+            if self.state.drain_started.load(Ordering::Acquire) {
                 return Err(ShardRuntimeError::OutcomeUncertain);
             }
             if ready_targets.contains(target_id) {
@@ -333,8 +333,12 @@ where
     }
 
     async fn terminate(&self, fence: &ShardFence) -> Result<(), ShardRuntimeError> {
-        let target_result = self.targets.shutdown().await;
+        // Disposing a live context can emit targetDestroyed before the CDP reply.
+        // Keep the event pump alive to retire those targets during local cleanup.
+        let _stop_pump_on_drop = self.targets.pump.cancellation.clone().drop_guard();
+        begin_drain(&self.targets.state, &*self.targets.drain);
         let runtime_result = self.inner.terminate(fence).await;
+        let target_result = self.targets.shutdown().await;
         target_result.and(runtime_result)
     }
 
@@ -412,7 +416,7 @@ where
             .bootstrap_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
-            || self.state.tainted.load(Ordering::Acquire)
+            || self.state.drain_started.load(Ordering::Acquire)
         {
             return Err(ShardRuntimeError::Rejected);
         }
@@ -430,12 +434,15 @@ where
             .iter()
             .chain(snapshot.catch_up_targets.iter())
         {
+            if self.state.drain_started.load(Ordering::Acquire) {
+                return Err(ShardRuntimeError::OutcomeUncertain);
+            }
             if self.bootstrap_target(target.clone()).await.is_err() {
                 self.taint_and_drain();
                 return Err(ShardRuntimeError::OutcomeUncertain);
             }
         }
-        if self.state.tainted.load(Ordering::Acquire) {
+        if self.state.drain_started.load(Ordering::Acquire) {
             return Err(ShardRuntimeError::OutcomeUncertain);
         }
         let receiver = self
@@ -517,17 +524,25 @@ where
                     TargetManagerEvent::Attached(target) => {
                         let target_id = target.target_id().to_owned();
                         let target_backend = backend.clone();
+                        let target_state = state.clone();
                         let mut callback = tokio::task::spawn_blocking(move || {
                             target_backend
                                 .lock()
                                 .map_err(|_| ())
                                 .and_then(|mut backend| {
+                                    // A late attach stays paused until its context is disposed.
+                                    if target_state.drain_started.load(Ordering::Acquire) {
+                                        return Ok(false);
+                                    }
                                     TargetBootstrapBarrier::new()
                                         .bootstrap_with_disposition(&target, &mut *backend)
+                                        .map(|disposition| {
+                                            disposition == BootstrapDisposition::Completed
+                                        })
                                         .map_err(|_| ())
                                 })
                         });
-                        let result = tokio::select! {
+                        let became_ready = tokio::select! {
                             biased;
                             () = cancellation.cancelled() => {
                                 let _ = callback.await;
@@ -537,11 +552,7 @@ where
                                 result.map_err(|_| ()).and_then(|result| result)
                             }
                         };
-                        if matches!(
-                            result,
-                            Ok(BootstrapDisposition::OwnedClosing
-                                | BootstrapDisposition::OwnedRetired)
-                        ) {
+                        if became_ready == Ok(false) {
                             let inserted = state
                                 .closing_targets
                                 .lock()
@@ -554,7 +565,7 @@ where
                                 state.target_changed.notify_all();
                                 continue;
                             }
-                        } else if result == Ok(BootstrapDisposition::Completed) {
+                        } else if became_ready == Ok(true) {
                             let inserted = state
                                 .ready_targets
                                 .lock()
@@ -627,7 +638,8 @@ where
 
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.state.ready.load(Ordering::Acquire) && !self.is_tainted()
+        self.state.ready.load(Ordering::Acquire)
+            && !self.state.drain_started.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -672,10 +684,14 @@ where
 fn taint_and_drain<D: TargetManagerDrain>(state: &ManagerState, drain: &D) {
     state.ready.store(false, Ordering::Release);
     state.tainted.store(true, Ordering::Release);
-    state.target_changed.notify_all();
+    begin_drain(state, drain);
+}
+
+fn begin_drain<D: TargetManagerDrain>(state: &ManagerState, drain: &D) {
     if !state.drain_started.swap(true, Ordering::AcqRel) {
         drain.begin_drain();
     }
+    state.target_changed.notify_all();
 }
 
 #[cfg(test)]
