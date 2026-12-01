@@ -97,7 +97,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 .get(action_id)
                 .ok_or(ApprovedActionError::DispatchRevoked)?;
             if snapshot.lifecycle != SessionLifecycle::Ready
-                || snapshot.execution != SessionExecution::Running(action_id.clone())
+                || session.machine.running_action_id() != Some(action_id)
                 || !session.occupies_capacity
                 || session.durability_degraded
                 || session.tenant_id != observed.tenant_id
@@ -463,6 +463,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         session_id: &SessionId,
         fence: &OwnershipFence,
         executor: &SessionExecutor,
+        id: &ActionId,
     ) -> Result<(), WorkerError> {
         let Some(policy) = &self.action_approval_policy else {
             return Ok(());
@@ -483,9 +484,9 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 .lock()
                 .map_err(|_| WorkerError::StateUnavailable)?;
             validate_fence(&session, fence)?;
-            let Some(id) = session.action_queue.front() else {
+            if !session.action_queue.contains(id) {
                 return Ok(());
-            };
+            }
             let action = session.actions.get(id).ok_or(WorkerError::ActionNotFound)?;
             if action.policy_admission.is_some()
                 || action.policy_failure.is_some()
@@ -709,7 +710,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             .map_err(|_| WorkerError::StateUnavailable)?;
         validate_fence(&session, fence)?;
         if session.machine.lifecycle() != SessionLifecycle::Ready
-            || session.action_queue.front() != Some(&id)
+            || !session.action_queue.contains(&id)
             || !session
                 .actions
                 .get(&id)

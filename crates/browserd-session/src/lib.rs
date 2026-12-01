@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use browserd_core::SessionCommand;
+
 pub use browserd_core::{
     ActionId, LeaseId as ReconnectToken, PlacementFence, PlacementState, SessionExecution,
     SessionExecutionEvent, SessionId, SessionLifecycle, WorkerId,
@@ -346,6 +348,8 @@ pub struct SessionMachine {
     creation_started: bool,
     placement: PlacementState,
     execution: SessionExecution,
+    // A read may run while the mutation named by execution still needs reconciliation.
+    running_read: Option<ActionId>,
     control: SessionControl,
     lease_expires_at: Option<SessionTime>,
     session_expires_at: Option<SessionTime>,
@@ -377,6 +381,7 @@ impl SessionMachine {
                 creation_started: false,
                 placement: PlacementState::Reserved,
                 execution: SessionExecution::Idle,
+                running_read: None,
                 control: SessionControl::Agent,
                 lease_expires_at,
                 session_expires_at: None,
@@ -773,6 +778,34 @@ impl SessionMachine {
         action_id: ActionId,
         now: SessionTime,
     ) -> Result<(), SessionError> {
+        self.start_action(fence, action_id, now, SessionCommand::MutatingAction)
+    }
+
+    /// Run an observation without taking ownership of an unresolved mutation.
+    pub fn begin_read_action(
+        &mut self,
+        fence: &OwnershipFence,
+        action_id: ActionId,
+        now: SessionTime,
+    ) -> Result<(), SessionError> {
+        self.start_action(fence, action_id, now, SessionCommand::Read)
+    }
+
+    #[must_use]
+    pub fn running_action_id(&self) -> Option<&ActionId> {
+        match &self.execution {
+            SessionExecution::Running(id) => Some(id),
+            _ => self.running_read.as_ref(),
+        }
+    }
+
+    fn start_action(
+        &mut self,
+        fence: &OwnershipFence,
+        action_id: ActionId,
+        now: SessionTime,
+        command: SessionCommand,
+    ) -> Result<(), SessionError> {
         self.validate_fence(fence)?;
         if self.lifecycle != SessionLifecycle::Ready {
             return Err(SessionError::InvalidTransition {
@@ -783,14 +816,20 @@ impl SessionMachine {
         if self.control == SessionControl::Human {
             return Err(SessionError::HumanControlActive);
         }
-        let execution = self
-            .execution
-            .clone()
-            .transition(SessionExecutionEvent::ActionAccepted(action_id))
-            .map_err(|_| SessionError::ActionAlreadyRunning)?;
+        if self.running_action_id().is_some()
+            || !self.execution.allows(command)
+            || matches!(&self.execution, SessionExecution::PendingApproval(_))
+            || matches!(&self.execution, SessionExecution::ReconciliationRequired(id) if id == &action_id)
+        {
+            return Err(SessionError::ActionAlreadyRunning);
+        }
         self.validate_active_deadlines(now)?;
         self.observe_time(now)?;
-        self.execution = execution;
+        if command == SessionCommand::Read {
+            self.running_read = Some(action_id);
+        } else {
+            self.execution = SessionExecution::Running(action_id);
+        }
         Ok(())
     }
 
@@ -806,6 +845,11 @@ impl SessionMachine {
                 from: self.lifecycle,
                 operation: SessionOperation::FinishAction,
             });
+        }
+        if self.running_read.as_ref() == Some(action_id) {
+            self.observe_time(now)?;
+            self.running_read = None;
+            return Ok(());
         }
         if !matches!(self.execution, SessionExecution::Running(_)) {
             return Err(SessionError::ActionNotRunning);
@@ -833,6 +877,10 @@ impl SessionMachine {
                 operation: SessionOperation::MarkActionOutcomeUnknown,
             });
         }
+        if self.running_read.as_ref() == Some(action_id) {
+            self.validate_active_deadlines(now)?;
+            return self.finish_action(fence, action_id, now);
+        }
         let execution = self
             .execution
             .clone()
@@ -850,6 +898,38 @@ impl SessionMachine {
         action_id: &ActionId,
         now: SessionTime,
     ) -> Result<(), SessionError> {
+        self.validate_resolution(fence, now)?;
+        let execution = self
+            .execution
+            .clone()
+            .transition(SessionExecutionEvent::Resolve(action_id.clone()))
+            .map_err(|_| SessionError::ActionIdentityMismatch)?;
+        self.observe_time(now)?;
+        self.execution = execution;
+        Ok(())
+    }
+
+    /// The action ledger owns the annotation for an uncertain read. Other actions keep
+    /// their execution and reconciliation state while the annotation is recorded.
+    pub fn resolve_read_action(
+        &mut self,
+        fence: &OwnershipFence,
+        action_id: &ActionId,
+        now: SessionTime,
+    ) -> Result<(), SessionError> {
+        if matches!(&self.execution, SessionExecution::ReconciliationRequired(id) if id == action_id)
+        {
+            return self.resolve_action(fence, action_id, now);
+        }
+        self.validate_resolution(fence, now)?;
+        self.observe_time(now)
+    }
+
+    fn validate_resolution(
+        &self,
+        fence: &OwnershipFence,
+        now: SessionTime,
+    ) -> Result<(), SessionError> {
         self.validate_fence(fence)?;
         if self.lifecycle != SessionLifecycle::Ready {
             return Err(SessionError::InvalidTransition {
@@ -857,15 +937,7 @@ impl SessionMachine {
                 operation: SessionOperation::ResolveAction,
             });
         }
-        let execution = self
-            .execution
-            .clone()
-            .transition(SessionExecutionEvent::Resolve(action_id.clone()))
-            .map_err(|_| SessionError::ActionIdentityMismatch)?;
-        self.validate_active_deadlines(now)?;
-        self.observe_time(now)?;
-        self.execution = execution;
-        Ok(())
+        self.validate_active_deadlines(now)
     }
 
     pub fn acquire_human_control(
@@ -880,7 +952,7 @@ impl SessionMachine {
                 operation: SessionOperation::AcquireHumanControl,
             });
         }
-        if self.execution != SessionExecution::Idle {
+        if self.execution != SessionExecution::Idle || self.running_read.is_some() {
             return Err(SessionError::ExecutionNotIdle);
         }
         if self.control == SessionControl::Human {
@@ -1058,7 +1130,10 @@ impl SessionMachine {
         SessionSnapshot {
             lifecycle: self.lifecycle,
             placement: self.placement,
-            execution: self.execution.clone(),
+            execution: match (&self.execution, &self.running_read) {
+                (SessionExecution::Idle, Some(read)) => SessionExecution::Running(read.clone()),
+                _ => self.execution.clone(),
+            },
             control: self.control,
             owner_fence: self.owner_fence.clone(),
             lease_expires_at: self.lease_expires_at,
@@ -1123,6 +1198,7 @@ impl SessionMachine {
     }
 
     fn reconcile_execution_for_shutdown(&mut self) -> Result<(), SessionError> {
+        self.running_read = None;
         if let SessionExecution::Running(action_id) = self.execution.clone() {
             self.execution = self
                 .execution

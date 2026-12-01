@@ -1748,6 +1748,7 @@ impl ActionApprovalRequirement {
 }
 
 struct ActionRecord {
+    evidence_read: bool,
     snapshot: WorkerActionSnapshot,
     requester_principal_id: PrincipalId,
     page_id: Option<PageId>,
@@ -3488,6 +3489,18 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 Err(WorkerError::IdempotencyConflict)
             };
         }
+        let command = serde_json::from_slice::<WorkerActionCommand>(&payload).ok();
+        let evidence_read = kind == ActionKind::ReadOnly
+            && command.as_ref().is_some_and(|cmd| {
+                cmd.is_valid() && cmd.kind() == kind && cmd.required_feature() == feature
+            });
+        if matches!(
+            session.machine.snapshot().execution,
+            SessionExecution::ReconciliationRequired(_)
+        ) && !evidence_read
+        {
+            return Err(WorkerError::InvalidActionTransition);
+        }
         if session.action_queue.len() >= self.config.action_queue_capacity {
             return Err(WorkerError::QueueFull);
         }
@@ -3562,16 +3575,11 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             ActionRequestHash::new(durable_request_hash),
             kind,
         )
-        .with_result_budget(
-            if matches!(
-                serde_json::from_slice::<WorkerActionCommand>(&payload),
-                Ok(WorkerActionCommand::Snapshot)
-            ) {
-                browserd_actions::ActionResultBudget::Snapshot
-            } else {
-                browserd_actions::ActionResultBudget::Standard
-            },
-        );
+        .with_result_budget(if matches!(command, Some(WorkerActionCommand::Snapshot)) {
+            browserd_actions::ActionResultBudget::Snapshot
+        } else {
+            browserd_actions::ActionResultBudget::Standard
+        });
         let acceptance = match action_identity {
             Some((action_id, action_sequence)) => session.action_ledger.accept_with_identity(
                 ledger_fence,
@@ -3638,6 +3646,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 session.actions.insert(
                     action_id.clone(),
                     ActionRecord {
+                        evidence_read,
                         snapshot: WorkerActionSnapshot {
                             action_id,
                             action_sequence,
@@ -3695,6 +3704,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         session.actions.insert(
             action_id.clone(),
             ActionRecord {
+                evidence_read,
                 snapshot: WorkerActionSnapshot {
                     action_id: action_id.clone(),
                     action_sequence,
@@ -3819,7 +3829,31 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         now: SessionTime,
         executor: &Arc<SessionExecutor>,
     ) -> Result<Option<WorkerActionSnapshot>, WorkerError> {
-        self.prepare_action_policy(session_id, fence, executor)?;
+        // A queued mutation keeps its place until its predecessor is reconciled. An
+        // evidence read may pass it, and policy inspection stays tied to that exact ID.
+        let action_id = {
+            let session = executor
+                .state
+                .lock()
+                .map_err(|_| WorkerError::StateUnavailable)?;
+            validate_fence(&session, fence)?;
+            let next = if matches!(
+                session.machine.snapshot().execution,
+                SessionExecution::ReconciliationRequired(_)
+            ) {
+                session.action_queue.iter().find(|id| {
+                    session
+                        .actions
+                        .get(*id)
+                        .is_some_and(|action| action.evidence_read)
+                })
+            } else {
+                session.action_queue.front()
+            };
+            let Some(id) = next else { return Ok(None) };
+            id.clone()
+        };
+        self.prepare_action_policy(session_id, fence, executor, &action_id)?;
         let (
             action_id,
             page_id,
@@ -3838,7 +3872,8 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 .lock()
                 .map_err(|_| WorkerError::StateUnavailable)?;
             validate_fence(&session, fence)?;
-            let Some(action_id) = session.action_queue.front().cloned() else {
+            let Some(queue_index) = session.action_queue.iter().position(|id| id == &action_id)
+            else {
                 return Ok(None);
             };
             if session
@@ -3856,6 +3891,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 approval_id,
                 requester_principal_id,
                 action_feature,
+                evidence_read,
             ) = session
                 .actions
                 .get(&action_id)
@@ -3868,6 +3904,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                         action.approval_id.clone(),
                         action.requester_principal_id.clone(),
                         action.snapshot.feature,
+                        action.evidence_read,
                     )
                 })
                 .ok_or(WorkerError::InvalidActionTransition)?;
@@ -3895,7 +3932,11 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 .transpose()?;
             let dispatch_now = now.max(session.machine.last_observed_at());
             transition_session_machine(&mut session, |machine| {
-                machine.begin_action(fence, action_id.clone(), dispatch_now)
+                if evidence_read {
+                    machine.begin_read_action(fence, action_id.clone(), dispatch_now)
+                } else {
+                    machine.begin_action(fence, action_id.clone(), dispatch_now)
+                }
             })?;
             let permit = match session
                 .action_ledger
@@ -3915,7 +3956,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                     return Err(map_action_ledger_error(error));
                 }
             };
-            if session.action_queue.pop_front().as_ref() != Some(&action_id) {
+            if session.action_queue.remove(queue_index).as_ref() != Some(&action_id) {
                 return Err(WorkerError::StateUnavailable);
             }
             let action = session
@@ -4123,8 +4164,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                                         .map_err(|_| WorkerError::StateUnavailable)?;
                                     validate_fence(&session, fence)?;
                                     if session.machine.lifecycle() != SessionLifecycle::Ready
-                                        || session.machine.snapshot().execution
-                                            != SessionExecution::Running(action_id.clone())
+                                        || session.machine.running_action_id() != Some(&action_id)
                                     {
                                         return Err(WorkerError::InvalidActionTransition);
                                     }
@@ -4180,8 +4220,8 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                                             .any(|deadline| authorization_now >= deadline);
                                             if snapshot.owner_fence != *fence
                                                 || snapshot.lifecycle != SessionLifecycle::Ready
-                                                || snapshot.execution
-                                                    != SessionExecution::Running(action_id.clone())
+                                                || session.machine.running_action_id()
+                                                    != Some(&action_id)
                                                 || !session.occupies_capacity
                                                 || deadline_elapsed
                                             {
@@ -4793,9 +4833,12 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         }
         let annotation = ResolutionAnnotation::new(resolution, resolved_by, now.get(), basis);
         let mut next_machine = session.machine.clone();
-        next_machine
-            .resolve_action(fence, action_id, now)
-            .map_err(map_session_error)?;
+        if action.evidence_read {
+            next_machine.resolve_read_action(fence, action_id, now)
+        } else {
+            next_machine.resolve_action(fence, action_id, now)
+        }
+        .map_err(map_session_error)?;
         let durable_resolution = session
             .action_ledger
             .resolve(
@@ -4921,8 +4964,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 .map_err(|_| WorkerError::StateUnavailable)?;
             validate_fence(&session, fence)?;
             if session.machine.snapshot().lifecycle != SessionLifecycle::Ready
-                || session.machine.snapshot().execution
-                    != SessionExecution::Running(action_id.clone())
+                || session.machine.running_action_id() != Some(action_id)
                 || session
                     .actions
                     .get(action_id)
@@ -6200,7 +6242,7 @@ fn terminalize_stopped_approved_dispatch(
     now: SessionTime,
     terminalization_hook: &(dyn Fn() -> Result<(), WorkerError> + Send + Sync),
 ) -> Result<(), WorkerError> {
-    let SessionExecution::Running(action_id) = session.machine.snapshot().execution else {
+    let Some(action_id) = session.machine.running_action_id().cloned() else {
         return Ok(());
     };
     let Some(permit) = session.actions.get(&action_id).and_then(|action| {

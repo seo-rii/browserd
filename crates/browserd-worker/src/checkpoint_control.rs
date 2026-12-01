@@ -153,7 +153,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 let snapshot = session.machine.snapshot();
                 if session.machine.session_id() != session_id
                     || session.machine.lifecycle() != SessionLifecycle::Ready
-                    || snapshot.execution != SessionExecution::Running(action_id.clone())
+                    || session.machine.running_action_id() != Some(action_id)
                     || !session.occupies_capacity
                     || session.durability_degraded
                     || snapshot.lease_expires_at.is_none_or(|expiry| now >= expiry)
