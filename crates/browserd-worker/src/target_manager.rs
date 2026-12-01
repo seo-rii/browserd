@@ -97,6 +97,7 @@ impl<D: TargetManagerDrain> TargetManagerIngress<D> {
     }
 }
 
+#[derive(Default)]
 struct ManagerState {
     bootstrap_started: AtomicBool,
     ready: AtomicBool,
@@ -394,15 +395,7 @@ where
             backend: Arc::new(Mutex::new(backend)),
             receiver: Mutex::new(Some(receiver)),
             drain,
-            state: Arc::new(ManagerState {
-                bootstrap_started: AtomicBool::new(false),
-                ready: AtomicBool::new(false),
-                tainted: AtomicBool::new(false),
-                drain_started: AtomicBool::new(false),
-                ready_targets: Mutex::new(BTreeSet::new()),
-                closing_targets: Mutex::new(BTreeSet::new()),
-                target_changed: Condvar::new(),
-            }),
+            state: Arc::new(ManagerState::default()),
             pump: EventPumpControl {
                 cancellation: CancellationToken::new(),
                 lifecycle: tokio::sync::Mutex::new(EventPumpLifecycle::NotStarted),
@@ -651,7 +644,8 @@ where
     pub fn ready_target_count(&self) -> usize {
         match self.state.ready_targets.lock() {
             Ok(ready_targets) => ready_targets.len(),
-            Err(_) => {
+            Err(poisoned) => {
+                drop(poisoned);
                 self.taint_and_drain();
                 0
             }
@@ -662,7 +656,8 @@ where
     pub fn has_ready_target(&self, target_id: &str) -> bool {
         match self.state.ready_targets.lock() {
             Ok(ready_targets) => ready_targets.contains(target_id),
-            Err(_) => {
+            Err(poisoned) => {
+                drop(poisoned);
                 self.taint_and_drain();
                 false
             }
@@ -691,6 +686,12 @@ fn begin_drain<D: TargetManagerDrain>(state: &ManagerState, drain: &D) {
     if !state.drain_started.swap(true, Ordering::AcqRel) {
         drain.begin_drain();
     }
+    // A waiter checks drain or taint while holding ready_targets. Synchronize with
+    // its unlock-and-park even when the set itself did not change.
+    let _ready = state
+        .ready_targets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.target_changed.notify_all();
 }
 
@@ -701,6 +702,42 @@ mod context_retirement_tests {
     use browserd_core::{LaunchGeneration, OwnerFence, ShardId, WorkerEpoch, WorkerId};
     use browserd_targets::{BootstrapStage, ShardTaintReason, TargetKind};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn drain_cannot_notify_between_checking_readiness_and_parking() {
+        use std::sync::mpsc;
+        let state = ManagerState::default();
+        let drain = Drain(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let ready = state.ready_targets.lock().expect("readiness lock");
+            assert!(!state.drain_started.load(Ordering::Acquire));
+            let (started, start) = mpsc::channel();
+            let (finished, finish) = mpsc::channel();
+            let state = &state;
+            let drain = &drain;
+            scope.spawn(move || {
+                started.send(()).expect("waiter");
+                taint_and_drain(state, drain);
+                finished.send(()).expect("waiter");
+            });
+            start.recv().expect("notifier started");
+            // Keep the readiness lock across the same check-to-park window as a target waiter.
+            assert!(
+                matches!(
+                    finish.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "drain finished notifying before the readiness waiter parked"
+            );
+            let (_ready, wake) = state
+                .target_changed
+                .wait_timeout(ready, Duration::from_secs(5))
+                .expect("readiness wait");
+            assert!(!wake.timed_out());
+            assert!(state.tainted.load(Ordering::Acquire));
+            assert!(state.drain_started.load(Ordering::Acquire));
+        });
+    }
 
     struct Drain(AtomicUsize);
     impl TargetManagerDrain for Drain {
