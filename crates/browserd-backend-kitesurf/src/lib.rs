@@ -534,7 +534,8 @@ impl KitesurfPage {
         let mut params = json!({"format":options.format, "fromSurface":true,
             "captureBeyondViewport":options.full_page, "browserdDocumentGeneration":guard.epoch - 1});
         if let Some(quality) = options.quality {
-            params["quality"] = json!(quality);
+            // Kitesurf maps zero to its default of 80. Its JPEG encoder's lowest quality is 1.
+            params["quality"] = json!(quality.max(1));
         }
         let (mut width, mut height) = if options.full_page {
             self.full_page_dimensions().await?
