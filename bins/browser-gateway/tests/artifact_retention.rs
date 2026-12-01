@@ -1098,7 +1098,7 @@ fn retained_stream_scope_and_sequence_are_checked_before_reading_or_closing() {
 }
 
 #[test]
-fn retained_download_tokens_bind_whole_receipt_and_stream_checksum() {
+fn retained_download_token_binds_the_whole_receipt() {
     let f = Fixture::new();
     let id = f.artifacts[0].0.key().artifact_id();
     let token = f.download_token(id);
@@ -1112,7 +1112,13 @@ fn retained_download_tokens_bind_whole_receipt_and_stream_checksum() {
             "changed display filename invalidates token receipt"
         );
     });
-    f.client.fault.store(0, Ordering::SeqCst);
+    f.assert_browser_unused();
+}
+
+#[test]
+fn retained_download_rejects_corrupted_content_and_consumes_its_token() {
+    let f = Fixture::new();
+    let id = f.artifacts[0].0.key().artifact_id();
     let token = f.download_token(id);
     f.client.fault.store(9, Ordering::SeqCst);
     f.runtime.block_on(async {
