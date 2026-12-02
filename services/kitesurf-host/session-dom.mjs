@@ -41,7 +41,9 @@ async function snapshot(pin, live, buildTree) {
         (ax.frameId && ax.frameId !== pin.target.frameId) || !ax.role?.value) continue;
     total++;
     if (nodes.length === 3000) continue;
-    const states = (ax.properties ?? []).filter(p => p.value?.value === true && typeof p.name === "string")
+    const states = (ax.properties ?? [])
+      .filter(({ name, value }) => typeof name === "string" && (value?.value === true ||
+        (value?.type === "tristate" && value.value === "true")))
       .map(p => bounded(p.name, 256));
     const fields = { role: bounded(ax.role.value, 4096), name: bounded(ax.name?.value, 4096), states };
     // Every returned node includes these fields in the 4 MiB public snapshot budget.
