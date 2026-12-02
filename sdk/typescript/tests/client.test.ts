@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -438,6 +438,81 @@ test("polls operations to a terminal state and resumes event cursor", async () =
   for await (const event of eventClient.resumeEvents({ cursor: "cur-1", intervalMs: 0, maxPolls: 2 })) received.push(event.event_id);
   assert.deepEqual(received, ["ev-1", "ev-2"]);
   assert.equal(new URL(events.calls[1]!.url).searchParams.get("cursor"), "cur-2");
+});
+
+test("cancelling a pending poll aborts its fetch without another request", async () => {
+  for (const kind of ["operation", "action", "events"]) {
+    const controller = new AbortController();
+    let calls = 0;
+    let notify!: (signal: RequestInit["signal"]) => void;
+    const started = new Promise<RequestInit["signal"]>(resolve => { notify = resolve; });
+    const client = new BrowserdClient({
+      baseUrl: "https://api.example",
+      fetch: async (_url, init) => {
+        calls++;
+        notify(init?.signal);
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      },
+    });
+    const options = { signal: controller.signal };
+    const result = kind === "events" ? client.resumeEvents(options).next()
+      : kind === "operation" ? client.waitForOperation("op", options)
+      : client.waitForAction("s", "a", options);
+    assert.equal(await started, controller.signal);
+    const reason = new Error("caller stopped polling");
+    controller.abort(reason);
+    if (kind === "events") assert.deepEqual(await result, { done: true, value: undefined });
+    else await assert.rejects(result, error => error === reason);
+    assert.equal(calls, 1);
+  }
+});
+
+test("cancellation interrupts both the poll interval and read retry backoff", async () => {
+  const replies = [
+    jsonResponse(200, wire("operation_queued")),
+    new Error("temporarily disconnected"),
+    jsonResponse(503, { error: { code: "worker_unavailable", message: "busy", retryable: true } }),
+  ];
+  for (const reply of replies) {
+    const controller = new AbortController();
+    const transport = scripted([reply]);
+    let notify!: () => void;
+    const started = new Promise<void>(resolve => { notify = resolve; });
+    let release!: () => void;
+    const client = new BrowserdClient({
+      baseUrl: "https://api.example", fetch: transport.fetch, maxRetries: 1,
+      sleep: () => new Promise(resolve => { release = resolve; notify(); }),
+    });
+    const result = client.waitForOperation("op", { signal: controller.signal });
+    await started;
+    const reason = new Error("stop waiting");
+    controller.abort(reason);
+    try {
+      const observed = await Promise.race([
+        result.catch(error => error), new Promise(resolve => setImmediate(() => resolve("pending"))),
+      ]);
+      assert.equal(observed, reason);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    } finally {
+      release();
+      await result.catch(() => {});
+    }
+    assert.equal(transport.calls.length, 1);
+  }
+});
+
+test("aborting event iteration discards the rest of a buffered page", async () => {
+  const controller = new AbortController();
+  const first = fixture.responses.event_page.data.events[0];
+  const transport = scripted([jsonResponse(200, wire("event_page", { events: [first, first] }))]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  const events = client.resumeEvents({ signal: controller.signal, maxPolls: 1 });
+  assert.equal((await events.next()).value?.event_id, first.event_id);
+  controller.abort();
+  assert.deepEqual(await events.next(), { done: true, value: undefined });
+  assert.equal(transport.calls.length, 1);
 });
 
 test("event resume surfaces retention gaps instead of silently skipping state", async () => {
