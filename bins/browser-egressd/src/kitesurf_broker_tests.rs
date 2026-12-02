@@ -663,7 +663,7 @@ async fn session_route_binds_worker_renewal_and_checks_native_destinations() -> 
     no_connections(&blocked).await;
     // Hold a real forward at its first I/O wait. The native route guard is still
     // owned while the worker asks if this session can release its reservation.
-    let grant = fixture.broker.entries().expect("entries")[&super::digest(id)]
+    let grant = fixture.broker.grants().expect("grants").issued[&super::digest(id)]
         .grant
         .clone();
     let mut pending = Box::pin(grant.forward(
@@ -710,4 +710,60 @@ async fn session_route_binds_worker_renewal_and_checks_native_destinations() -> 
         StatusCode::NO_CONTENT
     );
     Ok(())
+}
+
+#[test]
+fn ending_a_session_during_admission_cancels_its_pending_grant() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+            let fixture = BrokerFixture::start().await?;
+            let worker = "w".repeat(32);
+            let fence = runtime_fence();
+            let open = json!({"tenant_id":fixture.tenant,"egress_fence":fence,"instance_id":INSTANCE,
+                "lease_id":OWNER_LEASE,"connection_generation":17,"binding_digest_hex":"ab".repeat(32),
+                "profile":"public-web-default","ttl_millis":30_000});
+            let scope = json!({"egress_fence":fence,"instance_id":INSTANCE,"connection_generation":17});
+            let (unblock, gate) = tokio::sync::oneshot::channel::<()>();
+            let held = tokio::task::spawn_blocking(move || gate.blocking_recv());
+            let opening = fixture.post("sessions", &worker, &open);
+            tokio::pin!(opening);
+            // Reserve the broker slot while platform setup is queued on the blocking pool.
+            let slots = fixture.broker.slots.available_permits();
+            tokio::select! {
+                _ = &mut opening => anyhow::bail!("admission finished before setup"),
+                wait = tokio::time::timeout(Duration::from_secs(3), async {
+                    while fixture.broker.slots.available_permits() == slots {
+                        tokio::task::yield_now().await;
+                    }
+                }) => wait?,
+            }
+            assert_eq!(fixture.post("sessions", &worker, &open).await?.status(), StatusCode::CONFLICT);
+            let mut other = scope.clone();
+            other["connection_generation"] = json!(18);
+            let other_status = fixture.post("sessions/end", &worker, &other).await?.status();
+            let ending = fixture.post("sessions/end", &worker, &scope).await?.status();
+            assert_eq!(fixture.broker.slots.available_permits(), slots - 1);
+            unblock.send(()).expect("release platform setup");
+            held.await??;
+            let result = opening.await?.status();
+            assert_eq!(ending, StatusCode::ACCEPTED);
+            assert_eq!(other_status, StatusCode::CONFLICT);
+            assert_eq!(result, StatusCode::CONFLICT);
+            assert_eq!(fixture.broker.slots.available_permits(), slots);
+            assert_eq!(fixture.post("sessions/end", &worker, &scope).await?.status(), StatusCode::NO_CONTENT);
+            let prepare = PreparedRouteRequest::new(
+                fixture.active.daemon_epoch(), fixture.tenant.clone(), fence, [7; 32],
+                "public-web", Duration::from_secs(5),
+            )?;
+            // Query the native shard lifecycle through a repeat prepare on the same fence.
+            assert!(matches!(fixture.app.daemon.prepare(prepare),
+                Err(browser_egressd::DaemonControlError::Manager(
+                    browserd_egress::AttachmentManagerError::Route(browserd_egress::RouteError::ShardReleased)
+                ))
+            ));
+            Ok(())
+        })
 }
