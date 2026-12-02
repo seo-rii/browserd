@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { qualify } from "./test/qualify.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { access, copyFile, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { ENGINE_REVISION } from "./hooks.mjs";
 
 const [source, mode, output] = process.argv.slice(2);
@@ -17,9 +17,10 @@ if (!source || !(["serve", "qualify", "qualify-input"].includes(mode) && !output
 const checkout = await realpath(source);
 const git = (...args) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
 const diff = git("diff", "--full-index", "--no-color", "--no-ext-diff", "HEAD").replace(/^ $/gm, "");
-const [localePatch, rasterPatch, wheelPatch, navigationPatch, blankPatch] = await Promise.all(
-  ["session-locale.patch", "session-raster.patch", "session-wheel.patch", "session-navigation.patch", "session-blank.patch"].map(name =>
-  readFile(new URL(`../../scripts/kitesurf/${name}`, import.meta.url), "utf8")));
+const repo = new URL("../../", import.meta.url);
+const { session_bundle: sessionBundle } = JSON.parse(await readFile(new URL("scripts/kitesurf/runtime.json", repo), "utf8"));
+const patches = await Promise.all(sessionBundle.patches.map(path => readFile(new URL(path, repo), "utf8")));
+const [localePatch, rasterPatch, wheelPatch, navigationPatch] = patches;
 const byFile = patch => patch.trim().split(/(?=^diff --git )/m).map(section => section.trimEnd()).sort().join("\n");
 // The raster and navigation patches both edit page.ts. Compare the final blob id and
 // file mode for every changed path, including changes on the prepared checkout.
@@ -34,7 +35,7 @@ function patchedFiles(patch) {
 }
 const navigationSource = localePatch + rasterPatch + wheelPatch + navigationPatch;
 const actualFiles = patchedFiles(diff);
-const sessionSource = actualFiles !== null && actualFiles === patchedFiles(navigationSource + blankPatch);
+const sessionSource = actualFiles !== null && actualFiles === patchedFiles(patches.join(""));
 const fixtureSource = mode !== "bundle-session" &&
   (diff === "" || diff === localePatch.trim() || byFile(diff) === byFile(localePatch + rasterPatch) ||
    byFile(diff) === byFile(localePatch + rasterPatch + wheelPatch) ||
@@ -52,10 +53,9 @@ const destination = output ? await realpath(output) : undefined;
 const staging = await mkdtemp(join(engine, ".browserd-host-"));
 try {
   const session = mode === "bundle-session";
-  const files = ["hooks.mjs", "egress.mjs", "read-fixture.mjs", ...(session ? ["session.mjs", "session-page.mjs", "session-dom.mjs"] : ["index.mjs"])];
-  for (const file of files) {
-    await copyFile(join(import.meta.dirname, file), join(staging, file));
-  }
+  const files = session ? sessionBundle.modules.map(path => new URL(path, repo)) :
+    ["hooks.mjs", "egress.mjs", "read-fixture.mjs", "index.mjs"].map(name => new URL(name, import.meta.url));
+  for (const file of files) await copyFile(file, join(staging, basename(file.pathname)));
   if (!bundle) await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
   const inputCheck = mode === "qualify-input";
   if (inputCheck) await copyFile(join(import.meta.dirname, "test/input-host.mjs"), join(staging, "input-host.mjs"));

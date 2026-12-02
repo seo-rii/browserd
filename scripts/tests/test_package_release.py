@@ -258,23 +258,29 @@ class PackageTests(unittest.TestCase):
 
     def kitesurf_runtime(self, repo):
         bundle = self.root / "engine"
-        pin = {"commit": "f" * 40, "source_build": {
-            "linux_x86_64_workerd_sha256": hashlib.sha256(b"workerd").hexdigest()}}
+        pin = json.loads((SCRIPT.parent / "kitesurf/runtime.json").read_text())
+        pin["commit"] = "f" * 40
+        pin["source_build"]["linux_x86_64_workerd_sha256"] = hashlib.sha256(b"workerd").hexdigest()
         (repo / "scripts/kitesurf").mkdir(parents=True)
         (repo / "scripts/kitesurf/runtime.json").write_text(json.dumps(pin))
         (repo / "services/kitesurf-host").mkdir(parents=True)
+        for paths in pin["session_bundle"].values():
+            for path in paths:
+                shutil.copyfile(SCRIPT.parents[1] / path, repo / path)
+        with patch.object(release, "ROOT", repo):
+            inputs = release.kitesurf_inputs_digest(pin)
         files = {"workerd": b"workerd", "NOTICE": b"notice", "LICENSE": b"license",
                  "host/modules/session.js": b"worker", "host/modules/render.wasm": b"wasm",
                  "host/public/fonts/example.woff2": b"font",
                  "host/engine-modules.capnp": (
                      f'const revision :Text = "{pin["commit"]}";\n'
+                     f'const browserdInputsSha256 :Text = "{inputs}";\n'
                      'const modules :List(Workerd.Worker.Module) = [\n'
                      '(name = "session.js", esModule = embed "modules/session.js"),\n'
                      '(name = "render.wasm", wasm = embed "modules/render.wasm")];\n').encode()}
         for name in ("policy-service.mjs", "runtime.capnp"):
             data = (SCRIPT.parents[1] / "services/kitesurf-host" / name).read_bytes()
             files["host/" + name] = data
-            (repo / "services/kitesurf-host" / name).write_bytes(data)
         for name, data in files.items():
             path = bundle / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +297,31 @@ class PackageTests(unittest.TestCase):
             (bundle / "workerd").write_bytes(b"workerd")
             (bundle / "host/modules/render.wasm").unlink()
             with self.assertRaisesRegex(release.PackageError, "render.wasm"):
+                release.kitesurf_entries(bundle, pin)
+
+    def test_prepared_kitesurf_bundle_matches_host_and_patch_inputs(self):
+        repo = self.root / "repo"
+        bundle, pin = self.kitesurf_runtime(repo)
+        (repo / "README.md").write_text("unrelated release note")
+        pin["dockerfile"] = "docker/new-name"
+        (repo / "scripts/kitesurf/runtime.json").write_text(json.dumps(pin))
+        with patch.object(release, "ROOT", repo):
+            self.assertIn("kitesurf/host/modules/session.js", release.kitesurf_entries(bundle, pin))
+            for name in ("services/kitesurf-host/session-page.mjs", "scripts/kitesurf/session-navigation.patch"):
+                with self.subTest(input=name):
+                    path = repo / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"\n")
+                    with self.assertRaisesRegex(release.PackageError, "rebuild the Kitesurf bundle"):
+                        release.kitesurf_entries(bundle, pin)
+                    path.write_bytes(original)
+            patches = pin["session_bundle"]["patches"]
+            with patch.dict(pin["session_bundle"], patches=list(reversed(patches))):
+                with self.assertRaisesRegex(release.PackageError, "rebuild the Kitesurf bundle"):
+                    release.kitesurf_entries(bundle, pin)
+            config = bundle / "host/engine-modules.capnp"
+            config.write_text("\n".join(line for line in config.read_text().splitlines() if "browserdInputsSha256" not in line))
+            with self.assertRaisesRegex(release.PackageError, "rebuild the Kitesurf bundle"):
                 release.kitesurf_entries(bundle, pin)
 
     def test_payload_staging_includes_only_declared_assets(self):

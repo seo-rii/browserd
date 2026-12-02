@@ -11,6 +11,29 @@
     "linux_x86_64_workerd_sha256": "422db7e0d34d68b4adbbf1c25bdfb06a378590debe07e3e9417e05273843d5ef",
     "workerd_tarball_integrity": "sha512-hQs6svgH3YxdgKw7K0IVZ/gmeW49/z4UEHcxpsQHEa6Y2ZabUQef7YCI/BVcaCoHHp8p3cE/cziU3qh9ALIICw=="
   },
+  "session_bundle": {
+    "recipe": [
+      "scripts/kitesurf/build-runtime.mjs",
+      "services/kitesurf-host/fixture.mjs",
+      "services/kitesurf-host/runtime.capnp",
+      "services/kitesurf-host/policy-service.mjs"
+    ],
+    "modules": [
+      "services/kitesurf-host/hooks.mjs",
+      "services/kitesurf-host/egress.mjs",
+      "services/kitesurf-host/read-fixture.mjs",
+      "services/kitesurf-host/session.mjs",
+      "services/kitesurf-host/session-page.mjs",
+      "services/kitesurf-host/session-dom.mjs"
+    ],
+    "patches": [
+      "scripts/kitesurf/session-locale.patch",
+      "scripts/kitesurf/session-raster.patch",
+      "scripts/kitesurf/session-wheel.patch",
+      "scripts/kitesurf/session-navigation.patch",
+      "scripts/kitesurf/session-blank.patch"
+    ]
+  },
   "dockerfile": "docker/Dockerfile",
   "build_args": {"DEVTOOLS": "0"},
   "runtime_env": {"KITESURF_NATIVE_EVAL": "1", "KITESURF_HOST": "127.0.0.1", "KITESURF_ALLOW_PRIVATE_NETWORK": ""}
