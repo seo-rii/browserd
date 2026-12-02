@@ -52,14 +52,18 @@ export function fixtureReader(sessionOf, lease, revision, profile, active) {
     await requireActive();
     const { targetId, loaderId, token, field } = req.params ?? {};
     const target = ctx.browser.targets.get(targetId);
-    const current = () => ctx.browser.targets.get(targetId) === target && target?.type === "page" &&
+    const current = () => !ctx.browser.wsClosing && ctx.browser.targets.get(targetId) === target &&
+      target?.type === "page" && !target.pendingNavAbort && !target.installingDocument && !target.blankReady &&
       typeof req.sessionId === "string" && target.sessions.has(req.sessionId) &&
       typeof loaderId === "string" && loaderId.length > 0 && target.loaderId === loaderId &&
       target.url === READ_FIXTURE && Date.now() < scope.expiresAt;
     if (!current()) throw new Error("fixture document unavailable");
     if (!binding && inspect) {
       const document = sessionOf(ctx, target);
-      if (!document.isLive()) await document.ready();
+      if (!document.isLive()) {
+        await document.ready();
+        await requireActive();
+      }
       const page = document.pin();
       if (!current() || !page || !Number.isSafeInteger(target.navigateGeneration) || target.navigateGeneration <= 0 ||
           !Number.isSafeInteger(target.nextNavigationHistoryId) || target.nextNavigationHistoryId <= 0) {
