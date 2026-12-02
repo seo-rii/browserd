@@ -296,8 +296,14 @@ def collect_payload(binary_dir: Path, wheel: Path, chromium: Path, epoch: int) -
     for path in sorted((ROOT / "sdk/typescript/dist").rglob("*")):
         if path.is_file():
             entries["sdk/typescript/dist/" + path.relative_to(ROOT / "sdk/typescript/dist").as_posix()] = (read_input(path), 0o444)
-    for name in ("package.json", "README.md"):
-        entries[f"sdk/typescript/{name}"] = (read_input(ROOT / "sdk/typescript" / name), 0o444)
+    # The released SDK contains compiled JS and declarations. Its source-only
+    # prepack hook would try to rebuild them without the compiler or tsconfig.
+    sdk_root = ROOT / "sdk/typescript"
+    package = json.loads(read_input(sdk_root / "package.json"))
+    package.pop("scripts", None)
+    package.pop("devDependencies", None)
+    entries["sdk/typescript/package.json"] = ((json.dumps(package, indent=2) + "\n").encode(), 0o444)
+    entries["sdk/typescript/README.md"] = (read_input(sdk_root / "README.md"), 0o444)
     normalized = normalized_wheel(wheel, epoch)
     with zipfile.ZipFile(io.BytesIO(normalized)) as archive:
         metadata = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]

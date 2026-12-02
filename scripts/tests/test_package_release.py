@@ -242,8 +242,9 @@ class PackageTests(unittest.TestCase):
         for name in release.BINARIES:
             (binaries / name).write_bytes(b"executable")
             (binaries / name).chmod(0o755)
-        for name in ["sdk/typescript/dist/index.js", "sdk/typescript/dist/index.d.ts", "sdk/typescript/package.json", "sdk/typescript/README.md", "sdk/python/README.md", "viewer-web/index.html", "viewer-web/styles.css", "viewer-web/src/app.mjs"]:
+        for name in ["sdk/typescript/dist/index.js", "sdk/typescript/dist/index.d.ts", "sdk/typescript/README.md", "sdk/python/README.md", "viewer-web/index.html", "viewer-web/styles.css", "viewer-web/src/app.mjs"]:
             (repo / name).write_text("asset")
+        shutil.copyfile(SCRIPT.parents[1] / "sdk/typescript/package.json", repo / "sdk/typescript/package.json")
         (repo / "sdk/python/browserd/__init__.py").write_text("client")
         (repo / ".env").write_text("SECRET=must-not-bundle")
         (repo / "deploy/.env.example").write_text("BROWSERD_AUTH_HMAC_SECRET=REPLACE_SECRET\n")
@@ -300,6 +301,11 @@ class PackageTests(unittest.TestCase):
         self.assertIn("bin/browser-sandboxd", entries)
         self.assertIn("sdk/python/client.whl", entries)
         self.assertIn("viewer/src/app.mjs", entries)
+        source_package = json.loads((repo / "sdk/typescript/package.json").read_bytes())
+        self.assertIn("prepack", source_package["scripts"])
+        released_package = json.loads(entries["sdk/typescript/package.json"][0])
+        self.assertEqual(released_package, {key: value for key, value in source_package.items()
+                                            if key not in {"scripts", "devDependencies"}})
         self.assertFalse(any(b"must-not-bundle" in data for data, _mode in entries.values()))
         bundle, pin = self.kitesurf_runtime(repo)
         output = self.root / "development.tar.gz"
