@@ -193,6 +193,127 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
     server.await.expect("server");
 }
 
+async fn reply(socket: &mut WebSocketStream<TcpStream>, request: &Value, result: Value) {
+    let mut envelope = json!({"id":request["id"],"result":result});
+    if let Some(session) = request.get("sessionId") {
+        envelope["sessionId"] = session.clone();
+    }
+    send(socket, envelope).await;
+}
+
+#[derive(Clone, Copy)]
+enum AfterNodeAction {
+    Inspect,
+    Close,
+    CancelDuringRelease,
+    LoseEffectReply,
+}
+
+#[tokio::test]
+async fn confirmed_node_actions_complete_before_handle_cleanup() {
+    use browserd_backend_kitesurf::{
+        ENGINE_REVISION, FixtureReadGuard, SESSION_PROFILE, SessionDomCommand,
+    };
+    use std::time::Duration;
+
+    let url = Url::parse("https://fixture.browserd.test/edit").expect("URL");
+    let pin = json!({"token":"01234567-89ab-cdef-0123-456789abcdef","leaseId":"lease","instance":"instance",
+        "generation":"1","engine":ENGINE_REVISION,"profile":SESSION_PROFILE,"url":url.as_str(),"epoch":1,"revision":2});
+    let guard: FixtureReadGuard = serde_json::from_value(pin.clone()).expect("pin");
+    for (action, after) in [
+        ("click", AfterNodeAction::Inspect),
+        ("fill", AfterNodeAction::Close),
+        ("click", AfterNodeAction::CancelDuringRelease),
+        ("click", AfterNodeAction::LoseEffectReply),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let endpoint = listener.local_addr().expect("address");
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let (releasing, release_started) = tokio::sync::oneshot::channel();
+        let document = pin.clone();
+        let server = tokio::spawn(async move {
+            let mut socket = open_mock(listener).await;
+            let req = request(&mut socket, "Kitesurf.resolveBrowserdNode").await;
+            reply(&mut socket, &req, json!({"objectId":"ps:doc:42"})).await;
+            let req = request(&mut socket, "Runtime.callFunctionOn").await;
+            assert_eq!(req["params"]["arguments"][0]["value"], action);
+            if matches!(after, AfterNodeAction::LoseEffectReply) {
+                return;
+            }
+            reply(
+                &mut socket,
+                &req,
+                json!({"result":{"type":"object","value":{"ok":true}}}),
+            )
+            .await;
+            match after {
+                AfterNodeAction::Close => {
+                    let req = request(&mut socket, "Target.closeTarget").await;
+                    reply(&mut socket, &req, json!({"success":true})).await;
+                    let req = request(&mut socket, "Target.getTargets").await;
+                    reply(&mut socket, &req, json!({"targetInfos":[]})).await;
+                }
+                AfterNodeAction::Inspect | AfterNodeAction::CancelDuringRelease => {
+                    let req = request(&mut socket, "Runtime.releaseObject").await;
+                    assert_eq!(req["params"]["objectId"], "ps:doc:42");
+                    // Withhold the cleanup reply until the client has published the effect.
+                    completion.await.expect("action completed");
+                    if matches!(after, AfterNodeAction::CancelDuringRelease) {
+                        releasing.send(()).expect("release started");
+                        assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+                        return;
+                    }
+                    reply(&mut socket, &req, json!({})).await;
+                    let req = request(&mut socket, "Kitesurf.inspectBrowserdPage").await;
+                    reply(&mut socket, &req, document).await;
+                }
+                AfterNodeAction::LoseEffectReply => {}
+            }
+        });
+        let mut page = KitesurfPage::open_fixture(endpoint, None, &url)
+            .await
+            .expect("open");
+        let params = json!({"action":action,"nodeId":42,"value":"updated"});
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            page.document_command(&guard, SessionDomCommand::Act, params),
+        )
+        .await
+        .expect("action deadline");
+        if matches!(after, AfterNodeAction::LoseEffectReply) {
+            assert!(matches!(result, Err(ObservationError::Disconnected)));
+        } else {
+            assert_eq!(result.expect("confirmed result"), json!({"ok":true}));
+        }
+        match after {
+            AfterNodeAction::Inspect => {
+                completed.send(()).expect("signal confirmation");
+                assert!(page.inspect_session().await.expect("same connection") == guard);
+            }
+            AfterNodeAction::Close => page.close().await.expect("confirmed target closure"),
+            AfterNodeAction::CancelDuringRelease => {
+                completed.send(()).expect("signal confirmation");
+                let release_in_progress = tokio::select! {
+                    seen = release_started => seen.is_ok(),
+                    _ = page.inspect_session() => false,
+                };
+                assert!(release_in_progress);
+                assert!(matches!(
+                    page.inspect_session().await,
+                    Err(ObservationError::Disconnected)
+                ));
+            }
+            AfterNodeAction::LoseEffectReply => {
+                assert!(matches!(
+                    page.inspect_session().await,
+                    Err(ObservationError::Disconnected)
+                ));
+            }
+        }
+        server.await.expect("server");
+    }
+}
+
 #[tokio::test]
 async fn session_capture_accepts_large_pngs_and_rejects_a_replaced_document() {
     use base64::{Engine, engine::general_purpose::STANDARD};

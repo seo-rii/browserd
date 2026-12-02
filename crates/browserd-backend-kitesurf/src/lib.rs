@@ -130,6 +130,7 @@ pub struct KitesurfPage {
     target_id: String,
     session_id: String,
     navigation_loader: Option<String>,
+    pending_node_release: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +268,7 @@ impl KitesurfPage {
             target_id: String::new(),
             session_id: String::new(),
             navigation_loader: None,
+            pending_node_release: None,
         };
         let version = page
             .command("Browser.getVersion", json!({}), Route::Browser)
@@ -675,6 +677,8 @@ impl KitesurfPage {
     /// Closes the target once and verifies its removal from the CDP inventory.
     /// Runtime resource reclamation requires separate evidence from the host.
     pub async fn close(mut self) -> Result<(), ObservationError> {
+        // Destroying the target also disposes its object handles.
+        self.pending_node_release = None;
         let reply = self
             .command(
                 "Target.closeTarget",
@@ -712,6 +716,25 @@ impl KitesurfPage {
     }
 
     async fn command(
+        &mut self,
+        method: &str,
+        params: Value,
+        route: Route,
+    ) -> Result<Value, ObservationError> {
+        if let Some(id) = self.pending_node_release.take() {
+            match self
+                .send_command("Runtime.releaseObject", json!({"objectId":id}), Route::Page)
+                .await
+            {
+                // A matching rejection also finishes the release request on this connection.
+                Ok(_) | Err(ObservationError::Rejected) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.send_command(method, params, route).await
+    }
+
+    async fn send_command(
         &mut self,
         method: &str,
         params: Value,
