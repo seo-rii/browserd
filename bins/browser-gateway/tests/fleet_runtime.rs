@@ -545,13 +545,32 @@ fn kitesurf_reserves_its_process_budget_and_replays_the_original_request() {
     let shared = (SharedContext, 6, 1);
     let process = (DedicatedProcess, 7, 2);
     for (backend, minimum, configured, specific, expected) in [
-        (Kitesurf, SharedContext, &[process][..], None, process),
-        (Kitesurf, TenantDedicatedShard, &[process], None, process),
-        (Kitesurf, SharedContext, &[shared, process], None, process),
-        (Chromium, SharedContext, &[shared, process], None, shared),
-        (Kitesurf, SharedContext, &[shared], None, shared),
+        (None, SharedContext, &[process][..], None, process),
+        (Some(Kitesurf), SharedContext, &[process], None, process),
         (
-            Kitesurf,
+            Some(Kitesurf),
+            TenantDedicatedShard,
+            &[process],
+            None,
+            process,
+        ),
+        (
+            Some(Kitesurf),
+            SharedContext,
+            &[shared, process],
+            None,
+            process,
+        ),
+        (
+            Some(Chromium),
+            SharedContext,
+            &[shared, process],
+            None,
+            shared,
+        ),
+        (Some(Kitesurf), SharedContext, &[shared], None, shared),
+        (
+            Some(Kitesurf),
             SharedContext,
             &[shared, process],
             Some(shared),
@@ -580,7 +599,9 @@ fn kitesurf_reserves_its_process_budget_and_replays_the_original_request() {
         config["workers"][0]["profile_digests"] = json!(peer.profiles.keys().collect::<Vec<_>>());
         let fixture = Fixture::configured(peers, serde_json::from_value(config).unwrap());
         let mut body: serde_json::Value = serde_json::from_str(BODY).unwrap();
-        body["backend"] = json!(backend);
+        if let Some(backend) = backend {
+            body["backend"] = json!(backend);
+        }
         body["isolation"] = json!(minimum);
         let key = Uuid::new_v4().to_string();
         for _ in 0..2 {
@@ -591,6 +612,7 @@ fn kitesurf_reserves_its_process_budget_and_replays_the_original_request() {
                 CreateOperationState::Succeeded,
                 "{backend:?} {minimum:?}"
             );
+            assert_eq!(op.session().unwrap().backend, backend.unwrap_or(Kitesurf));
         }
         let rows = peer.rows.lock().unwrap();
         assert_eq!(rows.len(), 1);
