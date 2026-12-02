@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::runtime::Handle;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::{KitesurfReclamationReceipt, ProvisionedSessionShard, SessionShardLifecycle};
@@ -267,19 +268,15 @@ impl KitesurfRuntime {
             .block_on(start_relay(&directory, self.broker))
             .map_err(|_| DependencyError::Unavailable)?;
         let (reply, result) = mpsc::sync_channel(1);
-        if let Err(error) = self.launcher.try_send(Launch {
-            korean: options.locale == "ko-KR",
-            directory,
-            relay,
-            reply,
-            group,
-        }) {
-            let request = match error {
-                mpsc::TrySendError::Full(r) | mpsc::TrySendError::Disconnected(r) => r,
-            };
-            request.relay.abort();
-            return Err(DependencyError::Unavailable);
-        }
+        self.launcher
+            .try_send(Launch {
+                korean: options.locale == "ko-KR",
+                directory,
+                relay,
+                reply,
+                group,
+            })
+            .map_err(|_| DependencyError::Unavailable)?;
         *lease
             .process
             .get_mut()
@@ -357,36 +354,47 @@ async fn bounded_ticket(mut response: reqwest::Response) -> Result<Ticket, Depen
     serde_json::from_slice(&bytes).map_err(|_| DependencyError::Rejected)
 }
 
-// Only the native service is reachable from this network namespace. Limit simultaneous
-// relays per engine and cancel every child connection when retiring its owner.
-async fn start_relay(
-    directory: &tempfile::TempDir,
-    broker: SocketAddr,
-) -> io::Result<JoinHandle<()>> {
+struct BrokerRelay {
+    listener: JoinHandle<()>,
+    tasks: TaskTracker,
+}
+
+impl Drop for BrokerRelay {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+// The listener's JoinSet bounds concurrent connections. Track both the listener and each
+// copy until their futures have been dropped, including the sockets that they own.
+async fn start_relay(directory: &tempfile::TempDir, broker: SocketAddr) -> io::Result<BrokerRelay> {
     let listener = UnixListener::bind(directory.path().join("broker.sock"))?;
-    Ok(tokio::spawn(async move {
+    let tasks = TaskTracker::new();
+    let connections = tasks.clone();
+    let listener = tasks.spawn(async move {
         let mut copies = JoinSet::new();
         loop {
             tokio::select! {
-                _=copies.join_next(), if !copies.is_empty()=>{},
-                connection=listener.accept(), if copies.len()<32=>{
-                    let Ok((mut local,_))=connection else {break};
-                    copies.spawn(async move {
-                        if let Ok(mut remote)=TcpStream::connect(broker).await {
-                            let _=tokio::io::copy_bidirectional(&mut local,&mut remote).await;
+                _ = copies.join_next(), if !copies.is_empty() => {}
+                connection = listener.accept(), if copies.len() < 32 => {
+                    let Ok((mut local, _)) = connection else { break };
+                    copies.spawn(connections.track_future(async move {
+                        if let Ok(mut remote) = TcpStream::connect(broker).await {
+                            let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                         }
-                    });
+                    }));
                 }
             }
         }
-    }))
+    });
+    Ok(BrokerRelay { listener, tasks })
 }
 
 struct Launch {
     korean: bool,
     group: Option<Group>,
     directory: tempfile::TempDir,
-    relay: JoinHandle<()>,
+    relay: BrokerRelay,
     reply: mpsc::SyncSender<io::Result<EngineProcess>>,
 }
 
@@ -394,7 +402,7 @@ struct EngineProcess {
     group: Option<Group>,
     launcher: Child,
     engine: OwnedFd,
-    relay: JoinHandle<()>,
+    relay: BrokerRelay,
     _directory: tempfile::TempDir,
 }
 
@@ -403,24 +411,19 @@ impl EngineProcess {
         executable: &Path,
         config: &Path,
         directory: tempfile::TempDir,
-        relay: JoinHandle<()>,
+        relay: BrokerRelay,
         group: Option<Group>,
         korean: bool,
     ) -> io::Result<Self> {
-        let result = Self::launch(executable, config, &directory, group.as_ref(), korean);
-        match result {
-            Ok((launcher, engine)) => Ok(Self {
-                group,
-                launcher,
-                engine,
-                relay,
-                _directory: directory,
-            }),
-            Err(err) => {
-                relay.abort();
-                Err(err)
-            }
-        }
+        let (launcher, engine) =
+            Self::launch(executable, config, &directory, group.as_ref(), korean)?;
+        Ok(Self {
+            group,
+            launcher,
+            engine,
+            relay,
+            _directory: directory,
+        })
     }
 
     fn launch(
@@ -562,7 +565,7 @@ impl EngineProcess {
     }
 
     fn stop(&mut self) -> io::Result<()> {
-        self.relay.abort();
+        self.relay.listener.abort();
         let signal = match pidfd_send_signal(&self.engine, Signal::KILL) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(err) => Err(io::Error::from(err)),
@@ -712,17 +715,23 @@ impl SessionShardLifecycle for SessionLease {
         if !self.reaped()? {
             return Ok(None);
         }
-        if let Some(group) = self
+        let relay_drained = if let Some(process) = self
             .process
             .lock()
             .map_err(|_| DependencyError::Unavailable)?
             .as_ref()
-            .and_then(|p| p.group.as_ref())
         {
-            group.retire().map_err(|_| DependencyError::Unavailable)?;
-        }
+            // A reaped child can still have a listener or copy task waiting to drop
+            // its sockets after termination requested cancellation.
+            if let Some(group) = &process.group {
+                group.retire().map_err(|_| DependencyError::Unavailable)?;
+            }
+            process.relay.tasks.is_empty()
+        } else {
+            true
+        };
         self.revoke()?;
-        Ok(Some(self.scope.clone()))
+        Ok(relay_drained.then(|| self.scope.clone()))
     }
 }
 
@@ -732,17 +741,90 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
 
-    #[test]
-    fn pending_end_does_not_confirm_reclamation() -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    fn test_lease(
+        runtime: &tokio::runtime::Runtime,
+        endpoint: SocketAddr,
+        process: Option<EngineProcess>,
+        revoked: bool,
+    ) -> Result<SessionLease, Box<dyn std::error::Error>> {
         let (launcher, _requests) = mpsc::sync_channel(1);
         let broker = KitesurfRuntime {
             launcher,
             cgroups: None,
-            broker: listener.local_addr()?,
+            broker: endpoint,
             client: reqwest::Client::builder().no_proxy().build()?,
             bearer: "test-worker".into(),
         };
+        Ok(SessionLease {
+            runtime: runtime.handle().clone(),
+            broker,
+            scope: KitesurfReclamationReceipt {
+                tenant_id: TenantId::new(),
+                session_id: SessionId::new(),
+                fence: OwnershipFence::new(browserd_core::WorkerId::new("lease-test")?, 1, 1, 1),
+                instance_id: Uuid::new_v4(),
+                connection_generation: NonZeroU64::MIN,
+                lease_id: "lease-test".into(),
+            },
+            route: json!({}),
+            ttl_millis: 30_000,
+            process: Mutex::new(process),
+            revoked: Mutex::new(revoked),
+        })
+    }
+
+    #[test]
+    fn reaped_process_keeps_its_slot_until_its_relay_exits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = tempfile::tempdir()?;
+        let (endpoint, relay, _client, mut upstream) = runtime.block_on(async {
+            let broker = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let endpoint = broker.local_addr()?;
+            let relay = start_relay(&directory, endpoint).await?;
+            let client =
+                tokio::net::UnixStream::connect(directory.path().join("broker.sock")).await?;
+            let (upstream, _) =
+                tokio::time::timeout(Duration::from_secs(5), broker.accept()).await??;
+            Ok::<_, io::Error>((endpoint, relay, client, upstream))
+        })?;
+        assert_eq!(relay.tasks.len(), 2, "listener and established connection");
+        let launcher = Command::new("/bin/sleep").arg("30").spawn()?;
+        let pid = Pid::from_raw(i32::try_from(launcher.id())?).ok_or("missing child")?;
+        let process = EngineProcess {
+            group: None,
+            engine: pidfd_open(pid, PidfdFlags::empty())?,
+            launcher,
+            relay,
+            _directory: directory,
+        };
+        let lease = test_lease(&runtime, endpoint, Some(process), true)?;
+        // Termination reaps the child while the relay's executor is paused.
+        assert_eq!(lease.terminate(&lease.scope.fence), Ok(()));
+        assert!(
+            matches!(upstream.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert!(matches!(lease.observe_kitesurf_reclamation(), Ok(None)));
+
+        runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let count =
+                tokio::time::timeout(Duration::from_secs(5), upstream.read(&mut [0])).await??;
+            assert_eq!(count, 0);
+            Ok::<_, io::Error>(())
+        })?;
+        assert!(
+            matches!(lease.observe_kitesurf_reclamation(), Ok(Some(receipt)) if receipt == lease.scope)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_end_does_not_confirm_reclamation() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let endpoint = listener.local_addr()?;
         let server = std::thread::spawn(move || -> io::Result<()> {
             for status in ["202 Accepted", "204 No Content"] {
                 let (mut socket, _) = listener.accept()?;
@@ -767,22 +849,7 @@ mod tests {
             Ok(())
         });
         let runtime = tokio::runtime::Runtime::new()?;
-        let lease = SessionLease {
-            runtime: runtime.handle().clone(),
-            broker,
-            scope: KitesurfReclamationReceipt {
-                tenant_id: TenantId::new(),
-                session_id: SessionId::new(),
-                fence: OwnershipFence::new(browserd_core::WorkerId::new("lease-test")?, 1, 1, 1),
-                instance_id: Uuid::new_v4(),
-                connection_generation: NonZeroU64::MIN,
-                lease_id: "lease-test".into(),
-            },
-            route: json!({}),
-            ttl_millis: 30_000,
-            process: Mutex::new(None),
-            revoked: Mutex::new(false),
-        };
+        let lease = test_lease(&runtime, endpoint, None, false)?;
         assert!(matches!(
             lease.observe_kitesurf_reclamation(),
             Err(DependencyError::Unavailable)
