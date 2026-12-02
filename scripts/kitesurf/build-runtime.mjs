@@ -14,7 +14,21 @@ if (!source || !output || extra.length) {
 const checkout = await realpath(source);
 const destination = resolve(output);
 const host = fileURLToPath(new URL("../../services/kitesurf-host/", import.meta.url));
-const manifest = JSON.parse(await readFile(new URL("runtime.json", import.meta.url), "utf8"));
+const manifestFile = new URL("runtime.json", import.meta.url);
+const manifest = JSON.parse(await readFile(manifestFile, "utf8"));
+const repo = new URL("../../", import.meta.url);
+
+async function sessionInputsDigest(bundle) {
+  const digest = createHash("sha256");
+  for (const kind of ["recipe", "modules", "patches"]) {
+    for (const path of bundle[kind]) {
+      const content = await readFile(new URL(path, repo));
+      digest.update(`${kind} ${createHash("sha256").update(content).digest("hex")}  ${path}\n`);
+    }
+  }
+  return digest.digest("hex");
+}
+
 const exists = await lstat(destination).catch(error => {
   if (error.code !== "ENOENT") throw error;
 });
@@ -25,6 +39,7 @@ try {
   const configDir = join(stage, "host");
   const modulesDir = join(configDir, "modules");
   await mkdir(modulesDir, { recursive: true });
+  const inputsDigest = await sessionInputsDigest(manifest.session_bundle);
   execFileSync(process.execPath, [join(host, "fixture.mjs"), checkout, "bundle-session", modulesDir], { stdio: "inherit" });
 
   // The pinned Wrangler build emits a single ES entrypoint and content-addressed module files.
@@ -44,7 +59,8 @@ try {
   }
   await writeFile(join(configDir, "engine-modules.capnp"),
     'using Workerd = import "/workerd/workerd.capnp";\n' +
-    `const revision :Text = "${manifest.commit}";\nconst modules :List(Workerd.Worker.Module) = [\n${modules.join(",\n")}\n];\n`);
+    `const revision :Text = "${manifest.commit}";\nconst browserdInputsSha256 :Text = "${inputsDigest}";\n` +
+    `const modules :List(Workerd.Worker.Module) = [\n${modules.join(",\n")}\n];\n`);
   await copyFile(join(checkout, "LICENSE"), join(stage, "LICENSE"));
   await copyFile(join(checkout, "NOTICE"), join(stage, "NOTICE"));
   await copyFile(join(host, "runtime.capnp"), join(configDir, "runtime.capnp"));
@@ -61,6 +77,8 @@ try {
   for await (const chunk of createReadStream(binary)) digest.update(chunk);
   if (digest.digest("hex") !== manifest.source_build.linux_x86_64_workerd_sha256) throw new Error("workerd digest mismatch");
   await chmod(binary, 0o755);
+  const current = JSON.parse(await readFile(manifestFile, "utf8"));
+  if (await sessionInputsDigest(current.session_bundle) !== inputsDigest) throw new Error("browserd session inputs changed during the build");
   await rename(stage, destination);
   console.log(join(destination, "host/runtime.capnp"));
 } finally {

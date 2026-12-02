@@ -119,6 +119,16 @@ def chromium_entries(root: Path) -> tuple[dict, str]:
         raise PackageError("Chromium compatibility manifest/files failed verification") from error
 
 
+def kitesurf_inputs_digest(pin: dict) -> str:
+    bundle = pin["session_bundle"]
+    digest = hashlib.sha256()
+    for kind in ("recipe", "modules", "patches"):
+        for path in bundle[kind]:
+            content_sha = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+            digest.update(f"{kind} {content_sha}  {path}\n".encode())
+    return digest.hexdigest()
+
+
 def kitesurf_entries(root: Path, pin: dict) -> dict:
     """Package the output layout produced by scripts/kitesurf/build-runtime.mjs."""
     binary = read_input(root / "workerd")
@@ -133,6 +143,8 @@ def kitesurf_entries(root: Path, pin: dict) -> dict:
     module_config = entries["kitesurf/host/engine-modules.capnp"][0].decode()
     if f'const revision :Text = "{pin["commit"]}";' not in module_config.splitlines():
         raise PackageError("Kitesurf bundle revision differs from the pinned source")
+    if f'const browserdInputsSha256 :Text = "{kitesurf_inputs_digest(pin)}";' not in module_config.splitlines():
+        raise PackageError("rebuild the Kitesurf bundle with this release's browserd host and engine patch inputs")
     modules = re.findall(r'\bembed "([^"]+)"', module_config)
     if "modules/session.js" not in modules:
         raise PackageError("Kitesurf bundle lacks the session entrypoint")

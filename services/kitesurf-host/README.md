@@ -19,7 +19,9 @@ pnpm --dir "$KITESURF_SOURCE" run build
 node scripts/kitesurf/build-runtime.mjs "$KITESURF_SOURCE" "$KITESURF_OUTPUT"
 ```
 
-Pass the output directory to `scripts/package_release.py --kitesurf-runtime "$KITESURF_OUTPUT"` when assembling the release archive. For a standalone installation, copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The standalone worker binary defaults to `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
+Pass the output directory to `scripts/package_release.py --kitesurf-runtime "$KITESURF_OUTPUT"` when assembling the release archive. The packager matches the prepared bundle to this release's host sources, build recipe and engine patches. Rebuild an older bundle that lacks this fingerprint, or when any of those inputs change.
+
+For a standalone installation, copy the whole output directory to the worker host. It contains the pinned workerd executable and a `host/` directory with the session worker, renderer, Wasm modules, fonts and private policy service. The standalone worker binary defaults to `/opt/browserd/kitesurf`. For another location, configure `browser-worker` with absolute paths readable by its service account.
 
 | Variable | Value |
 | --- | --- |
