@@ -80,9 +80,9 @@ impl KitesurfPage {
             )
             .await;
         if self.socket.is_some() {
-            let _ = self
-                .command("Runtime.releaseObject", json!({"objectId":id}), Route::Page)
-                .await;
+            // The effect reply determines the action outcome. Release this handle before
+            // the next command, outside the confirmed action's remaining time budget.
+            self.pending_node_release = Some(id.to_owned());
         }
         let reply = reply?;
         let result = &reply["result"]["value"];
