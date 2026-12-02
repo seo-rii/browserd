@@ -321,15 +321,28 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 _ => return Err(ApiError::invalid_request("unsupported fleet workload")),
             };
             let backend = body.backend.unwrap_or_default();
+            // Kitesurf provisions a dedicated process for any supported isolation minimum.
+            let process = GatewaySessionIsolation::DedicatedProcess;
+            let dedicated_kitesurf = backend == browserd_core::SessionBackend::Kitesurf
+                && requested.satisfied_by(process);
             let matching = fleet.inventory.config.profiles().iter().filter(|profile| {
-                profile.isolation() == requested && profile.workload() == workload
+                profile.workload() == workload
+                    && (profile.isolation() == requested
+                        || (dedicated_kitesurf && profile.isolation() == process))
             });
             // An engine-specific budget takes precedence over the shared budget.
             let has_specific = matching
                 .clone()
                 .any(|profile| profile.backend() == Some(backend));
-            let mut profiles =
+            let scoped =
                 matching.filter(|profile| profile.backend() == has_specific.then_some(backend));
+            let placement =
+                if dedicated_kitesurf && scoped.clone().any(|p| p.isolation() == process) {
+                    process
+                } else {
+                    requested
+                };
+            let mut profiles = scoped.filter(|profile| profile.isolation() == placement);
             let profile = profiles
                 .next()
                 .ok_or_else(|| ApiError::invalid_request("fleet profile is not configured"))?;
@@ -342,7 +355,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 *dispatch.canonical_request_hash(),
                 profile.profile_digest(),
                 profile.compatibility_digest(),
-                requested,
+                profile.isolation(),
                 profile.resources(),
                 dispatch.accepted_at(),
                 dispatch.admission_deadline(),
