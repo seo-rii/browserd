@@ -421,6 +421,38 @@ test("reports an undecodable mutating response as dispatch uncertainty", async (
   assert.equal(transport.calls.length, 1);
 });
 
+test("operation polling retries when the connection closes during the response body", async () => {
+  const body = JSON.stringify(wire("operation_succeeded", { id: "op-1" }));
+  const requests: Array<string | string[] | undefined> = [];
+  const server = createServer((req, res) => {
+    requests.push(req.headers["x-request-id"]);
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body),
+      connection: "close",
+    }).end(requests.length === 1 ? "{" : body);
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const client = new BrowserdClient({ baseUrl: `http://127.0.0.1:${address.port}`, maxRetries: 1, retryBaseMs: 0 });
+    assert.equal((await client.waitForOperation("op-1", { maxPolls: 1 })).state, "succeeded");
+    assert.equal(typeof requests[0], "string");
+    assert.deepEqual(requests, [requests[0], requests[0]]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("a complete but malformed read response is not retried", async () => {
+  const transport = scripted([new Response("{"), jsonResponse(200, wire("operation_succeeded"))]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, maxRetries: 1 });
+  await assert.rejects(client.getOperation("op-1"), TransportError);
+  assert.equal(transport.calls.length, 1);
+});
+
 test("polls operations to a terminal state and resumes event cursor", async () => {
   const operation = scripted([
     jsonResponse(200, wire("operation_queued", { id: "op-1", state: "creating" })),

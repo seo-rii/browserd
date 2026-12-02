@@ -609,7 +609,16 @@ export class BrowserdClient {
           }
           return bytes as T;
         }
-        const text = await response.text();
+        let text: string;
+        try {
+          text = await response.text();
+        } catch (cause) {
+          if (options.replay === "read" && attempt < this.maxRetries) {
+            await this.delay(this.retryBaseMs * 2 ** attempt, readSignal);
+            continue;
+          }
+          throw cause;
+        }
         readSignal?.throwIfAborted();
         decoded = text ? JSON.parse(text) : null;
         if (response.ok) return decodeSuccess(decoded, method, path) as T;
