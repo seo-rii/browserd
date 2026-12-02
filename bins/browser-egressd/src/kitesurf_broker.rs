@@ -638,13 +638,15 @@ async fn forward(
     let headers = response
         .headers()
         .iter()
-        .map(|(k, v)| {
-            Ok((
-                k.to_string(),
-                v.to_str().map_err(|_| StatusCode::BAD_GATEWAY)?.to_owned(),
-            ))
+        // Match the pinned workerd's decoding of origin headers into JS strings.
+        // HeaderValue::to_str only accepts visible ASCII and would drop the whole reply.
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
         })
-        .collect::<Result<_, StatusCode>>()?;
+        .collect();
     Ok(Json(Reply {
         status: response.status().as_u16(),
         headers,

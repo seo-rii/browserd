@@ -385,7 +385,9 @@ export default {
       throw new Error("denied request succeeded");
     };
     const response = await read(approved);
-    if (response.status !== 200 || await response.text() !== "received approved read") {
+    if (response.status !== 200 || response.headers.get("x-origin-label") !== "서울 café" ||
+        response.headers.get("x-legacy-label") !== "caf\uFFFD" ||
+        await response.text() !== "received approved read") {
       throw new Error("approved read failed");
     }
     await reject(denied);
@@ -436,7 +438,17 @@ async fn workerd_policy_binding_forwards_only_the_live_approved_read() -> anyhow
     let handler = get(move |headers: HeaderMap| async move {
         observed.fetch_add(1, Ordering::SeqCst);
         assert!(headers.get("authorization").is_none());
-        "received approved read"
+        let headers = [
+            (
+                "x-origin-label",
+                axum::http::HeaderValue::from_str("서울 café").expect("UTF-8"),
+            ),
+            (
+                "x-legacy-label",
+                axum::http::HeaderValue::from_bytes(b"caf\xe9").expect("field bytes"),
+            ),
+        ];
+        (headers, "received approved read")
     });
     let origin = tokio::spawn(async move {
         axum::serve(allowed, Router::new().route("/approved", handler))
