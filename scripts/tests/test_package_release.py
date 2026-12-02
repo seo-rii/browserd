@@ -6,7 +6,9 @@ import io
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -427,6 +429,25 @@ class PackageTests(unittest.TestCase):
         (repo / "deploy/unclassified.conf").write_text("setting")
         with patch.object(release, "ROOT", repo), self.assertRaises(release.PackageError):
             release.collect_payload(binaries, wheel, artifact, 1700000000)
+
+    def test_worker_units_select_their_backends_with_a_shared_mixed_environment(self):
+        deploy = SCRIPT.parents[1] / "deploy"
+        (self.root / "deploy").mkdir()
+        shutil.copy(deploy / "run-worker.sh", self.root / "deploy")
+        (self.root / "bin").mkdir()
+        worker = self.root / "bin/browser-worker"
+        worker.write_text("#!/bin/sh\nprintf '%s\\n' \"$BROWSERD_WORKER_BACKENDS\"\n")
+        worker.chmod(0o755)
+        # systemd applies the shared EnvironmentFile after the unit's Environment values.
+        env = {"BROWSERD_RELEASE_ROOT": str(self.root), "BROWSERD_WORKER_BACKENDS": "mixed",
+               "BROWSERD_KITESURF_CGROUP_ROOT": str(self.root)}
+        for unit, expected in [("browser-worker.service", "mixed"),
+                               ("kitesurf-only/browser-worker.service", "kitesurf")]:
+            with self.subTest(unit=unit):
+                lines = (deploy / "systemd" / unit).read_text().splitlines()
+                command, = [line.removeprefix("ExecStart=") for line in lines if line.startswith("ExecStart=")]
+                argv = [arg.replace("${BROWSERD_RELEASE_ROOT}", str(self.root)) for arg in shlex.split(command)]
+                self.assertEqual(subprocess.check_output(argv, env=env, text=True).strip(), expected)
 
     def test_epoch_helper_reads_both_actual_formats_without_mutating_state(self):
         helper_spec = importlib.util.spec_from_file_location("next_epochs", SCRIPT.parent.parent / "deploy/next_epochs.py")
