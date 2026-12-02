@@ -389,6 +389,28 @@ test("does not classify status-only routing failures as pre-dispatch", async () 
   assert.equal(transport.calls.length, 1);
 });
 
+test("unrecognized write errors preserve dispatch identity", async () => {
+  const replies = [
+    new Response(null, { status: 504 }),
+    jsonResponse(502, { message: "upstream unavailable" }),
+    jsonResponse(503, { error: { code: "queue_timeout", retryable: true } }),
+  ];
+  for (const reply of replies) {
+    const transport = scripted([reply, jsonResponse(202, wire("action_queued"))]);
+    const client = new BrowserdClient({
+      baseUrl: "https://api.example", fetch: transport.fetch, maxRetries: 1, sleep: async () => {},
+    });
+    await assert.rejects(client.createAction("ses-1", { action: { type: "click" } }), (error) => {
+      assert.ok(error instanceof DispatchUncertainError);
+      const headers = new Headers(transport.calls[0].init.headers);
+      assert.equal(error.requestId, headers.get("x-request-id"));
+      assert.equal(error.idempotencyKey, headers.get("idempotency-key"));
+      return true;
+    });
+    assert.equal(transport.calls.length, 1);
+  }
+});
+
 test("reports an undecodable mutating response as dispatch uncertainty", async () => {
   const transport = scripted([new Response("not-json", { status: 200 })]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });

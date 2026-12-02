@@ -493,6 +493,25 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "worker_unavailable")
         self.assertEqual(len(transport.calls), 1)
 
+    def test_unrecognized_write_errors_preserve_dispatch_identity(self):
+        replies = (
+            Response(504, {}, b""),
+            response(502, {"message": "upstream unavailable"}),
+            response(503, {"error": {"code": "queue_timeout", "retryable": True}}),
+        )
+        for reply in replies:
+            with self.subTest(reply=reply):
+                transport = ScriptedTransport([reply, response(202, wire("action_queued"))])
+                client = BrowserdClient(
+                    "https://api.example", transport=transport, max_retries=1, sleep=lambda _: None
+                )
+                with self.assertRaises(DispatchUncertainError) as raised:
+                    client.create_action("ses-1", {"action": {"type": "click"}})
+                self.assertEqual(len(transport.calls), 1)
+                headers = transport.calls[0][2]
+                self.assertEqual(raised.exception.request_id, headers["X-Request-Id"])
+                self.assertEqual(raised.exception.idempotency_key, headers["Idempotency-Key"])
+
     def test_undecodable_mutating_response_is_dispatch_uncertain(self):
         transport = ScriptedTransport([Response(200, {}, b"not-json")])
         client = BrowserdClient("https://api.example", transport=transport)
