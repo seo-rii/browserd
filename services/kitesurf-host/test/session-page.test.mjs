@@ -137,6 +137,28 @@ test("only connected nodes from this document can yield stamped element handles"
   await assert.rejects(run("resolveBrowserdNode", { nodeId: 2 }));
 });
 
+test("checked and pressed controls expose the true AX tristate in snapshots", async () => {
+  const { documentCommand } = await import("../session-dom.mjs");
+  const controls = [
+    ["checkbox", "checked", "true"], ["radio", "checked", "false"],
+    ["button", "pressed", "true"], ["checkbox", "checked", "mixed"],
+  ];
+  const children = controls.map((_, i) => ({ nodeType: 1, nodeId: i + 2 }));
+  const tree = { root: { nodeId: 1, children }, nodes: controls.map(([role, name, value], i) => ({
+    role: { value: role }, backendDOMNodeId: children[i].nodeId, properties: [
+      { name: "focusable", value: { type: "booleanOrUndefined", value: true } },
+      { name, value: { type: "tristate", value } },
+      { name: "autocomplete", value: { type: "token", value: "true" } },
+    ],
+  })) };
+  const pin = { target: { frameId: "main" }, page: { tryCall: { getRect: async () => null } } };
+  const { nodes } = await documentCommand({}, { method: "Kitesurf.snapshotBrowserdPage" },
+    pin, () => true, async () => tree);
+  assert.deepEqual(nodes.map(node => node.states), [
+    ["focusable", "checked"], ["focusable"], ["focusable", "pressed"], ["focusable"],
+  ]);
+});
+
 test("nodes in the current snapshot stay usable when old snapshots fill the registry", async () => {
   const { documentCommand } = await import("../session-dom.mjs");
   const element = nodeId => ({ nodeType: 1, nodeId, backendNodeId: nodeId, localName: "button" });

@@ -6757,8 +6757,7 @@ fn truncate_snapshot_string(value: &str) -> String {
     value[..end].to_owned()
 }
 
-/// The boolean AX properties set true on a node (e.g. `focusable`, `disabled`, `checked`), which
-/// the normalized schema exposes as the node's `states`.
+/// Enabled AX properties. CDP encodes active tristates such as `checked` as the string "true".
 fn ax_node_states(ax_node: &Value) -> Vec<String> {
     let Some(properties) = ax_node.get("properties").and_then(Value::as_array) else {
         return Vec::new();
@@ -6767,12 +6766,11 @@ fn ax_node_states(ax_node: &Value) -> Vec<String> {
         .iter()
         .filter_map(|property| {
             let name = property.get("name").and_then(Value::as_str)?;
-            let is_true = property
-                .get("value")
-                .and_then(|value| value.get("value"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            is_true.then(|| name.to_owned())
+            let ax_value = property.get("value")?;
+            let value = ax_value.get("value")?;
+            let active = value.as_bool() == Some(true)
+                || (ax_value["type"] == "tristate" && value.as_str() == Some("true"));
+            active.then(|| name.to_owned())
         })
         .collect()
 }
@@ -7483,6 +7481,27 @@ mod tests {
         assert!(!ledger.quiet_for(quiet, settled + quiet * 3, floor));
         ledger = NetworkActivity::quiet_at(settled + quiet * 3);
         assert!(ledger.quiet_for(quiet, settled + quiet * 4, floor));
+    }
+
+    #[test]
+    fn snapshot_includes_only_active_tristate_ax_properties() {
+        for (name, value, active) in [
+            ("checked", "true", true),
+            ("checked", "false", false),
+            ("pressed", "true", true),
+            ("pressed", "mixed", false),
+        ] {
+            let node = json!({"properties": [
+                {"name": "focusable", "value": {"type": "booleanOrUndefined", "value": true}},
+                {"name": name, "value": {"type": "tristate", "value": value}},
+                {"name": "autocomplete", "value": {"type": "token", "value": "true"}}
+            ]});
+            let mut expected = vec!["focusable"];
+            if active {
+                expected.push(name);
+            }
+            assert_eq!(ax_node_states(&node), expected);
+        }
     }
 
     #[test]
