@@ -50,15 +50,15 @@ pub(super) fn configured_routes(app: &AppState) -> anyhow::Result<Router> {
 }
 
 fn broker_routes(broker: Broker) -> Router {
-    let weak = Arc::downgrade(&broker.entries);
+    let weak = Arc::downgrade(&broker.grants);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(entries) = weak.upgrade() else {
+            let Some(grants) = weak.upgrade() else {
                 break;
             };
-            if let Ok(mut entries) = entries.lock() {
-                reap(&mut entries);
+            if let Ok(mut grants) = grants.lock() {
+                reap(&mut grants.issued);
             }
         }
     });
@@ -83,7 +83,29 @@ struct Broker {
     app: AppState,
     slots: Arc<Semaphore>,
     expected_digest: Option<[u8; 32]>,
-    entries: Arc<Mutex<HashMap<[u8; 32], Entry>>>,
+    grants: Arc<Mutex<Grants>>,
+}
+
+#[derive(Default)]
+struct Grants {
+    issued: HashMap<[u8; 32], Entry>,
+    opening: HashMap<EgressFence, OpeningSession>,
+}
+
+impl Grants {
+    fn finish(&mut self, key: &[u8; 32]) -> bool {
+        if self.issued.get(key).is_some_and(|entry| !entry.finish()) {
+            return false;
+        }
+        self.issued.remove(key);
+        true
+    }
+}
+
+struct OpeningSession {
+    instance_id: Uuid,
+    generation: NonZeroU64,
+    ended: bool,
 }
 
 struct Entry {
@@ -124,13 +146,13 @@ impl Broker {
         Self {
             app,
             slots: Arc::new(Semaphore::new(capacity)),
-            entries: Arc::default(),
+            grants: Arc::default(),
             expected_digest,
         }
     }
 
-    fn entries(&self) -> Result<MutexGuard<'_, HashMap<[u8; 32], Entry>>, StatusCode> {
-        self.entries
+    fn grants(&self) -> Result<MutexGuard<'_, Grants>, StatusCode> {
+        self.grants
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
@@ -212,7 +234,7 @@ async fn issue(
         return Err(StatusCode::BAD_REQUEST);
     }
     let now = Instant::now();
-    reap(&mut *broker.entries()?);
+    reap(&mut broker.grants()?.issued);
     let slot = broker
         .slots
         .clone()
@@ -231,7 +253,7 @@ async fn issue(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let grant = grant.map_err(|_| StatusCode::CONFLICT)?;
     publish(
-        &broker,
+        &mut broker.grants()?.issued,
         grant,
         slot,
         None,
@@ -245,7 +267,7 @@ async fn issue(
 }
 
 fn publish(
-    broker: &Broker,
+    entries: &mut HashMap<[u8; 32], Entry>,
     grant: KitesurfReadGrant,
     slot: OwnedSemaphorePermit,
     session: Option<EgressFence>,
@@ -255,7 +277,6 @@ fn publish(
     let ticket = secret();
     let id = secret();
     let ticket_key = digest(&ticket);
-    let mut entries = broker.entries()?;
     let now = Instant::now();
     let deadline = deadline.min(now + grant.remaining_lifetime());
     let generation = scope.generation.clone();
@@ -303,13 +324,13 @@ async fn open_session(
         .safety_cache
         .with_fresh_snapshot(|_| ())
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let digest =
+    let binding_digest =
         super::parse_digest(&input.binding_digest_hex).map_err(|_| StatusCode::BAD_REQUEST)?;
     if input.profile != "public-web-default"
-        || digest == [0; 32]
+        || binding_digest == [0; 32]
         || broker
             .expected_digest
-            .is_some_and(|expected| expected != digest)
+            .is_some_and(|expected| expected != binding_digest)
         || input.instance_id.is_nil()
         || input.lease_id.is_empty()
         || input.lease_id.len() > 128
@@ -321,32 +342,66 @@ async fn open_session(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    reap(&mut *broker.entries()?);
-    let slot = broker
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let ttl = Duration::from_millis(input.ttl_millis);
+    // End can arrive while platform TLS setup is queued or running.
+    let slot = {
+        let mut grants = broker.grants()?;
+        reap(&mut grants.issued);
+        if grants.opening.contains_key(&input.egress_fence)
+            || grants
+                .issued
+                .values()
+                .any(|entry| entry.session.as_ref() == Some(&input.egress_fence))
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let slot = broker
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        grants.opening.insert(
+            input.egress_fence.clone(),
+            OpeningSession {
+                instance_id: input.instance_id,
+                generation: input.connection_generation,
+                ended: false,
+            },
+        );
+        slot
+    };
     tokio::task::spawn_blocking(move || {
-        let grant = broker
-            .app
-            .daemon
-            .kitesurf_session_grant(input.tenant_id, input.egress_fence.clone(), ttl)
-            .map_err(|_| StatusCode::CONFLICT)?;
+        let result = broker.app.daemon.kitesurf_session_grant(
+            input.tenant_id,
+            input.egress_fence.clone(),
+            ttl,
+        );
+        // A matching end and publication use the same lock, including route cleanup.
+        let mut grants = broker.grants()?;
+        let opening = grants
+            .opening
+            .remove(&input.egress_fence)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let grant = result.map_err(|_| StatusCode::CONFLICT)?;
         let scope = LeaseScope {
             lease_id: input.lease_id,
             instance_id: input.instance_id,
             generation: input.connection_generation.to_string(),
         };
-        publish(
-            &broker,
+        let issued = publish(
+            &mut grants.issued,
             grant,
             slot,
             Some(input.egress_fence),
             scope,
             Instant::now() + ttl,
-        )
+        )?;
+        if opening.ended {
+            // The ticket is still private. The reaper retains any undrained route.
+            grants.finish(&digest(&issued.ticket));
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(issued)
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -408,17 +463,24 @@ async fn end_session(
     Json(input): Json<SessionIdRequest>,
 ) -> Result<StatusCode, StatusCode> {
     authorize_session(&broker, &headers, &input.egress_fence)?;
-    let mut entries = broker.entries()?;
+    let mut grants = broker.grants()?;
+    if let Some(opening) = grants.opening.get_mut(&input.egress_fence) {
+        if opening.instance_id != input.instance_id
+            || opening.generation != input.connection_generation
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        opening.ended = true;
+        return Ok(StatusCode::ACCEPTED);
+    }
     if let Some(key) = session_key(
-        &entries,
+        &grants.issued,
         &input.egress_fence,
         input.instance_id,
         input.connection_generation,
-    )? {
-        if !entries[&key].finish() {
-            return Ok(StatusCode::ACCEPTED);
-        }
-        entries.remove(&key);
+    )? && !grants.finish(&key)
+    {
+        return Ok(StatusCode::ACCEPTED);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -437,9 +499,10 @@ async fn renew_session(
     if !(1..=300_000).contains(&input.ttl_millis) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut entries = broker.entries()?;
+    let mut grants = broker.grants()?;
+    let entries = &mut grants.issued;
     let key = session_key(
-        &entries,
+        entries,
         &input.egress_fence,
         input.instance_id,
         input.connection_generation,
@@ -496,7 +559,8 @@ async fn claim(
         .with_fresh_snapshot(|_| ())
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let ticket_key = credential(&headers)?;
-    let mut entries = broker.entries()?;
+    let mut grants = broker.grants()?;
+    let entries = &mut grants.issued;
     if entries.get(&ticket_key).is_none_or(|entry| {
         entry.unclaimed_lease.is_none()
             || input.profile
@@ -552,8 +616,8 @@ async fn read_active(
         .safety_cache
         .with_fresh_snapshot(|_| ())
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let entries = broker.entries()?;
-    let entry = entries.get(&key).ok_or(StatusCode::FORBIDDEN)?;
+    let grants = broker.grants()?;
+    let entry = grants.issued.get(&key).ok_or(StatusCode::FORBIDDEN)?;
     if entry.unclaimed_lease.is_some()
         || entry.scope.instance_id != input.instance_id
         || entry.scope.generation != input.generation
@@ -589,8 +653,9 @@ async fn forward(
 ) -> Result<Json<Reply>, StatusCode> {
     let key = credential(&headers)?;
     let (grant, expires, session) = {
-        let entries = broker.entries()?;
-        let entry = entries
+        let grants = broker.grants()?;
+        let entry = grants
+            .issued
             .get(&key)
             .filter(|e| e.unclaimed_lease.is_none() && e.scope.generation == input.generation)
             .ok_or(StatusCode::FORBIDDEN)?;
@@ -670,15 +735,13 @@ async fn end(
         return Err(StatusCode::BAD_REQUEST);
     }
     let key = credential(&headers)?;
-    let mut entries = broker.entries()?;
-    if let Some(entry) = entries.get(&key) {
+    let mut grants = broker.grants()?;
+    if let Some(entry) = grants.issued.get(&key) {
         if entry.unclaimed_lease.is_some() || entry.scope.generation != input.generation {
             return Err(StatusCode::FORBIDDEN);
         }
         // Revocation cancels in-flight transport. It never credits a browser slot.
-        if entry.finish() {
-            entries.remove(&key);
-        }
+        grants.finish(&key);
     }
     Ok(StatusCode::NO_CONTENT)
 }
