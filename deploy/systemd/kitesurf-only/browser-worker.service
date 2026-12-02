@@ -10,8 +10,7 @@ NotifyAccess=all
 User=browserd
 Group=browserd
 EnvironmentFile=/etc/browserd/browserd.env
-Environment=BROWSERD_WORKER_BACKENDS=kitesurf
-ExecStart=/bin/sh ${BROWSERD_RELEASE_ROOT}/deploy/run-worker.sh
+ExecStart=/usr/bin/env BROWSERD_WORKER_BACKENDS=kitesurf /bin/sh ${BROWSERD_RELEASE_ROOT}/deploy/run-worker.sh
 StateDirectory=browserd/worker browserd/worker/actions browserd/worker/artifacts
 StateDirectoryMode=0700
 Delegate=cpu memory pids
