@@ -170,9 +170,10 @@ fn admission(
 fn assert_original_request(
     fixture: &Fixture,
     operation: &browserd_api::OperationEnvelope,
+    submitted: &browserd_api::SessionCreateRequest,
 ) -> [u8; 32] {
-    let original = serde_json::to_value(shared_body()).unwrap();
-    let expected_hash = *CanonicalRequestHash::from_json(&original).as_bytes();
+    let original = serde_json::to_value(submitted).unwrap();
+    let expected_hash = *CanonicalRequestHash::from_session_create(&original).as_bytes();
     let stored = fixture
         .pg
         .get(fixture.principal.tenant_id(), operation.id())
@@ -197,7 +198,7 @@ fn force_dedicated_new_admission_charges_actual_profile_without_rewriting_client
         operation.session().unwrap().effective_isolation,
         IsolationProfile::DedicatedProcess
     );
-    let hash = assert_original_request(&fixture, &operation);
+    let hash = assert_original_request(&fixture, &operation, &shared_body());
     let admission = admission(&fixture, &operation).unwrap();
     assert_eq!(admission.request().canonical_request_hash(), hash);
     assert_eq!(admission.request().profile_digest(), DEDICATED_PROFILE);
@@ -254,7 +255,7 @@ fn density_one_floor_remains_dedicated_after_force_flag_is_relaxed() {
         operation.session().unwrap().effective_isolation,
         IsolationProfile::DedicatedProcess
     );
-    assert_original_request(&fixture, &operation);
+    assert_original_request(&fixture, &operation, &shared_body());
     let admission = admission(&fixture, &operation).unwrap();
     assert_eq!(admission.request().profile_digest(), DEDICATED_PROFILE);
     assert_eq!(admission.request().resources(), budget(3));
@@ -265,11 +266,15 @@ fn relaxed_safety_retry_preserves_original_reservation_and_new_admission_uses_ne
     let fixture = fixture();
     let safety = safety(&fixture, true);
     fixture.peers[1].lost_commit.store(true, Ordering::SeqCst);
+    // Chromium can honor a shared-context request once the dedicated floor is lifted.
+    let mut body = shared_body();
+    body.backend = Some(browserd_core::SessionBackend::Chromium);
+    let wire = serde_json::to_string(&body).unwrap();
     let key = Uuid::new_v4().to_string();
     let api = router(&fixture, &safety);
-    let first = create(&fixture, &api, &key);
+    let first = fixture.create_with_body(&api, &key, &wire);
     assert_eq!(first.state(), CreateOperationState::Creating);
-    let hash = assert_original_request(&fixture, &first);
+    let hash = assert_original_request(&fixture, &first, &body);
     let token = fixture.peers[1]
         .rows
         .lock()
@@ -300,14 +305,14 @@ fn relaxed_safety_retry_preserves_original_reservation_and_new_admission_uses_ne
     );
     std::thread::sleep(Duration::from_millis(200));
     let api = router(&fixture, &safety);
-    let recovered = create(&fixture, &api, &key);
+    let recovered = fixture.create_with_body(&api, &key, &wire);
     assert_eq!(recovered.id(), first.id());
     assert_eq!(recovered.state(), CreateOperationState::Succeeded);
     assert_eq!(
         recovered.session().unwrap().effective_isolation,
         IsolationProfile::DedicatedProcess
     );
-    assert_eq!(assert_original_request(&fixture, &recovered), hash);
+    assert_eq!(assert_original_request(&fixture, &recovered, &body), hash);
     let recovered_admission = admission(&fixture, &recovered).unwrap();
     let recovered_reservation = recovered_admission.reservation().unwrap();
     assert_eq!(
@@ -328,13 +333,13 @@ fn relaxed_safety_retry_preserves_original_reservation_and_new_admission_uses_ne
         token
     );
     assert_eq!(fixture.peers[1].commits.load(Ordering::SeqCst), 1);
-    let fresh = create(&fixture, &api, &Uuid::new_v4().to_string());
+    let fresh = fixture.create_with_body(&api, &Uuid::new_v4().to_string(), &wire);
     assert_eq!(fresh.state(), CreateOperationState::Succeeded);
     assert_eq!(
         fresh.session().unwrap().effective_isolation,
         IsolationProfile::SharedContext
     );
-    assert_original_request(&fixture, &fresh);
+    assert_original_request(&fixture, &fresh, &body);
     let fresh_admission = admission(&fixture, &fresh).unwrap();
     assert_eq!(fresh_admission.request().profile_digest(), SHARED_PROFILE);
     assert_eq!(fresh_admission.request().resources(), budget(1));
@@ -352,7 +357,7 @@ fn uninitialized_safety_blocks_new_fleet_admission_before_worker_observation_or_
         &Uuid::new_v4().to_string(),
     );
     assert_eq!(operation.state(), CreateOperationState::Creating);
-    assert_original_request(&fixture, &operation);
+    assert_original_request(&fixture, &operation, &shared_body());
     assert!(admission(&fixture, &operation).is_none());
     for peer in &fixture.peers {
         assert_eq!(peer.capacity_reads.load(Ordering::SeqCst), 0);
@@ -381,7 +386,7 @@ fn stopped_network_class_blocks_new_admission_before_capacity_or_browser_effects
     assert_eq!(operation.state(), CreateOperationState::Failed);
     assert_eq!(operation.failure().unwrap().code, "network_policy_denied");
     assert!(operation.session().is_none());
-    assert_original_request(&fixture, &operation);
+    assert_original_request(&fixture, &operation, &shared_body());
     assert!(admission(&fixture, &operation).is_none());
     for peer in &fixture.peers {
         assert_eq!(peer.capacity_reads.load(Ordering::SeqCst), 0);
