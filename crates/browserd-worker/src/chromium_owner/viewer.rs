@@ -313,7 +313,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 }
             }
             ViewerOperation::Stop => {
-                if self.viewer.streams.remove(page).is_some() {
+                if self.viewer.streams.contains_key(page) {
                     self.command_event_first(
                         "Page.stopScreencast",
                         json!({}),
@@ -323,6 +323,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         None,
                     )
                     .await?;
+                    self.viewer.streams.remove(page);
                 }
             }
             ViewerOperation::Frame => {

@@ -51,6 +51,7 @@ export class BrowserViewer {
   #control = null;
   #inputSequence = 0;
   #latestTransformEpoch = -1n;
+  #selectedPageId = null;
   #setInterval;
   #clearInterval;
   #heartbeat = null;
@@ -106,6 +107,7 @@ export class BrowserViewer {
     }
     this.#setPhase("ticketing");
     this.#latestTransformEpoch = -1n;
+    this.#selectedPageId = null;
 
     let ticketResponse;
     try {
@@ -252,6 +254,8 @@ export class BrowserViewer {
     try {
       const frame = parseFrame(data, this.#frameLimits);
       this.#send({ type: "ack", frame_id: frame.frameId.toString() });
+      if (frame.metadata.page_id && this.#selectedPageId &&
+          frame.metadata.page_id !== this.#selectedPageId) return;
       if (frame.transformEpoch < this.#latestTransformEpoch) {
         return;
       }
@@ -284,6 +288,10 @@ export class BrowserViewer {
       return;
     }
 
+    if (typeof message.page_id === "string" && message.page_id !== this.#selectedPageId) {
+      this.#selectedPageId = message.page_id;
+      this.#latestTransformEpoch = -1n;
+    }
     if (message.controller === "human") {
       if (
         !Number.isSafeInteger(message.lease_epoch) ||

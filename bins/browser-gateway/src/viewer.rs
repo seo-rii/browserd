@@ -588,7 +588,9 @@ impl AttachmentInner {
             .state
             .lock()
             .map_err(|_| ViewerAttachError::BackendUnavailable)?;
-        if snapshot.frame_transform_id < state.transform_epoch {
+        if state.page_id.as_ref() == Some(&snapshot.page_id)
+            && snapshot.frame_transform_id < state.transform_epoch
+        {
             return Err(ViewerAttachError::StalePlacement);
         }
         let changed = state.control.as_ref() != Some(&snapshot.control)

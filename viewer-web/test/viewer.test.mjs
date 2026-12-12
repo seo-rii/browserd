@@ -275,3 +275,23 @@ test("invalid messages use a browser-permitted application close code", async ()
     assert.equal(viewer.state.phase, "disconnected");
   }
 });
+
+test("joining another page accepts its existing epoch and drops late frames for the old page", async () => {
+  const { viewer, frames } = newViewer();
+  await viewer.connect();
+  const socket = FakeSocket.instances[0];
+  socket.open();
+  const select = (page, epoch) => socket.receive(JSON.stringify({
+    type: "control_changed", controller: "agent", lease_epoch: 0, page_id: page, frame_transform_id: epoch,
+  }));
+  const frame = (page, epoch) => socket.receive(encodeFrameForTest({
+    frameId: 1n, transformEpoch: BigInt(epoch),
+    metadata: { page_id: page, width: 2, height: 2 }, jpeg: new Uint8Array([1]),
+  }).buffer);
+  select("page-a", 8);
+  frame("page-a", 8);
+  select("page-b", 3);
+  frame("page-a", 9);
+  frame("page-b", 3);
+  assert.deepEqual(frames.map((f) => f.metadata.page_id), ["page-a", "page-b"]);
+});
