@@ -132,7 +132,7 @@ test("matches every API public route with escaped identifiers and bounded query 
   const transport = scripted(responses);
   const client = new BrowserdClient({ baseUrl: "https://api.example/", token: "secret", fetch: transport.fetch });
 
-  await client.createSession({ isolation: "shared_context" }, { idempotencyKey: "idem-session", waitMs: 500 });
+  await client.createSession({ isolation: "shared_context" }, { idempotencyKey: "idem-session" });
   await client.getOperation("op/a");
   await client.cancelOperation("op/a");
   await client.listSessions({ lifecycle: "ready", limit: 50, pageToken: "next token" });
@@ -144,7 +144,7 @@ test("matches every API public route with escaped identifiers and bounded query 
   await client.createPage("ses/a", { url: "about:blank" });
   await client.closePage("ses/a", "pg/a");
   await client.activatePage("ses/a", "pg/a");
-  await client.createAction("ses/a", { action: { type: "navigate", url: "https://example.com" } }, { idempotencyKey: "idem-action", waitMs: 30_000 });
+  await client.createAction("ses/a", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "navigate", url: "https://example.com" } }, { idempotencyKey: "idem-action", waitMs: 30_000 });
   await client.getAction("ses/a", "act/a");
   await client.cancelAction("ses/a", "act/a");
   await client.resolveAction("ses/a", "act/a", { resolution: "abandoned", basis: "caller_choice" });
@@ -171,6 +171,7 @@ test("matches every API public route with escaped identifiers and bounded query 
     ["POST", "/v1/sessions/ses%2Fa/artifacts/art%2Fa/download"],
     ["GET", "/v1/approvals"], ["GET", "/v1/approvals/apr%2Fa"], ["POST", "/v1/approvals/apr%2Fa/decision"],
   ]);
+  assert.equal(new Headers(transport.calls[12]!.init.headers).get("prefer"), "wait=30000");
   assert.equal(new URL(transport.calls[3]!.url).searchParams.get("page_token"), "next token");
   assert.equal(new URL(transport.calls[21]!.url).searchParams.get("limit"), "20");
   assert.equal(new URL(transport.calls[21]!.url).searchParams.get("page_token"), "next page");
@@ -215,13 +216,18 @@ test("validates base URL and never propagates credentials, token, query, or frag
 test("sets authorization, request ID, idempotency and Prefer headers", async () => {
   const transport = scripted([jsonResponse(202, wire("operation_queued", { id: "op-1" }, "trace-1"))]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", token: "token", fetch: transport.fetch });
-  await client.createSession({ backend: "chromium", requires_file_transfer: false }, { requestId: "req-1", idempotencyKey: "idem-1", waitMs: 123 });
+  await client.createSession({ backend: "chromium", requires_file_transfer: false }, { requestId: "req-1", idempotencyKey: "idem-1" });
   assert.deepEqual(JSON.parse(String(transport.calls[0]!.init.body)), { backend: "chromium" });
   const headers = new Headers(transport.calls[0]!.init.headers);
   assert.equal(headers.get("authorization"), "Bearer token");
   assert.equal(headers.get("x-request-id"), "req-1");
   assert.equal(headers.get("idempotency-key"), "idem-1");
-  assert.equal(headers.get("prefer"), "wait=123");
+  assert.equal(headers.has("prefer"), false);
+  for (const waitMs of [0, 500]) {
+    // @ts-expect-error wait is action-only, even from JavaScript callers
+    await assert.rejects(client.createSession({}, { waitMs }), TypeError);
+  }
+  assert.equal(transport.calls.length, 1);
 
   const read = scripted([jsonResponse(200, wire("session", { id: "ses-1" }))]);
   const readClient = new BrowserdClient({ baseUrl: "https://api.example", fetch: read.fetch });
@@ -247,7 +253,7 @@ test("never replays a mutating action after transport dispatch uncertainty", asy
   const transport = scripted([new TypeError("connection reset"), jsonResponse(200, { status: "succeeded" })]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, maxRetries: 3 });
   await assert.rejects(
-    client.createAction("ses-1", { action: { type: "click", node_ref: "node-1" } }, { idempotencyKey: "idem-1", requestId: "req-1" }),
+    client.createAction("ses-1", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "click", node_ref: "node-1" } }, { idempotencyKey: "idem-1", requestId: "req-1" }),
     (error: unknown) => error instanceof DispatchUncertainError && error.idempotencyKey === "idem-1",
   );
   assert.equal(transport.calls.length, 1);
@@ -341,7 +347,7 @@ test("retries artifact listing as a read while preserving pagination and request
 test("returns OUTCOME_UNKNOWN as a terminal value and never replays it", async () => {
   const transport = scripted([jsonResponse(200, wire("action_unknown", { action_id: "act-1" }, "trace-3"))]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, maxRetries: 3 });
-  const result = await client.createAction("ses-1", { action: { type: "click" } });
+  const result = await client.createAction("ses-1", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "click" } });
   assert.equal(result.status, "outcome_unknown");
   assert.equal(result.action_id, "act-1");
   assert.equal(client.isOutcomeUnknown(result), true);
@@ -356,7 +362,7 @@ test("retries reads and explicitly pre-dispatch errors, retaining one idempotenc
 
   const action = scripted([jsonResponse(503, { error: { code: "action_admission_timeout", message: "not dispatched", retryable: true, details: {}, trace_id: "t2" } }), jsonResponse(202, wire("action_queued", { action_id: "act-1" }))]);
   const actionClient = new BrowserdClient({ baseUrl: "https://api.example", fetch: action.fetch, maxRetries: 1, sleep: async () => {} });
-  await actionClient.createAction("ses-1", { action: { type: "screenshot" } });
+  await actionClient.createAction("ses-1", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "screenshot" } });
   assert.equal(action.calls.length, 2);
   const keys = action.calls.map((call) => new Headers(call.init.headers).get("idempotency-key"));
   assert.ok(keys[0]);
@@ -383,7 +389,7 @@ test("does not classify status-only routing failures as pre-dispatch", async () 
     sleep: async () => {},
   });
   await assert.rejects(
-    client.createAction("ses-1", { action: { type: "click" } }),
+    client.createAction("ses-1", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "click" } }),
     (error: unknown) => error instanceof BrowserdError && error.code === "worker_unavailable",
   );
   assert.equal(transport.calls.length, 1);
@@ -400,7 +406,7 @@ test("unrecognized write errors preserve dispatch identity", async () => {
     const client = new BrowserdClient({
       baseUrl: "https://api.example", fetch: transport.fetch, maxRetries: 1, sleep: async () => {},
     });
-    await assert.rejects(client.createAction("ses-1", { action: { type: "click" } }), (error) => {
+    await assert.rejects(client.createAction("ses-1", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "click" } }), (error) => {
       assert.ok(error instanceof DispatchUncertainError);
       const headers = new Headers(transport.calls[0].init.headers);
       assert.equal(error.requestId, headers.get("x-request-id"));
@@ -415,7 +421,7 @@ test("reports an undecodable mutating response as dispatch uncertainty", async (
   const transport = scripted([new Response("not-json", { status: 200 })]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
   await assert.rejects(
-    client.createAction("ses-1", { action: { type: "click" } }, { requestId: "req-bad" }),
+    client.createAction("ses-1", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "click" } }, { requestId: "req-bad" }),
     (error: unknown) => error instanceof DispatchUncertainError && error.requestId === "req-bad",
   );
   assert.equal(transport.calls.length, 1);

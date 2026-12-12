@@ -95,14 +95,20 @@ const { download_token } = await client.createArtifactDownloadToken(sessionId, a
 const bytes = await client.getArtifactContent(sessionId, artifactId, download_token);
 ```
 
+Use a Chromium session for the following three examples. Session creation
+returns an operation. Poll with `waitForOperation` if necessary. The wait
+preference is supported only on action submission.
+
 Attach available artifacts from the same session to a file input obtained with
 `query_all`. The capability needs `browser:act` and `artifact:read`. File paths
 are managed by the server; send only artifact IDs. Upload basenames are preserved.
 
 ```ts
 await client.createAction(sessionId, {
-  page_id: pageId,
-  action: { type: "set_files", node_ref: inputNodeRef, artifact_ids: [artifactId] },
+  "page_id": pageId,
+  "if_session_incarnation": sessionIncarnation,
+  "execution_timeout_ms": 30000,
+  "action": { "type": "set_files", "node_ref": inputNodeRef, "artifact_ids": [artifactId] }
 });
 ```
 
@@ -112,8 +118,10 @@ Send the reference and node handle; keep the value in the worker's private provi
 
 ```ts
 await client.createAction(sessionId, {
-  page_id: pageId,
-  action: { type: "fill_secret", node_ref: inputNodeRef, secret_ref: "login/password" },
+  "page_id": pageId,
+  "if_session_incarnation": sessionIncarnation,
+  "execution_timeout_ms": 30000,
+  "action": { "type": "fill_secret", "node_ref": inputNodeRef, "secret_ref": "login/password" }
 });
 ```
 
@@ -125,7 +133,10 @@ It creates a new session and requires the same tenant and Chromium artifact.
 
 ```ts
 await client.createAction(sessionId, {
-  action: { type: "checkpoint", origins: ["https://example.test"] },
+  "page_id": pageId,
+  "if_session_incarnation": sessionIncarnation,
+  "execution_timeout_ms": 30000,
+  "action": { "type": "checkpoint", "origins": ["https://example.test"] }
 });
 // After polling the action and reading its checkpoint_ref:
 await client.createSession({ ...sessionOptions, checkpoint_ref: checkpointRef });

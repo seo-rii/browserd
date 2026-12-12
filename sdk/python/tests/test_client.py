@@ -134,7 +134,7 @@ class ClientTests(unittest.TestCase):
         responses = [response(200, wire(name)) for name in ["operation_queued", "operation_queued", "operation_queued", "sessions", "session", "session", "ownership", "ownership", "pages", "page", "page_deleted", "page", "action_queued", "action_queued", "action_queued", "action_queued", "event_page", "viewer_ticket", "artifact", "artifact", "artifact_download", "approvals", "approval", "approval"]]
         transport = ScriptedTransport(responses)
         client = BrowserdClient("https://api.example/", token="secret", transport=transport)
-        client.create_session({"backend": "chromium", "requires_file_transfer": False}, idempotency_key="idem-session", wait_ms=500)
+        client.create_session({"backend": "chromium", "requires_file_transfer": False}, idempotency_key="idem-session")
         self.assertEqual(json.loads(transport.calls[-1][3]), {"backend": "chromium"})
         client.get_operation("op/a")
         client.cancel_operation("op/a")
@@ -154,7 +154,7 @@ class ClientTests(unittest.TestCase):
         client.create_action(
             "ses/a",
             {"action": {"type": "navigate"}},
-            idempotency_key="idem-action",
+            idempotency_key="idem-action", wait_ms=500,
         )
         client.get_action("ses/a", "act/a")
         client.cancel_action("ses/a", "act/a")
@@ -212,7 +212,11 @@ class ClientTests(unittest.TestCase):
         headers = transport.calls[0][2]
         self.assertEqual(headers["Authorization"], "Bearer secret")
         self.assertEqual(headers["Idempotency-Key"], "idem-session")
-        self.assertEqual(headers["Prefer"], "wait=500")
+        self.assertNotIn("Prefer", headers)
+        self.assertEqual(transport.calls[12][2]["Prefer"], "wait=500")
+        for wait_ms in (0, 500):
+            with self.assertRaises(TypeError):
+                client.create_session({}, wait_ms=wait_ms)
         self.assertTrue(headers["X-Request-Id"])
         approval_query = __import__("urllib.parse").parse.urlsplit(
             transport.calls[21][1]

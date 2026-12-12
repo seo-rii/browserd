@@ -36,11 +36,11 @@ ActionStatus = Literal[
 ]
 
 
-class Action(TypedDict, total=False):
+class Action(TypedDict):
     type: ActionType
 
 
-class ActionRequest(TypedDict, total=False):
+class ActionRequest(TypedDict):
     action: Action
     page_id: str
     if_session_incarnation: int
@@ -366,7 +366,6 @@ class BrowserdClient:
         *,
         request_id: str | None = None,
         idempotency_key: str | None = None,
-        wait_ms: int | None = None,
     ) -> Operation:
         if body.get("requires_file_transfer") is False:
             body = dict(body)
@@ -378,7 +377,6 @@ class BrowserdClient:
             replay="pre-dispatch",
             request_id=request_id,
             idempotency_key=idempotency_key,
-            wait_ms=wait_ms,
         ))
 
     def get_operation(
@@ -536,7 +534,7 @@ class BrowserdClient:
     def create_action(
         self,
         session_id: str,
-        body: Mapping[str, Any],
+        body: ActionRequest,
         *,
         request_id: str | None = None,
         idempotency_key: str | None = None,

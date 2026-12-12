@@ -32,7 +32,7 @@ export type ActionType =
   | "screenshot" | "pdf" | "scrape" | "checkpoint";
 
 export interface Action extends JsonObject { type: ActionType }
-export interface ActionRequest extends JsonObject { action: Action; page_id?: string; if_session_incarnation?: number; execution_timeout_ms?: number }
+export interface ActionRequest extends JsonObject { action: Action; page_id: string; if_session_incarnation: number; execution_timeout_ms: number }
 export interface ActionResponse extends JsonObject { action_id: string; status: ActionStatus; session_sequence: number; trace_id?: string; retryable?: false }
 export interface ApiEnvelope<T> { data: T; trace_id: string }
 export type Isolation = "shared_context" | "tenant_dedicated_shard" | "dedicated_process" | "dedicated_worker";
@@ -327,7 +327,8 @@ export class BrowserdClient {
     this.customSleep = options.sleep;
   }
 
-  async createSession(body: SessionCreateBody, options: RequestOptions = {}): Promise<Operation> {
+  async createSession(body: SessionCreateBody, options: Omit<RequestOptions, "waitMs"> = {}): Promise<Operation> {
+    if ("waitMs" in options) throw new TypeError("waitMs is only supported for actions. Use waitForOperation for sessions.");
     if (body.requires_file_transfer === false) {
       body = { ...body };
       delete body.requires_file_transfer;

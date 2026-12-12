@@ -91,6 +91,10 @@ ticket = client.create_artifact_download_token(session_id, artifact_id)
 data = client.get_artifact_content(session_id, artifact_id, ticket["download_token"])
 ```
 
+Use a Chromium session for the following three examples. Session creation
+returns an operation. Poll with `wait_for_operation` if necessary. The wait
+preference is supported only on action submission.
+
 Attach available artifacts from the same session to a file input obtained with
 `query_all`. The capability needs `browser:act` and `artifact:read`. File paths
 are managed by the server; send only artifact IDs. Upload basenames are preserved.
@@ -98,10 +102,12 @@ are managed by the server; send only artifact IDs. Upload basenames are preserve
 ```python
 client.create_action(session_id, {
     "page_id": page_id,
+    "if_session_incarnation": session_incarnation,
+    "execution_timeout_ms": 30000,
     "action": {
         "type": "set_files", "node_ref": input_node_ref,
-        "artifact_ids": [artifact_id],
-    },
+        "artifact_ids": [artifact_id]
+    }
 })
 ```
 
@@ -112,10 +118,12 @@ Send the reference and node handle; keep the value in the worker's private provi
 ```python
 client.create_action(session_id, {
     "page_id": page_id,
+    "if_session_incarnation": session_incarnation,
+    "execution_timeout_ms": 30000,
     "action": {
         "type": "fill_secret", "node_ref": input_node_ref,
-        "secret_ref": "login/password",
-    },
+        "secret_ref": "login/password"
+    }
 })
 ```
 
@@ -127,7 +135,10 @@ It creates a new session and requires the same tenant and Chromium artifact.
 
 ```python
 client.create_action(session_id, {
-    "action": {"type": "checkpoint", "origins": ["https://example.test"]},
+    "page_id": page_id,
+    "if_session_incarnation": session_incarnation,
+    "execution_timeout_ms": 30000,
+    "action": {"type": "checkpoint", "origins": ["https://example.test"]}
 })
 # After polling the action and reading its checkpoint_ref:
 client.create_session({**session_options, "checkpoint_ref": checkpoint_ref})
