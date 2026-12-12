@@ -594,9 +594,13 @@ synthetic inputs and do not substitute for a real release build or kernel gate.
 ## Single-host operating procedure
 
 Upgrade gateway and worker together: this change uses worker RPC protocol 33 and
-outbox migrations through `0004_event_notifications.sql`. Notification import
+outbox migrations through `0009_approval_routes.sql`. Notification import
 (`migrations/notifications/0001_worker_notification_import.sql`) and webhook
-delivery (`0005_webhook_delivery.sql`) use separate migration histories. Mixed
+delivery (through `0006_webhook_history.sql`) use separate migration histories.
+Stop old writers before upgrading. Migration 6 moves every existing successful
+receipt to its payload row, checks cardinality and recounts live endpoints.
+Migration 8 backfills retained usage events under a write lock. Budget for the
+index builds, back up all related tables together and rehearse on a copy first. Mixed
 binary/schema versions are outside the supported deployment contract. Retain both source journals and projection
 watermarks when planning a rollback; restoring older binaries alone does not undo
 the event schema changes.
@@ -613,7 +617,8 @@ viewer hosting and an existing delegated cgroup v2 subtree are prerequisites.
 2. Prepare private state and artifact directories with mode `0700` and ownership
    for the service UID. Configure the qualified cgroup subtree and runtime mounts.
    Audit WAL, control-event journal configuration and positive artifact quotas are
-   mandatory. An optional authenticated ClamAV Unix socket enables uploads; missing or failed scanning
+   mandatory. See [audit export](docs/audit-export.md) for the optional durable
+   drain and low-capacity alarm. An optional authenticated ClamAV Unix socket enables uploads; missing or failed scanning
    rejects uploads while generated captures use their separate provenance.
 3. With **all four daemons stopped**, calculate the next incarnation bindings:
 
@@ -1320,7 +1325,42 @@ the endpoint. Uncertain sends retain the same immutable event body and event ID
 for retry with a fresh attempt identity and signing timestamp. A lease/revision
 CAS makes stale completion unable to advance a replaced endpoint. Pending bodies
 survive endpoint deletion, gateway restart and event pruning. Successful delivery
-starts a fixed 24-hour acknowledgement/payload retention window.
+starts a fixed 24-hour acknowledgement/payload retention window. The immutable
+success receipt doubles as the completion audit. Byte capacity still applies.
+The acknowledged-history batch setting bounds expiry work per pass. Deleted
+endpoints retain revision and retry evidence but release their registry slot.
+Reactivation acquires a new slot. Each scan continues past failed tenants and
+revisits them on the next sweep.
+
+### Delivery and accounting operations
+
+`/metrics` exposes process counters under `browserd_gateway_`. Compare rates of
+`custody_examined_total`, `custody_advanced_total` and `custody_deferred_total`.
+Each copy and release counts as a separate step. The monitor waits 25 ms after
+progress, 250 ms when an unproductive page has a successor and one second at
+the end of an idle sweep. A failed scan backs off three seconds. Monitor
+`webhook_capacity_deferred_total` separately from `webhook_scan_errors_total`,
+`webhook_finish_errors_total` and `webhook_maintenance_errors_total`. A finished
+attempt records a durable outcome, including retries. Fleet counters report
+examined rows, successful renewals and failed passes. No scrape contacts a
+worker or scans a tenant queue.
+
+PostgreSQL derives `browserd_usage_event` in the same transaction as each
+qualifying event. It records one ready transition per session and one terminal
+outcome per action, including cancellations and unknown outcomes. Duplicate
+notifications and legacy terminal projections share the same key. The
+backfill starts with retained events. Keep this table across outbox cleanup,
+or export and deduplicate its primary keys before archiving older partitions.
+These operational counts do not measure wall time or billable execution.
+For a tenant and a half-open time range use the following parameterized query.
+
+```sql
+SELECT dimension, count(*) FROM browserd_usage_event
+WHERE tenant_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+GROUP BY dimension;
+```
+
+### Resuming delivery
 
 Resume uses `{"expected_revision":N,"mode":{"type":"continue"}}` for a normal
 suspension. GET reports an observed `gap_observation` if outbox retention overtakes
