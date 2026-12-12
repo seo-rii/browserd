@@ -1822,3 +1822,92 @@ async fn redis_fleet_concurrent_duplicate_debit_proofs_have_one_winner() {
     );
     delete_fixture(&f.base).await;
 }
+
+#[tokio::test]
+async fn redis_memory_and_reference_queue_agree_on_the_same_weighted_trace() {
+    use browserd_coordination::{MemoryCoordinationDatabase, MemoryGatewayActionStore};
+    use browserd_fleet::{FairQueue, QueueTime, QueuedOperation};
+    let mut tenants = [TenantId::new(), TenantId::new()];
+    tenants.sort();
+    let policy = GatewayFleetTenantPolicy::new(2, units(1024), 1024, 1024, 2048).expect("policy");
+    let rules = vec![GatewayFleetTenantRule::new(tenants[1].clone(), policy).expect("rule")];
+    let Some(f) = fixture("scheduler-parity", config(1, 128, rules)).await else {
+        return;
+    };
+    let memory = MemoryGatewayActionStore::attach(
+        MemoryCoordinationDatabase::default(),
+        StoreConfig::default(),
+    )
+    .with_fleet_admission_config(f.config.clone())
+    .expect("config");
+    let mut queue = FairQueue::new(1, 100, 200);
+    queue.set_weight(tenants[1].clone(), 2).expect("weight");
+    let stores: [&dyn GatewayActionCoordination; 2] = [&memory, f.store.as_ref()];
+    for store in stores {
+        let observation = GatewayFleetWorkerObservation::new(
+            f.identity.clone(),
+            1,
+            0,
+            units(128),
+            units(128),
+            WorkerReadiness::Ready,
+            COMPAT,
+            None,
+        )
+        .expect("worker");
+        store
+            .observe_fleet_worker(observation, Duration::from_secs(120))
+            .await
+            .expect("observe");
+    }
+    for _ in 0..12 {
+        for tenant in &tenants {
+            let req = request(tenant.clone());
+            queue
+                .enqueue(
+                    QueuedOperation::new(
+                        req.key().operation_id().clone(),
+                        tenant.clone(),
+                        1,
+                        QueueTime::new(1000),
+                    ),
+                    QueueTime::new(0),
+                )
+                .expect("enqueue");
+            for store in stores {
+                let first = store
+                    .enqueue_session_admission(req.clone())
+                    .await
+                    .expect("admit");
+                let retry = store
+                    .enqueue_session_admission(req.clone())
+                    .await
+                    .expect("retry");
+                assert_eq!(first.queue_sequence(), retry.queue_sequence());
+            }
+        }
+    }
+    for _ in 0..24 {
+        let turn = queue.dequeue(QueueTime::new(1)).expect("reference turn");
+        for store in stores {
+            let next = store
+                .reserve_next_session(Duration::from_secs(60))
+                .await
+                .expect("turn")
+                .expect("queued");
+            assert_eq!(next.request().key().operation_id(), turn.operation_id());
+            assert_eq!(next.request().key().tenant_id(), turn.tenant_id());
+        }
+        assert!(queue.complete(&turn));
+    }
+    for store in stores {
+        assert!(
+            store
+                .reserve_next_session(Duration::from_secs(60))
+                .await
+                .expect("drained")
+                .is_none()
+        );
+    }
+    delete_fixture(&f.base).await;
+}
