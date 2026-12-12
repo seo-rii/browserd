@@ -11,16 +11,20 @@ function performNodeAction(action, expectedUrl, value) {
     if (end === 60000 && value.codePointAt(end - 1) > 0xffff) end--;
     return {text: value.slice(0, end)};
   }
-  if (el.disabled || el.matches(':disabled')) return null;
-  if (action === 'click') {
-    if (typeof el.click !== 'function') return null;
-    el.scrollIntoView({block:'center',inline:'center'});
+  const enabled = () => !el.disabled && !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true';
+  if (!enabled()) return null;
+  const visible = () => {
     const rect = el.getBoundingClientRect();
     const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
     const right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
-    if (left >= right || top >= bottom || !live()) return null;
+    if (!(left < right && top < bottom) || !live()) return false;
     const hit = doc.elementFromPoint((left + right) / 2, (top + bottom) / 2);
-    if (!hit || (hit !== el && !el.contains(hit))) return null;
+    return hit === el || (hit && el.contains(hit));
+  };
+  if (action === 'click') {
+    if (typeof el.click !== 'function') return null;
+    el.scrollIntoView({block:'center',inline:'center'});
+    if (!visible()) return null;
     let delivered = false;
     const capture = event => { if (event.target === el) delivered = true; };
     el.addEventListener('click', capture, true);
@@ -28,25 +32,31 @@ function performNodeAction(action, expectedUrl, value) {
     return delivered ? {ok:true} : null;
   }
   if (action !== 'fill' || el.readOnly) return null;
+  el.scrollIntoView({block:'center',inline:'center'});
+  if (!visible() || !enabled()) return null;
+  const focused = () => doc.activeElement === el && visible() && enabled();
   const tag = el.tagName.toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA') {
     const acceptsText = () => tag === 'TEXTAREA' ||
       !['checkbox','radio','button','submit','reset','image','file','range','color','hidden'].includes(el.type);
     if (!acceptsText()) return null;
     el.focus();
-    if (!live() || !acceptsText() || el.disabled || el.readOnly || el.matches(':disabled')) return null;
+    if (!focused() || !acceptsText() || el.readOnly) return null;
     const proto = tag === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    const setter = descriptor?.set;
     if (setter) setter.call(el, value); else el.value = value;
     el.dispatchEvent(new Event('input', {bubbles:true}));
     if (!live()) return null;
     el.dispatchEvent(new Event('change', {bubbles:true}));
-    return el.value === value ? {ok:true} : null;
+    if (!live()) return null;
+    const actual = descriptor?.get ? descriptor.get.call(el) : el.value;
+    return actual === value ? {ok:true} : null;
   }
   if (!el.isContentEditable) return null;
   el.focus();
-  if (!live() || !el.isContentEditable) return null;
+  if (!focused() || !el.isContentEditable) return null;
   el.textContent = value;
   el.dispatchEvent(new Event('input', {bubbles:true}));
-  return el.textContent === value ? {ok:true} : null;
+  return live() && el.textContent === value ? {ok:true} : null;
 }

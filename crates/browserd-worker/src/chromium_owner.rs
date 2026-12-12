@@ -85,47 +85,11 @@ const NODE_TABLE_FUNCTION: &str = "function () { const rows = this.rows ? Array.
 const NODE_FOCUS_FUNCTION: &str = "function () { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis || typeof el.focus !== 'function' || el.matches(':disabled')) { return false; } el.focus(); return el.matches(':focus'); }";
 /// Blurs a resolved node for `blur`.
 const NODE_BLUR_FUNCTION: &str = "function () { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } el.blur(); return true; }";
-/// Sets a checkbox/radio input's checked state for `check`/`uncheck`, firing input/change only on
-/// a real change. Applies only to an enabled checkbox or radio input; any other element (or a
-/// disabled one) makes no DOM change and returns `false`, which the caller turns into a rejection
-/// so a `checked` property is never fabricated on an arbitrary node (BRD-013).
-const NODE_SET_CHECKED_FUNCTION: &str = "function (desired) { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } const type = (el.type || '').toLowerCase(); if ((el.tagName || '').toUpperCase() !== 'INPUT' || (type !== 'checkbox' && type !== 'radio')) { return false; } if (el.disabled || el.matches(':disabled')) { return false; } if (!!el.checked !== desired) { const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked'); if (desc && desc.set) { desc.set.call(el, desired); } else { el.checked = desired; } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return true; }";
-/// Fills a resolved node's value for `fill`. A text-bearing `<input>` or `<textarea>` is set
-/// through the native value setter so controlled (React-style) inputs observe the change; a
-/// `contenteditable` host has its text replaced. A disabled/readonly target or any other element
-/// (e.g. a plain `<div>`) makes no DOM change and returns `false`, so a mis-targeted fill never
-/// clobbers unrelated content (BRD-013). The value is never echoed back in the result.
-const NODE_FILL_FUNCTION: &str = r#"function (value) {
-  const el = this, doc = el.ownerDocument;
-  const live = () => el.isConnected && doc === document && doc.defaultView === globalThis;
-  if (!live()) return false;
-  const tag = (el.tagName || '').toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA') {
-    const blocked = ['checkbox','radio','button','submit','reset','image','file','range','color','hidden'];
-    const writable = () => !el.disabled && !el.matches(':disabled') && !el.readOnly &&
-      (tag !== 'INPUT' || !blocked.includes((el.type || '').toLowerCase()));
-    if (!writable()) return false;
-    el.focus();
-    if (!live() || !writable()) return false;
-    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(el, value); else el.value = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  }
-  if (el.isContentEditable) {
-    el.focus();
-    if (!live() || !el.isContentEditable) return false;
-    el.textContent = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    return true;
-  }
-  return false;
-}"#;
-/// Selects the requested option values in a resolved `<select>` for `select_option`. Applies only
-/// to an enabled `<select>`; any other element makes no DOM change and returns `false` (BRD-013).
-const NODE_SELECT_FUNCTION: &str = "function (values) { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } if ((el.tagName || '').toUpperCase() !== 'SELECT') { return false; } if (el.disabled || el.matches(':disabled')) { return false; } const wanted = new Set(values); for (const option of Array.from(el.options || [])) { option.selected = wanted.has(option.value); } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
+// Form helpers reject invalid targets with false before writing. A null result means
+// the control was replaced or the value was changed by an event listener after dispatch.
+const NODE_SET_CHECKED_FUNCTION: &str = include_str!("chromium_owner/form/check.js");
+const NODE_FILL_FUNCTION: &str = include_str!("chromium_owner/form/fill.js");
+const NODE_SELECT_FUNCTION: &str = include_str!("chromium_owner/form/select.js");
 /// Scrolls a connected frame-document node and requires stable geometry across three animation
 /// frames, within a 250 ms ceiling (also bounded by the action deadline). The final viewport
 /// point must hit the enabled element or its descendant. The owner maps frame-local coordinates through validated ancestor content quads before input.
@@ -5340,10 +5304,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         let applied = self
             .call_function_on_node(target_id, cdp_session_id, guarded, node_ref, call, deadline)
             .await?;
-        if applied == Value::Bool(true) {
-            Ok(json!({ "ok": true }))
-        } else {
-            Err(OwnerActorError::Rejected)
+        match applied {
+            Value::Bool(true) => Ok(json!({ "ok": true })),
+            Value::Bool(false) => Err(OwnerActorError::Rejected),
+            _ => Err(OwnerActorError::OutcomeUncertain),
         }
     }
 
