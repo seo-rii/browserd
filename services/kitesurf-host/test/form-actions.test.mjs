@@ -30,7 +30,8 @@ function fields(name) {
   };
   const code = readFileSync(new URL(name === "kite" ? kitesurf : chromium + name + ".js", import.meta.url), "utf8");
   const call = runInNewContext("document.defaultView = globalThis; (" + code + ")", context);
-  return { el, events, document, apply: arg => name === "kite"
+  return { el, events, document, readText: () => call.call(el, "text", document.location.href),
+    apply: arg => name === "kite"
     ? call.call(el, "fill", document.location.href, arg) : call.call(el, arg) };
 }
 
@@ -54,7 +55,7 @@ test("select validates the complete set before changing any option", () => {
 });
 
 test("a synchronous rollback or replacement is an uncertain mutation", () => {
-  for (const action of ["fill","check"]) {
+  for (const action of ["fill","check","kite"]) {
     const { el, apply } = fields(action);
     if (action === "check") el.type = "checkbox";
     const next = action === "check" ? true : "new";
@@ -89,3 +90,11 @@ for (const action of ["fill","kite"]) {
     assert.deepEqual(events, ["input","change"]);
   });
 }
+
+test("Kitesurf text keeps whole characters and counts the full UTF-8 input", () => {
+  const { el, readText } = fields("kite");
+  el.innerText = "가".repeat(65_535) + "🦀" + "나";
+  const result = readText();
+  assert.equal(result.text, "가".repeat(65_535));
+  assert.equal(result.original_bytes, Buffer.byteLength(el.innerText));
+});
