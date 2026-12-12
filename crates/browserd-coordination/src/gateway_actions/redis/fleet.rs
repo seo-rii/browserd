@@ -488,7 +488,9 @@ impl RedisGatewayActionStore {
                         .cleanup_proof
                         .as_ref()
                         .map(|proof| proof.reservation())
+                        .or(row.reservation.as_ref())
                         .filter(|token| token.worker_reservation_nonce().is_some())
+                        .filter(|token| !row.pending_cleanup.contains(token))
                     {
                         row.pending_cleanup.push(token.clone());
                     }

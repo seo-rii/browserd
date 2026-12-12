@@ -488,7 +488,8 @@ async fn redis_fleet_only_reserved_expiry_releases_capacity_exposed_unknown_stay
         )
         .await
         .expect("arm");
-    let reserved = reserve(&f, TenantId::new()).await;
+    let unrecorded = reserve(&f, TenantId::new()).await;
+    let reserved = record(&f, &unrecorded, 2).await;
     let expires = reserved
         .reservation()
         .expect("res")
@@ -509,6 +510,27 @@ async fn redis_fleet_only_reserved_expiry_releases_capacity_exposed_unknown_stay
         .expect("row");
     assert_eq!(current.state(), GatewaySessionAdmissionState::Expired);
     assert_eq!(current.reservation(), reserved.reservation());
+    let token = reserved.reservation().expect("worker token");
+    assert_eq!(current.pending_cleanup(), std::slice::from_ref(token));
+    let reopened = RedisGatewayActionStore::connect(
+        f.base.config.clone().with_fleet_admission(f.config.clone()),
+    )
+    .await
+    .expect("reopen after provider expiry");
+    let cleanup = reopened
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .expect("pending ACK on restart");
+    assert_eq!(cleanup.admissions(), std::slice::from_ref(&current));
+    reopened.ack_session_cleanup(token).await.expect("ACK");
+    assert_eq!(
+        reopened
+            .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+            .await
+            .expect("settled ACK")
+            .examined(),
+        0
+    );
     assert_eq!(
         f.store
             .get_session_admission(armed.request().key())

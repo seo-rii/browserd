@@ -44,6 +44,10 @@ placements under real RPC latency.
 
 A separate cleanup pass retries positive acknowledgement of released reservations
 using their worker, boot, operation, reservation, nonce and debit identities.
+If a gateway stops after recording a worker receipt but before arming a create,
+provider expiry queues this same acknowledgement. The worker may still reject
+it until its local reservation expires. A lost first receipt leaves no recorded
+worker nonce, so the gateway cannot acknowledge that token by inference.
 This process survives gateway restart and can complete after PostgreSQL purges the
 create body. Terminal admissions with outstanding projection or cleanup work stay
 retained. After the configured retention interval, bounded reclamation returns

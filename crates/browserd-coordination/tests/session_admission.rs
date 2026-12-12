@@ -544,6 +544,39 @@ async fn heavy_head_waits_for_credit_without_light_jobs_overtaking_its_fifo() {
 }
 
 #[tokio::test]
+async fn recorded_reservation_expiry_requires_cleanup_ack_before_reclamation() {
+    let f = Fixture::new(2, 1, vec![]);
+    f.observe().await;
+    let reserved = f.reserve(TenantId::new()).await;
+    let recorded = f
+        .store
+        .record_session_reservation(&reserved, f.reservation_proof(&reserved, 1))
+        .await
+        .unwrap();
+    let token = recorded.reservation().unwrap();
+    let key = recorded.request().key();
+    f.clock.set(START + 30_000);
+    let expired = f.store.get_session_admission(key).await.unwrap().unwrap();
+    assert_eq!(expired.state(), GatewaySessionAdmissionState::Expired);
+    assert_eq!(expired.pending_cleanup(), std::slice::from_ref(token));
+    f.clock.set(START + 30_000 + 86_401_000);
+    let pending = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .unwrap();
+    assert_eq!(pending.admissions(), std::slice::from_ref(&expired));
+    f.store.ack_session_cleanup(token).await.unwrap();
+    let settled = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .unwrap();
+    assert_eq!(settled.examined(), 0);
+    assert!(f.store.get_session_admission(key).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn reserved_expires_once_but_armed_unknown_holds_quota_until_positive_cleanup() {
     let f = Fixture::new(4, 1, vec![]);
     f.observe().await;
@@ -558,6 +591,7 @@ async fn reserved_expires_once_but_armed_unknown_holds_quota_until_positive_clea
         .unwrap();
     assert_eq!(expired.state(), GatewaySessionAdmissionState::Expired);
     assert_eq!(expired.reservation(), first.reservation());
+    assert!(expired.pending_cleanup().is_empty());
     assert_eq!(
         f.store
             .get_session_admission(first.request().key())

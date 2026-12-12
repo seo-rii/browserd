@@ -1695,6 +1695,13 @@ impl GatewaySessionAdmissionSnapshot {
         value.revision = next(self.revision)?;
         value.state = GatewaySessionAdmissionState::Expired;
         value.retired_at = Some(now);
+        // A gateway can persist the worker receipt and stop before arming the create.
+        // The provider releases capacity now, but the worker still needs an exact ACK.
+        if let Some(token) = &value.reservation
+            && token.worker_reservation_nonce.is_some()
+        {
+            value.pending_cleanup.push(token.clone());
+        }
         value.validate()?;
         Ok(value)
     }
