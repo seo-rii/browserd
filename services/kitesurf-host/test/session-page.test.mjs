@@ -296,3 +296,26 @@ test("hash and pushState repin reads without reviving references from a replaced
   target.navigateGeneration++;
   await assert.rejects(inspectNode((await call("inspect")).result.token));
 });
+
+test("snapshot bounds keep a bounded pipeline and preserve accessibility order", async () => {
+  const { documentCommand } = await import("../session-dom.mjs");
+  const ids = Array.from({ length: 100 }, (_, index) => 2 + index);
+  const tree = { root: { nodeId: 1, children: ids.map(nodeId => ({ nodeId, nodeType: 1 })) },
+    nodes: ids.map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: "link" } })) };
+  let active = 0, peak = 0, started = 0, resume;
+  const first = new Promise(resolve => { resume = resolve; });
+  const pin = { target: { frameId: "main" }, page: { tryCall: { getRect: async ({ nodeId }) => {
+    peak = Math.max(peak, ++active);
+    started++;
+    if (nodeId === ids[0]) await first;
+    else await Promise.resolve();
+    active--;
+    return { rect: { x: nodeId, y: 0, width: 1, height: 1 } };
+  } } } };
+  const pending = documentCommand({}, { method: "Kitesurf.snapshotBrowserdPage" }, pin, () => true, async () => tree);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(started, ids.length);
+  assert.equal(peak, 16);
+  resume();
+  assert.deepEqual((await pending).nodes.map(node => node.bounds.x), ids);
+});
