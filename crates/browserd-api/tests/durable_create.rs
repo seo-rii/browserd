@@ -1412,3 +1412,58 @@ fn file_transfer_requirement_pins_chromium_and_survives_a_router_restart()
     assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn reconciliation_continues_after_ambiguous_create_and_reaches_next_page()
+-> Result<(), Box<dyn Error>> {
+    let coordination = actor(MemoryCoordinationDatabase::default());
+    let tenant = TenantId::new();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for index in 0..65 {
+        let id = OperationId::new();
+        let accepted = now - chrono::Duration::milliseconds(65 - index);
+        let intent = RecoverableCreateIntent::new(
+            &id,
+            serde_json::to_value(decode_session_create(CREATE_JSON)?)?,
+            accepted,
+            accepted + chrono::Duration::seconds(30),
+            serde_json::json!({}),
+        )?;
+        coordination.claim_create(
+            ClaimCreateOperation::new(
+                tenant.clone(),
+                PrincipalId::new(),
+                id.clone(),
+                Uuid::new_v4().to_string(),
+                CanonicalRequestHash::new([44; 32]),
+                intent,
+            )?,
+            accepted,
+        )?;
+        ids.push(id);
+    }
+    let runtime = Arc::new(AmbiguousOnceRuntime {
+        calls: Mutex::new(Vec::new()),
+        first: AtomicBool::new(true),
+        session: SessionResource {
+            backend: browserd_core::SessionBackend::Chromium,
+            id: SessionId::new(),
+            lifecycle: SessionLifecycle::Ready,
+            incarnation: 1,
+            requested_isolation: browserd_core::IsolationProfile::SharedContext,
+            effective_isolation: browserd_core::IsolationProfile::SharedContext,
+            metadata: Default::default(),
+        },
+    });
+    let router = DurableApiRouter::new(Arc::clone(&runtime), coordination);
+    assert!(router.reconcile_pending(64).is_err());
+    assert_eq!(
+        runtime.calls.lock().map_err(|_| "calls poisoned")?.len(),
+        64
+    );
+    let next = router.reconcile_pending(64)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].id(), &ids[64]);
+    Ok(())
+}

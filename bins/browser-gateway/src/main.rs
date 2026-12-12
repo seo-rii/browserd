@@ -209,6 +209,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         viewer
     });
+    let action_probe = Arc::clone(&action_store);
     let mut runtime = GatewayWorkerRuntime::with_action_coordination(
         worker_client,
         placement,
@@ -262,12 +263,7 @@ async fn main() -> anyhow::Result<()> {
     readiness.set_worker_ready(initially_worker_ready);
     readiness.set_coordination_ready(true);
 
-    // Supervise dependencies and recover stranded work on a fixed interval (BRD-014, BRD-016):
-    // probe the worker for liveness and drive a bounded reconcile pass whose success or failure
-    // doubles as the coordination-health signal, then update advertised readiness through a
-    // hysteresis gate so a dependency that dies after startup is reflected (failing closed on a
-    // sustained outage) without flapping on a transient blip. The loop stops when the shutdown
-    // token is cancelled, so it never outlives graceful drain.
+    // Keep readiness probes independent from recovery of individual operations.
     let shutdown_token = CancellationToken::new();
     let webhook_monitor =
         webhooks.map(|(_, sender)| tokio::spawn(sender.run(shutdown_token.clone())));
@@ -415,6 +411,7 @@ async fn main() -> anyhow::Result<()> {
     // Expired terminal creates have their own indexed, 32-candidate store pass. Pending creates
     // and their outbox recovery run independently; the store retains ownership through timeouts.
     let create_retention_monitor = {
+        let coordination = coordination.clone();
         let shutdown = shutdown_token.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
@@ -432,9 +429,27 @@ async fn main() -> anyhow::Result<()> {
             }
         })
     };
-    let monitor = {
+    let create_monitor = {
         let api = Arc::clone(&api);
-        let runtime = Arc::clone(&runtime);
+        let shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {biased; ()=shutdown.cancelled()=>break, _=ticker.tick()=>{}}
+                let api = Arc::clone(&api);
+                let pass = tokio::task::spawn_blocking(move || {
+                    api.reconcile_pending(RECONCILE_SCAN_LIMIT)
+                });
+                tokio::select! {biased; ()=shutdown.cancelled()=>break, result=pass=>{
+                    if !matches!(result, Ok(Ok(_))) {
+                        eprintln!("browser gateway create recovery remains pending");
+                    }
+                }}
+            }
+        })
+    };
+    let monitor = {
         let readiness = Arc::clone(&readiness);
         let shutdown = shutdown_token.clone();
         let worker_probe = worker_rpc.clone();
@@ -458,11 +473,25 @@ async fn main() -> anyhow::Result<()> {
                             readiness.set_worker_ready(worker_gate.record(worker_healthy));
                         }
 
-                        let api = Arc::clone(&api);
-                        let reconcile = tokio::task::spawn_blocking(move || {
-                            api.reconcile_pending(RECONCILE_SCAN_LIMIT)
-                        })
-                        .await;
+                        let coordination = coordination.clone();
+                        let pg = tokio::task::spawn_blocking(move || coordination.get(&browserd_core::TenantId::new(), &browserd_core::OperationId::new()));
+                        let (pg, redis) = tokio::join!(pg,action_probe.probe_coordination());
+                        readiness.set_coordination_ready(coordination_gate.record(matches!(pg,Ok(Ok(_))) && redis.is_ok()));
+                    }
+                }
+            }
+        })
+    };
+    let event_monitor = {
+        let runtime = Arc::clone(&runtime);
+        let shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
                         let event_runtime = Arc::clone(&runtime);
                         let events = tokio::task::spawn_blocking(move || {
                             event_runtime.reconcile_pending_actions(RECONCILE_SCAN_LIMIT)?;
@@ -470,16 +499,6 @@ async fn main() -> anyhow::Result<()> {
                             event_runtime.reconcile_viewer_control_events(RECONCILE_SCAN_LIMIT.min(128))
                         })
                         .await;
-                        let coordination_healthy = matches!(reconcile, Ok(Ok(_)))
-                            && matches!(events, Ok(Ok(_)));
-                        readiness.set_coordination_ready(coordination_gate.record(coordination_healthy));
-                        match reconcile {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(error)) => {
-                                eprintln!("browser gateway reconcile pass failed: {error:?}");
-                            }
-                            Err(_) => eprintln!("browser gateway reconcile task panicked"),
-                        }
                         match events {
                             Ok(Ok(_)) => {}
                             Ok(Err(error)) => eprintln!("browser gateway event recovery failed: {error:?}"),
@@ -555,6 +574,8 @@ async fn main() -> anyhow::Result<()> {
     // Stop and drain the monitor loop before returning, so a failed serve does not leak it.
     shutdown_token.cancel();
     let _ = monitor.await;
+    let _ = create_monitor.await;
+    let _ = event_monitor.await;
     let _ = notification_monitor.await;
     let _ = custody_catchup_monitor.await;
     let _ = custody_monitor.await;
@@ -564,6 +585,8 @@ async fn main() -> anyhow::Result<()> {
     let _ = fleet_observer.await;
     if let Some(monitor) = webhook_monitor {
         let _ = monitor.await;
+        let _ = create_monitor.await;
+        let _ = event_monitor.await;
     }
     served
 }

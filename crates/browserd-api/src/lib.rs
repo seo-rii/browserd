@@ -3296,15 +3296,27 @@ where
     }
 
     pub fn reconcile_pending(&self, limit: usize) -> Result<Vec<OperationEnvelope>, ApiError> {
-        self.coordination
+        let pending = self
+            .coordination
             .scan_reconcilable(limit, Utc::now())
-            .map_err(Self::map_coordination_error)?
-            .into_iter()
-            .map(|snapshot| {
-                self.drive_pending(snapshot)
-                    .and_then(|snapshot| self.operation_envelope(snapshot))
-            })
-            .collect()
+            .map_err(Self::map_coordination_error)?;
+        let mut operations = Vec::with_capacity(pending.len());
+        let mut first_failure = None;
+        for snapshot in pending {
+            match self
+                .drive_pending(snapshot)
+                .and_then(|snapshot| self.operation_envelope(snapshot))
+            {
+                Ok(operation) => operations.push(operation),
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+        match first_failure {
+            Some(error) => Err(error),
+            None => Ok(operations),
+        }
     }
 
     pub fn cancel_operation_for_tenant(

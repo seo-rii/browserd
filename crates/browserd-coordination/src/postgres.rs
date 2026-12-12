@@ -25,6 +25,7 @@ pub struct PostgresCreateSessionStore {
     pool: PgPool,
     config: StoreConfig,
     janitor: Arc<tokio::sync::Semaphore>,
+    scan_after: Arc<tokio::sync::Mutex<Option<(DateTime<Utc>, Uuid)>>>,
 }
 
 impl PostgresCreateSessionStore {
@@ -34,6 +35,7 @@ impl PostgresCreateSessionStore {
             pool,
             config,
             janitor: Arc::new(tokio::sync::Semaphore::new(1)),
+            scan_after: Arc::default(),
         }
     }
 
@@ -361,16 +363,27 @@ impl CreateSessionCoordination for PostgresCreateSessionStore {
         if !(1..=1_000).contains(&limit) {
             return Err(CoordinationError::InvalidScanLimit);
         }
-        let limit = i64::try_from(limit).map_err(|_| CoordinationError::InvalidScanLimit)?;
-        sqlx::query(
+        let mut cursor = self.scan_after.lock().await;
+        let fetch = i64::try_from(limit + 1).map_err(|_| CoordinationError::InvalidScanLimit)?;
+        let mut rows = sqlx::query(
             "SELECT tenant_id, request_hash, operation_id, principal_id, state, revision, result, \
                     operation_error, dispatch_lease_token, dispatch_lease_expires_at, dispatch_generation, \
                     canonical_request, downstream_dedupe_key, accepted_at, admission_deadline, policy_context, \
                     created_at, updated_at, retain_until FROM browserd_create_session_operations \
-             WHERE state IN ('accepted', 'queued', 'reserving') \
-                OR (state = 'creating' AND dispatch_lease_expires_at <= clock_timestamp()) \
+             WHERE (state IN ('accepted', 'queued', 'reserving') \
+                OR (state = 'creating' AND dispatch_lease_expires_at <= clock_timestamp())) \
+               AND ($2::timestamptz IS NULL OR (created_at, operation_id) > ($2, $3::uuid)) \
              ORDER BY created_at, operation_id LIMIT $1",
-        ).bind(limit).fetch_all(&self.pool).await?.iter().map(snapshot_from_row).collect()
+        ).bind(fetch).bind(cursor.map(|(at,_)| at)).bind(cursor.map(|(_,id)| id))
+         .fetch_all(&self.pool).await?;
+        *cursor = if rows.len() > limit {
+            rows.truncate(limit);
+            let last = rows.last().ok_or(CoordinationError::InvalidScanLimit)?;
+            Some((last.try_get("created_at")?, last.try_get("operation_id")?))
+        } else {
+            None
+        };
+        rows.iter().map(snapshot_from_row).collect()
     }
 
     async fn renew_dispatch_lease(
