@@ -2538,6 +2538,20 @@ pub trait RuntimeApiBackend: Send + Sync {
         false
     }
 
+    /// Read an existing worker receipt after the admission deadline. Implementations must
+    /// never allocate a new session here. Missing evidence leaves the outcome uncertain.
+    fn inspect_create_session(
+        &self,
+        _authority: &CreateAuthority,
+        _dispatch: &SessionCreateDispatch,
+        _request: &SessionCreateRequest,
+    ) -> RuntimeCreateResult {
+        RuntimeCreateResult::OutcomeUnknown(ApiError::new(
+            ErrorCode::WorkerUnavailable,
+            "create receipt lookup unavailable",
+        ))
+    }
+
     /// Invoked only after the exact durable create operation positively records success.
     fn create_projection_committed(
         &self,
@@ -3011,9 +3025,11 @@ where
         snapshot: DurableOperationSnapshot,
         dispatch_token: DispatchLeaseToken,
     ) -> Result<DurableOperationSnapshot, ApiError> {
-        if !self.runtime.manages_create_admission()
-            && Utc::now() >= snapshot.intent().admission_deadline()
-        {
+        let expired = !self.runtime.manages_create_admission()
+            && Utc::now() >= snapshot.intent().admission_deadline();
+        // Generation one cannot have reached the worker yet. A later owner has no such
+        // proof, even when the original lease lasted longer than the admission window.
+        if expired && snapshot.dispatch_generation() == 1 {
             return self
                 .coordination
                 .compare_and_set(
@@ -3096,7 +3112,13 @@ where
                     "dispatch lease renewer unavailable",
                 )
             })?;
-        let runtime_result = match self.runtime.create_session(&authority, &dispatch, &body) {
+        let result = if expired {
+            self.runtime
+                .inspect_create_session(&authority, &dispatch, &body)
+        } else {
+            self.runtime.create_session(&authority, &dispatch, &body)
+        };
+        let runtime_result = match result {
             RuntimeCreateResult::Succeeded(session)
                 if session.backend != body.backend.unwrap_or_default() =>
             {

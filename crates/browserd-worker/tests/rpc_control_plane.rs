@@ -2195,9 +2195,20 @@ async fn create_receipt_uses_per_session_placement_and_exact_retry_preserves_it(
         options,
         now_unix_millis: 2,
     };
+    let missing = fixture
+        .handler
+        .handle(WorkerRpcRequest::InspectCreateSession(request.clone()))
+        .await;
+    assert!(
+        matches!(missing, WorkerRpcResponse::Failure(failure) if failure.code == WorkerRpcFailureCode::NotFound)
+    );
     let first = fixture
         .handler
         .handle(WorkerRpcRequest::CreateSession(request.clone()))
+        .await;
+    let inspected = fixture
+        .handler
+        .handle(WorkerRpcRequest::InspectCreateSession(request.clone()))
         .await;
     let second = fixture
         .handler
@@ -2209,6 +2220,7 @@ async fn create_receipt_uses_per_session_placement_and_exact_retry_preserves_it(
         return Err("per-session placement must be returned".into());
     };
     assert_eq!(first.session_id, second.session_id);
+    assert_eq!(inspected, WorkerRpcResponse::SessionCreated(second.clone()));
     assert_eq!(
         first.effective_isolation,
         WorkerIsolationProfile::TenantDedicatedShard

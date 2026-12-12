@@ -2606,34 +2606,14 @@ where
     }
 }
 
-impl<C> RuntimeApiBackend for GatewayWorkerRuntime<C>
-where
-    C: GatewayWorkerClient,
-{
-    fn manages_create_admission(&self) -> bool {
-        self.fleet.is_some()
-    }
-    fn create_projection_committed(
-        &self,
-        authority: &CreateAuthority,
-        dispatch: &SessionCreateDispatch,
-        session: &SessionResource,
-    ) -> Result<(), ApiError> {
-        if self.fleet.is_some() {
-            self.ack_fleet_projection(authority.tenant_id(), dispatch.operation_id(), &session.id)?;
-        }
-        Ok(())
-    }
-
-    fn create_session(
+impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
+    fn create_worker_session(
         &self,
         authority: &CreateAuthority,
         dispatch: &SessionCreateDispatch,
         request: &SessionCreateRequest,
+        inspect_only: bool,
     ) -> RuntimeCreateResult {
-        if self.fleet.is_some() {
-            return self.create_fleet_session(authority, dispatch, request);
-        }
         let now_unix_millis = match current_unix_millis() {
             Ok(now_unix_millis) => now_unix_millis,
             Err(error) => return RuntimeCreateResult::ConfirmedFailure(error),
@@ -2648,23 +2628,37 @@ where
             request,
         );
         let requested_isolation = worker_request.requested_isolation;
-        let receipt = match self.client.create_session(worker_request) {
+        let result = if inspect_only {
+            match self
+                .client
+                .request(WorkerRpcRequest::InspectCreateSession(worker_request))
+            {
+                Ok(WorkerRpcResponse::SessionCreated(receipt)) if receipt.existing => Ok(receipt),
+                Ok(_) => Err(WorkerRpcError::Protocol),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.client.create_session(worker_request)
+        };
+        let receipt = match result {
             Ok(receipt) => receipt,
             Err(error) => {
-                let outcome_unknown = matches!(
-                    &error,
-                    WorkerRpcError::Protocol
-                        | WorkerRpcError::Timeout
-                        | WorkerRpcError::Runtime
-                        | WorkerRpcError::Io(_)
-                ) || matches!(
-                    &error,
-                    WorkerRpcError::Remote(failure)
-                        if matches!(
-                            failure.code,
-                            WorkerRpcFailureCode::Timeout | WorkerRpcFailureCode::Internal
-                        )
-                );
+                let outcome_unknown = inspect_only
+                    || matches!(
+                        &error,
+                        WorkerRpcError::Protocol
+                            | WorkerRpcError::Timeout
+                            | WorkerRpcError::Runtime
+                            | WorkerRpcError::Io(_)
+                    )
+                    || matches!(
+                        &error,
+                        WorkerRpcError::Remote(failure)
+                            if matches!(
+                                failure.code,
+                                WorkerRpcFailureCode::Timeout | WorkerRpcFailureCode::Internal
+                            )
+                    );
                 let error = worker_api_error(error);
                 return if outcome_unknown {
                     RuntimeCreateResult::OutcomeUnknown(error)
@@ -2818,6 +2812,47 @@ where
             return RuntimeCreateResult::OutcomeUnknown(error);
         }
         RuntimeCreateResult::Succeeded(resource)
+    }
+}
+
+impl<C> RuntimeApiBackend for GatewayWorkerRuntime<C>
+where
+    C: GatewayWorkerClient,
+{
+    fn manages_create_admission(&self) -> bool {
+        self.fleet.is_some()
+    }
+    fn create_projection_committed(
+        &self,
+        authority: &CreateAuthority,
+        dispatch: &SessionCreateDispatch,
+        session: &SessionResource,
+    ) -> Result<(), ApiError> {
+        if self.fleet.is_some() {
+            self.ack_fleet_projection(authority.tenant_id(), dispatch.operation_id(), &session.id)?;
+        }
+        Ok(())
+    }
+
+    fn create_session(
+        &self,
+        authority: &CreateAuthority,
+        dispatch: &SessionCreateDispatch,
+        request: &SessionCreateRequest,
+    ) -> RuntimeCreateResult {
+        if self.fleet.is_some() {
+            return self.create_fleet_session(authority, dispatch, request);
+        }
+        self.create_worker_session(authority, dispatch, request, false)
+    }
+
+    fn inspect_create_session(
+        &self,
+        authority: &CreateAuthority,
+        dispatch: &SessionCreateDispatch,
+        request: &SessionCreateRequest,
+    ) -> RuntimeCreateResult {
+        self.create_worker_session(authority, dispatch, request, true)
     }
 
     fn execute_runtime_with_action_acceptance(
