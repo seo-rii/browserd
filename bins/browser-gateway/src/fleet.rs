@@ -63,12 +63,18 @@ impl<C> GatewayFleetInventory<C> {
     }
 }
 
+struct RecentRenewal {
+    revision: u64,
+    started: std::time::Instant,
+}
+
 pub(super) struct GatewayFleet<C> {
     inventory: GatewayFleetInventory<C>,
     creates: CoordinationBlockingClient,
     cursor: Mutex<GatewaySessionAdmissionCursor>,
     cleanup_cursor: Mutex<GatewaySessionAdmissionCursor>,
     worker_cursor: Mutex<usize>,
+    recent_renewals: Mutex<BTreeMap<(TenantId, SessionId), RecentRenewal>>,
     control_cursor: Mutex<usize>,
     running: AtomicBool,
 }
@@ -77,7 +83,13 @@ pub(super) struct GatewayFleet<C> {
 pub struct GatewayFleetPass {
     pub workers_observed: usize,
     pub admissions_examined: usize,
+    pub leases_checked: usize,
     pub leases_renewed: usize,
+    pub leases_coalesced: usize,
+    pub leases_failed: usize,
+    pub leases_expiring: usize,
+    pub closes_attempted: usize,
+    pub closes_failed: usize,
 }
 
 pub(super) struct ServingWorker<C> {
@@ -125,6 +137,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             cursor: Mutex::new(GatewaySessionAdmissionCursor::leases()),
             cleanup_cursor: Mutex::new(GatewaySessionAdmissionCursor::cleanup()),
             worker_cursor: Mutex::new(0),
+            recent_renewals: Mutex::default(),
             control_cursor: Mutex::new(0),
             running: AtomicBool::new(false),
         }));
@@ -228,7 +241,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let Some(authority) = self.placement_authority(tenant, session)? else {
             return Ok(None);
         };
-        let authority = self.renew_fleet_authority(&authority)?;
+        let (authority, _) = self.renew_fleet_authority(&authority)?;
         if authority.status() != GatewaySessionPlacementStatus::Ready {
             return Err(unavailable());
         }

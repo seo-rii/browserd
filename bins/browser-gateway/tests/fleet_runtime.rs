@@ -514,6 +514,10 @@ fn durable_least_loaded_placement_survives_gateway_restart_and_never_uses_single
     assert_eq!(f.peers[0].reads.load(Ordering::SeqCst), 0);
     assert!(f.peers[1].reads.load(Ordering::SeqCst) > 0);
     assert_eq!(runtime.maintain_fleet_leases(16).unwrap().leases_renewed, 1);
+    let second = runtime.maintain_fleet_leases(16).unwrap();
+    assert_eq!(second.leases_checked, 1);
+    assert_eq!(second.leases_renewed, 0);
+    assert_eq!(second.leases_coalesced, 1);
     let again = f.create(&api, &key);
     assert_eq!(again.session().unwrap().id, session);
     assert_eq!(f.peers[1].commits.load(Ordering::SeqCst), 1);
@@ -765,4 +769,18 @@ fn lone_cost_64_head_progresses_in_one_dispatch_with_one_worker_observation_pass
         operation.intent().admission_deadline() - operation.intent().accepted_at(),
         chrono::Duration::seconds(30)
     );
+}
+
+#[test]
+fn lease_pass_reports_unavailable_worker_despite_successful_scan() {
+    let f = Fixture::new();
+    let runtime = f.runtime();
+    let api = f.router(runtime.clone());
+    let op = f.create(&api, &Uuid::new_v4().to_string());
+    assert_eq!(op.state(), CreateOperationState::Succeeded);
+    f.peers[1].rows.lock().unwrap().clear();
+    let report = runtime.maintain_fleet_leases(16).unwrap();
+    assert_eq!(report.leases_checked, 1);
+    assert_eq!(report.leases_failed, 1);
+    assert_eq!(report.leases_renewed, 0);
 }

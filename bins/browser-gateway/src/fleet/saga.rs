@@ -1041,11 +1041,34 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     pub(super) fn renew_fleet_authority(
         &self,
         authority: &GatewaySessionPlacementAuthority,
-    ) -> Result<GatewaySessionPlacementAuthority, ApiError> {
+    ) -> Result<(GatewaySessionPlacementAuthority, bool), ApiError> {
         if authority.status() != GatewaySessionPlacementStatus::Ready {
             return Err(unavailable());
         }
         let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
+        let key = (
+            authority.entry().key().tenant_id().clone(),
+            authority.entry().key().session_id().clone(),
+        );
+        let started = std::time::Instant::now();
+        // Only reuse a locally timed, committed renewal for this exact revision. This
+        // window starts before the provider anchors its TTL and never trusts wall clocks.
+        let recent = authority.renewal().is_none()
+            && fleet
+                .recent_renewals
+                .lock()
+                .map_err(|_| unavailable())?
+                .get(&key)
+                .is_some_and(|last| {
+                    last.revision == authority.lease_revision()
+                        && last.started.elapsed() < PLACEMENT_TTL / 2
+                });
+        if recent {
+            self.actions
+                .validate_session_authority(authority.authority())
+                .map_err(action_coordination_api_error)?;
+            return Ok((authority.clone(), false));
+        }
         let admission = self
             .actions
             .get_session_admission(authority.admission_key())
@@ -1091,7 +1114,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         {
             return Err(mismatched());
         }
-        self.actions
+        let renewed = self
+            .actions
             .finish_session_renewal(
                 &intent,
                 GatewaySessionWorkerRenewalProof {
@@ -1101,7 +1125,25 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                     granted_ttl_millis: receipt.granted_ttl_millis,
                 },
             )
-            .map_err(action_coordination_api_error)
+            .map_err(action_coordination_api_error)?;
+        if authority.renewal().is_none() {
+            let mut recent = fleet.recent_renewals.lock().map_err(|_| unavailable())?;
+            if recent.len() >= fleet.inventory.config.limits().namespace_live() {
+                recent.retain(|_, value| value.started.elapsed() < PLACEMENT_TTL / 2);
+            }
+            if recent.len() < fleet.inventory.config.limits().namespace_live()
+                || recent.contains_key(&key)
+            {
+                recent.insert(
+                    key,
+                    RecentRenewal {
+                        revision: renewed.lease_revision(),
+                        started,
+                    },
+                );
+            }
+        }
+        Ok((renewed, true))
     }
 
     pub(crate) fn begin_fleet_close(
@@ -1227,11 +1269,23 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             if let Some(placement) = admission.placement() {
                 if admission.state() == GatewaySessionAdmissionState::Active
                     && placement.status() == GatewaySessionPlacementStatus::Ready
-                    && self.renew_fleet_authority(placement).is_ok()
                 {
-                    report.leases_renewed += 1;
+                    report.leases_checked += 1;
+                    if placement
+                        .expires_at_millis()
+                        .saturating_sub(current_unix_millis()?)
+                        <= 6_000
+                    {
+                        report.leases_expiring += 1;
+                    }
+                    match self.renew_fleet_authority(placement) {
+                        Ok((_, true)) => report.leases_renewed += 1,
+                        Ok((_, false)) => report.leases_coalesced += 1,
+                        Err(_) => report.leases_failed += 1,
+                    }
                 }
                 if admission.state() == GatewaySessionAdmissionState::Closing {
+                    report.closes_attempted += 1;
                     let d = placement.entry().fence();
                     let fence = WorkerSessionFence {
                         tenant_id: placement.entry().key().tenant_id().clone(),
@@ -1241,14 +1295,18 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                         session_incarnation: d.session_incarnation(),
                     };
                     // Close is an exact, idempotent cleanup command; no create/action is replayed.
-                    let _ = self.request_worker(WorkerRpcRequest::CloseSession {
+                    let reply = self.request_worker(WorkerRpcRequest::CloseSession {
                         fence,
                         now_unix_millis: current_unix_millis()?,
                     });
-                    let _ = self.finish_fleet_close(
+                    let closed = self.finish_fleet_close(
                         placement.entry().key().tenant_id(),
                         placement.entry().key().session_id(),
                     );
+                    if closed.is_err() || !matches!(reply, Ok(WorkerRpcResponse::SessionClosed(_)))
+                    {
+                        report.closes_failed += 1;
+                    }
                 }
             }
         }

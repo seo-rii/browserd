@@ -297,7 +297,13 @@ async fn main() -> anyhow::Result<()> {
                 let runtime = Arc::clone(&runtime);
                 let pass = tokio::task::spawn_blocking(move || runtime.maintain_fleet_leases(64));
                 tokio::select! {biased;()=shutdown.cancelled()=>break,result=pass=>{
-                    if !matches!(result,Ok(Ok(_))){eprintln!("browser gateway fleet lease maintenance remains pending");}
+                    match result {
+                        Ok(Ok(report)) if report.leases_failed>0 || report.closes_failed>0 || report.leases_expiring>0 => {
+                            eprintln!("browser gateway fleet lease maintenance degraded {report:?}");
+                        },
+                        Ok(Ok(_))=>{},
+                        _=>eprintln!("browser gateway fleet lease maintenance remains pending"),
+                    }
                 }}
             }
         })
