@@ -412,15 +412,9 @@ impl AuditWal {
         }
         temporary.sync_all().map_err(AuditWalError::io)?;
         std::fs::rename(&temporary_path, &self.path).map_err(AuditWalError::io)?;
-        let mut replacement = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(AuditWalError::io)?;
-        replacement
-            .seek(SeekFrom::End(0))
-            .map_err(AuditWalError::io)?;
-        state.file = replacement;
+        // The new file is already positioned at EOF. A fallible reopen here
+        // could leave later appends writing to the old, unlinked inode.
+        state.file = temporary;
         state.bytes = compacted_bytes;
         state.pending.retain(|sequence, _| !remove(*sequence));
         state.by_event_id.retain(|_, sequence| !remove(*sequence));

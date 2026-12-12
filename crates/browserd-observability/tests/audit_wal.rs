@@ -256,5 +256,12 @@ fn archive_export_recovers_between_publish_and_ack_and_rejects_conflicting_files
         std::fs::read(archive.join("00000000000000000003.bdaw")).expect("old"),
         b"other data"
     );
-    wal.append(event("d", true, 350)).expect("space reclaimed");
+    let appended = wal.append(event("d", true, 350)).expect("space reclaimed");
+    drop(wal);
+    let recovered = AuditWal::open(&path, policy).expect("recover compacted WAL");
+    let pending = recovered.pending().expect("read retained tail");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].event().id().as_str(), "c");
+    assert_eq!(pending[1].event(), &event("d", true, 350));
+    assert_eq!(appended, AppendOutcome::Durable(pending[1].sequence()));
 }
