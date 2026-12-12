@@ -588,3 +588,20 @@ test("webhook mutations preserve revisions and only PUT receives a signing secre
   await assert.rejects(client.getWebhookEndpoint(), TransportError);
   await assert.rejects(client.putWebhookEndpoint({ url: data.url }), DispatchUncertainError);
 });
+
+test("acceptance timeouts return the original key without automatic resubmission", async () => {
+  const transport = scripted([jsonResponse(503, { error: {
+    code: "worker_unavailable", message: "request failed", retryable: false,
+    details: { reason: "action_acceptance_unknown" }, trace_id: "trace",
+  } })]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  await assert.rejects(client.createAction("ses", {
+    page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 1000,
+    action: { type: "click", node_ref: "node" },
+  }, { waitMs: 0 }), (error) => {
+    assert.ok(error instanceof DispatchUncertainError);
+    assert.equal(error.idempotencyKey, new Headers(transport.calls[0].init.headers).get("idempotency-key"));
+    return true;
+  });
+  assert.equal(transport.calls.length, 1);
+});

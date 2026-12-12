@@ -698,6 +698,9 @@ export class BrowserdClient {
         trace_id: raw?.trace_id,
       };
       const error = new BrowserdError(response.status, envelope, response.headers.get("x-request-id") ?? requestId);
+      if (options.replay === "pre-dispatch" && error.details.reason === "action_acceptance_unknown") {
+        throw new DispatchUncertainError(requestId, idempotencyKey, error);
+      }
       const replaySafe = options.replay === "read" || (options.replay === "pre-dispatch" && PRE_DISPATCH_CODES.has(error.code));
       if (error.retryable && replaySafe && attempt < this.maxRetries) {
         await this.delay(this.retryBaseMs * 2 ** attempt, readSignal);

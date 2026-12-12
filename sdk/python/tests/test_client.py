@@ -47,6 +47,20 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_ambiguous_acceptance_recovers_original_key_without_retry(self):
+        transport = ScriptedTransport([response(503, {"error": {
+            "code": "worker_unavailable", "message": "request failed", "retryable": False,
+            "details": {"reason": "action_acceptance_unknown"}, "trace_id": "trace",
+        }})])
+        client = BrowserdClient("https://api.example", transport=transport)
+        with self.assertRaises(DispatchUncertainError) as caught:
+            client.create_action("ses", {
+                "page_id": "page-1", "if_session_incarnation": 1, "execution_timeout_ms": 1000,
+                "action": {"type": "click", "node_ref": "node"},
+            }, wait_ms=0)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(caught.exception.idempotency_key, transport.calls[0][2]["Idempotency-Key"])
+
     def test_webhook_management_preserves_revision_and_uses_idempotent_writes(self):
         import uuid
 

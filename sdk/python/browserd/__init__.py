@@ -1054,6 +1054,8 @@ class BrowserdClient:
                 trace_id=cast(str | None, envelope.get("trace_id")),
                 request_id=self._header(response.headers, "x-request-id") or request_id,
             )
+            if replay == "pre-dispatch" and error.details.get("reason") == "action_acceptance_unknown":
+                raise DispatchUncertainError(request_id, idempotency_key, error) from error
             replay_safe = replay == "read" or (
                 replay == "pre-dispatch" and error.code in _PRE_DISPATCH_CODES
             )

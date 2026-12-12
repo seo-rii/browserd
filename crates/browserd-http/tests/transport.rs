@@ -1990,3 +1990,67 @@ async fn approval_get_and_list_share_safe_review_summary_and_require_read_scope(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_and_ambiguous_resume_headers_do_not_reset_the_cursor() -> Result<(), Box<dyn Error>>
+{
+    let application = app(
+        Arc::new(ErrorService(ErrorCode::WorkerUnavailable)),
+        principal(&["session:read"])?,
+    );
+    let cursor = Uuid::now_v7().to_string();
+    for request in [
+        Request::builder()
+            .uri("/v1/events")
+            .header("last-event-id", http::HeaderValue::from_bytes(&[0xff])?),
+        Request::builder()
+            .uri("/v1/events")
+            .header("last-event-id", &cursor)
+            .header("last-event-id", &cursor),
+        Request::builder()
+            .uri(format!("/v1/events?cursor={cursor}"))
+            .header("last-event-id", &cursor),
+    ] {
+        let response = application
+            .clone()
+            .oneshot(
+                request
+                    .header("authorization", "Bearer valid")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn body_reads_are_bounded_before_dispatch() -> Result<(), Box<dyn Error>> {
+    let application = router(
+        HttpConfig::default()
+            .with_ingress_timeouts(Duration::from_millis(20), Duration::from_secs(1))?,
+        Arc::new(ErrorService(ErrorCode::WorkerUnavailable)),
+        Arc::new(StaticAuth {
+            principal: principal(&["session:create"])?,
+        }),
+        Arc::new(RejectViewer),
+        Arc::new(StaticReadiness(false)),
+    );
+    let pending = Body::from_stream(futures::stream::pending::<Result<Vec<u8>, std::io::Error>>());
+    for (body, expected) in [
+        (pending, StatusCode::REQUEST_TIMEOUT),
+        (
+            Body::from(vec![0; 128 * 1024]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/sessions")
+            .header("authorization", "Bearer valid")
+            .body(body)?;
+        let response = application.clone().oneshot(request).await?;
+        assert_eq!(response.status(), expected);
+    }
+    Ok(())
+}
