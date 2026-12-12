@@ -411,3 +411,39 @@ async fn postgres_notifications_preserve_all_nine_typed_kinds_and_immutable_wire
     );
     cleanup(&store, &tenant).await;
 }
+
+#[tokio::test]
+async fn expiry_is_logical_before_the_last_cleanup_batch_and_survives_clock_regression() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let last_key = action_terminal(&tenant, &session, 770);
+    for revision in 1..770 {
+        store
+            .append(action_terminal(&tenant, &session, revision), at(0))
+            .await
+            .expect("append");
+    }
+    let last = store.append(last_key.clone(), at(0)).await.expect("last");
+    let later = at(DAY.as_secs() as i64 + 1);
+    let page = store
+        .read_from(&tenant, EventCursor::start(), 10, later)
+        .await
+        .expect("page");
+    assert!(page.cursor_expired() && page.events().is_empty());
+    let (remaining,watermark):(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM browserd_event_outbox WHERE tenant_id=$1),pruned_through FROM browserd_event_outbox_cursor WHERE tenant_id=$1")
+        .bind(tenant.as_uuid()).fetch_one(store.pool()).await.expect("progress");
+    assert_eq!((remaining, watermark), (514, 770));
+    let page = store
+        .read_after_event_id(&tenant, Some(last.event_id()), 10, at(1))
+        .await
+        .expect("opaque retry");
+    assert!(page.cursor_expired() && page.events().is_empty());
+    let fresh = store
+        .append(last_key, later)
+        .await
+        .expect("reuse an expired key");
+    assert_eq!(fresh.cursor().position(), 771);
+    assert_ne!(fresh.event_id(), last.event_id());
+    cleanup(&store, &tenant).await;
+}
