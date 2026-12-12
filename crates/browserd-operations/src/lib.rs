@@ -18,7 +18,10 @@ impl CanonicalRequestHash {
     #[must_use]
     pub fn from_session_create(request: &Value) -> Self {
         let raw = Self::from_json(request);
-        if request.get("backend").is_none() && request.get("requires_file_transfer").is_none() {
+        if request.get("backend").is_none()
+            && request.get("requires_file_transfer").is_none()
+            && request.get("required_features").is_none()
+        {
             return raw;
         }
         let mut digest = Sha256::new();

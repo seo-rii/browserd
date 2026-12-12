@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "backends": {
+    "chromium": ["navigate", "screenshot", "multiple_pages", "file_transfer", "fill_secret", "checkpoint", "viewer"],
+    "kitesurf": ["navigate", "screenshot"]
+  }
+}

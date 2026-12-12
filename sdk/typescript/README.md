@@ -95,14 +95,20 @@ const { download_token } = await client.createArtifactDownloadToken(sessionId, a
 const bytes = await client.getArtifactContent(sessionId, artifactId, download_token);
 ```
 
+Use a Chromium session for the following three examples. Session creation
+returns an operation. Poll with `waitForOperation` if necessary. The wait
+preference is supported only on action submission.
+
 Attach available artifacts from the same session to a file input obtained with
 `query_all`. The capability needs `browser:act` and `artifact:read`. File paths
 are managed by the server; send only artifact IDs. Upload basenames are preserved.
 
 ```ts
 await client.createAction(sessionId, {
-  page_id: pageId,
-  action: { type: "set_files", node_ref: inputNodeRef, artifact_ids: [artifactId] },
+  "page_id": pageId,
+  "if_session_incarnation": sessionIncarnation,
+  "execution_timeout_ms": 30000,
+  "action": { "type": "set_files", "node_ref": inputNodeRef, "artifact_ids": [artifactId] }
 });
 ```
 
@@ -112,8 +118,10 @@ Send the reference and node handle; keep the value in the worker's private provi
 
 ```ts
 await client.createAction(sessionId, {
-  page_id: pageId,
-  action: { type: "fill_secret", node_ref: inputNodeRef, secret_ref: "login/password" },
+  "page_id": pageId,
+  "if_session_incarnation": sessionIncarnation,
+  "execution_timeout_ms": 30000,
+  "action": { "type": "fill_secret", "node_ref": inputNodeRef, "secret_ref": "login/password" }
 });
 ```
 
@@ -125,7 +133,10 @@ It creates a new session and requires the same tenant and Chromium artifact.
 
 ```ts
 await client.createAction(sessionId, {
-  action: { type: "checkpoint", origins: ["https://example.test"] },
+  "page_id": pageId,
+  "if_session_incarnation": sessionIncarnation,
+  "execution_timeout_ms": 30000,
+  "action": { "type": "checkpoint", "origins": ["https://example.test"] }
 });
 // After polling the action and reading its checkpoint_ref:
 await client.createSession({ ...sessionOptions, checkpoint_ref: checkpointRef });
@@ -139,3 +150,23 @@ retrieving stored artifacts works with either engine.
 For an explicit engine, pass `"backend": "kitesurf"` or `"backend": "chromium"`.
 Use Chromium for checkpoints and viewer control. When retrying with the same
 idempotency key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
+
+## Webhook management
+
+Use `getWebhookEndpoint`, `putWebhookEndpoint`, `resumeWebhookEndpoint` and `deleteWebhookEndpoint` to manage the tenant webhook. Supply `expected_revision` when replacing, resuming or deleting an endpoint. Each mutation generates an idempotency key unless you pass one. Reuse the original key and body when recovering an uncertain write. Only PUT returns `signing_secret`. Store it privately and keep it out of logs.
+
+## Session requirements
+
+Include `"required_features": ["viewer", "checkpoint"]` in the session creation
+body to require an engine that supports both features. An explicit incompatible
+`backend` fails admission. The [versioned capability list](../../docs/backend-capabilities.v1.json)
+describes engine support for workflow requirements. Local installation, policy,
+access grants and individual action options can impose additional limits.
+Retries must retain the same requirements and idempotency key.
+
+## Gateway support
+
+The bundled gateway rejects session reconnect and ownership transfer with
+`invalid_request` and `details.reason = "unsupported_operation"`. Do not retry
+these calls. For action resolution, supply `resolution` and `basis`. The v1
+gateway rejects a separate `note` string.

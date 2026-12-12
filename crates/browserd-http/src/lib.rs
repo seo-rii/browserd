@@ -422,6 +422,8 @@ pub trait Readiness: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct HttpConfig {
     global_body_limit: usize,
+    body_timeout: Duration,
+    action_acceptance_timeout: Duration,
     viewer_socket_limits: ViewerSocketLimits,
     max_in_flight_reads: usize,
     max_in_flight_mutations: usize,
@@ -436,6 +438,8 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             global_body_limit: GLOBAL_BODY_LIMIT,
+            body_timeout: Duration::from_secs(15),
+            action_acceptance_timeout: Duration::from_secs(10),
             viewer_socket_limits: ViewerSocketLimits::default(),
             max_in_flight_reads: DEFAULT_MAX_IN_FLIGHT_READS,
             max_in_flight_mutations: DEFAULT_MAX_IN_FLIGHT_MUTATIONS,
@@ -463,6 +467,23 @@ impl HttpConfig {
     pub const fn with_viewer_socket_limits(mut self, limits: ViewerSocketLimits) -> Self {
         self.viewer_socket_limits = limits;
         self
+    }
+
+    /// Body collection and initial action acceptance have independent absolute deadlines.
+    pub fn with_ingress_timeouts(
+        mut self,
+        body: Duration,
+        acceptance: Duration,
+    ) -> Result<Self, ApiError> {
+        if [body, acceptance]
+            .iter()
+            .any(|timeout| timeout.is_zero() || *timeout > Duration::from_secs(300))
+        {
+            return Err(ApiError::invalid_request("invalid HTTP ingress timeout"));
+        }
+        self.body_timeout = body;
+        self.action_acceptance_timeout = acceptance;
+        Ok(self)
     }
 
     /// Sets the ingress admission limits: the read-only lane cap, the global mutation cap, and the
@@ -516,7 +537,10 @@ struct HttpState {
     artifacts: Option<Arc<dyn ArtifactTransport>>,
     readiness: Arc<dyn Readiness>,
     global_body_limit: usize,
+    body_timeout: Duration,
+    action_acceptance_timeout: Duration,
     viewer_socket_limits: ViewerSocketLimits,
+    body_admission: Arc<IngressAdmission>,
     admission: Arc<IngressAdmission>,
     action_wait: Arc<ActionWaitAdmission>,
 }
@@ -551,6 +575,13 @@ pub fn router_with_artifacts(
             artifacts,
             readiness,
             global_body_limit: config.global_body_limit,
+            body_timeout: config.body_timeout,
+            action_acceptance_timeout: config.action_acceptance_timeout,
+            body_admission: Arc::new(IngressAdmission::new(
+                config.max_in_flight_reads,
+                config.max_in_flight_mutations,
+                config.max_in_flight_per_tenant,
+            )),
             viewer_socket_limits: config.viewer_socket_limits,
             admission: Arc::new(IngressAdmission::new(
                 config.max_in_flight_reads,
@@ -1096,20 +1127,6 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
             return transport_error(StatusCode::FORBIDDEN, "permission_denied");
         }
     }
-    // Admit the request into a bounded in-flight lane before decoding its body or handing it to
-    // the blocking service path, so requests and their decoded payloads cannot pile up without
-    // limit when the worker or database stalls. Read-only requests use a reserved lane; mutating
-    // requests are bounded globally and per tenant. Service jobs retain the guard until their
-    // actual completion, including after this handler returns or disconnects (BRD-019).
-    let _admission = if method == Method::GET {
-        state.admission.admit_read()
-    } else {
-        state.admission.admit_mutation(principal.tenant_id())
-    };
-    let _admission = match _admission {
-        Some(guard) => guard,
-        None => return transport_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
-    };
     let query = request.uri().query().unwrap_or_default().to_owned();
     if query.len() > 4_096
         || query.as_bytes().iter().enumerate().any(|(index, byte)| {
@@ -1171,6 +1188,9 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
         if headers.get_all("x-browserd-download-token").iter().count() != 1 {
             return transport_error(StatusCode::BAD_REQUEST, "invalid_request");
         }
+        let Some(_admission) = state.admission.admit_read() else {
+            return transport_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+        };
         let download = match artifacts
             .consume(&principal, &session_id, &artifact_id, secret)
             .await
@@ -1243,19 +1263,33 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
         (Method::POST, ["v1", "sessions", _, "artifacts", "uploads"]) => 720_896,
         _ => 0,
     };
-    let body = match to_bytes(request.into_body(), state.global_body_limit + 1).await {
-        Ok(value) => value,
-        Err(_) => return transport_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request"),
+    // Slow clients compete for bounded receive slots, independently of jobs in the service.
+    let admit = |pool: &Arc<IngressAdmission>| {
+        if method == Method::GET {
+            pool.admit_read()
+        } else {
+            pool.admit_mutation(principal.tenant_id())
+        }
     };
-    if body.len() > state.global_body_limit {
-        return transport_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request");
-    }
-    if route_limit == 0 && !body.is_empty() {
-        return transport_error(StatusCode::BAD_REQUEST, "invalid_request");
-    }
-    if body.len() > route_limit {
-        return transport_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request");
-    }
+    let Some(body_slot) = admit(&state.body_admission) else {
+        return transport_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    };
+    let limit = route_limit.min(state.global_body_limit);
+    let body = match tokio::time::timeout(state.body_timeout, to_bytes(request.into_body(), limit))
+        .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) if route_limit == 0 => {
+            return transport_error(StatusCode::BAD_REQUEST, "invalid_request");
+        }
+        Ok(Err(_)) => return transport_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request"),
+        Err(_) => return transport_error(StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+    };
+    // This guard moves into the blocking job and outlives a disconnected HTTP client.
+    let Some(_admission) = admit(&state.admission) else {
+        return transport_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    };
+    drop(body_slot);
     if !body.is_empty()
         && !headers
             .get(CONTENT_TYPE)
@@ -1668,11 +1702,12 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
                     _ => return transport_error(StatusCode::BAD_REQUEST, "invalid_request"),
                 }
             }
-            if let Some(header_cursor) = headers
-                .get("last-event-id")
-                .and_then(|value| value.to_str().ok())
-            {
-                if cursor.is_some() {
+            let mut values = headers.get_all("last-event-id").iter();
+            if let Some(value) = values.next() {
+                let Ok(header_cursor) = value.to_str() else {
+                    return transport_error(StatusCode::BAD_REQUEST, "invalid_request");
+                };
+                if values.next().is_some() || cursor.is_some() {
                     return transport_error(StatusCode::BAD_REQUEST, "invalid_request");
                 }
                 cursor = match validate_last_event_id(header_cursor) {
@@ -1856,10 +1891,11 @@ async fn dispatch_inner(State(state): State<HttpState>, request: Request<Body>) 
         Err(error) => {
             let status = StatusCode::from_u16(error.mapping().http_status())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let retryable = !matches!(
-                error.mapping().retry_class(),
-                RetryClass::Never | RetryClass::MutationDisallowed
-            );
+            let retryable = error.retryable()
+                && !matches!(
+                    error.mapping().retry_class(),
+                    RetryClass::Never | RetryClass::MutationDisallowed
+                );
             return json_response(
                 status,
                 json!({"error":{"code":error.code().to_string(),"message":"request failed","retryable":retryable,"details":error.details(),"trace_id":error.trace_id()},"trace_id":error.trace_id()}),
@@ -2002,13 +2038,18 @@ async fn execute_action_with_wait(
             Ok(ApiResponse::Action(receipt)) => (receipt, false, acceptance.try_recv().is_ok()),
             result => return (result, None),
         },
-        receipt = &mut acceptance => match receipt {
-            Ok(receipt) => (receipt, true, true),
-            // No durable receipt means that inventing an action ID or a 202 would be unsafe.
-            Err(_) => match completed_service_result((&mut submit).await) {
-                Ok(ApiResponse::Action(receipt)) => (receipt, false, false),
-                result => return (result, None),
-            },
+        // On channel closure the pattern disables this arm, keeping the deadline
+        // in force until the ordinary submission completes.
+        Ok(receipt) = &mut acceptance => (receipt, true, true),
+        _ = tokio::time::sleep(state.action_acceptance_timeout) => {
+            // Dropping the join handle detaches the job. Admission remains held and
+            // no action ID or pre-dispatch retry guarantee can be inferred yet.
+            let error = ApiError::new(browserd_core::ErrorCode::WorkerUnavailable, "action acceptance unknown")
+                .with_failure_metadata(false, std::collections::BTreeMap::from([
+                    ("reason".into(), "action_acceptance_unknown".into()),
+                    ("recovery".into(), "resubmit_with_original_idempotency_key".into()),
+                ]));
+            return (Err(error), None);
         },
     };
     if !observed_acceptance {
@@ -2164,12 +2205,15 @@ pub fn render_api_response(response: ApiResponse, method: Method, path: &str) ->
         ),
         ApiResponse::Session(envelope) | ApiResponse::SessionClosed(envelope) => {
             let session = envelope.data();
-            let status =
-                if method == Method::DELETE && session.lifecycle != SessionLifecycle::Closed {
-                    StatusCode::ACCEPTED
-                } else {
-                    StatusCode::OK
-                };
+            let status = if method == Method::DELETE
+                && !matches!(
+                    session.lifecycle,
+                    SessionLifecycle::Closed | SessionLifecycle::Failed
+                ) {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
             (
                 status,
                 envelope.trace_id(),
@@ -2272,6 +2316,21 @@ pub fn render_api_response(response: ApiResponse, method: Method, path: &str) ->
                     | browserd_actions::TerminalDetail::CancelledConfirmed,
                 )
                 | None => {}
+            }
+            if let Some(resolution) = envelope.data().resolution() {
+                use browserd_actions::ResolutionKind;
+                let kind = match resolution.kind() {
+                    ResolutionKind::ConfirmedExecuted => "confirmed_executed",
+                    ResolutionKind::ConfirmedNotExecuted => "confirmed_not_executed",
+                    ResolutionKind::Abandoned => "abandoned",
+                };
+                // Keep the original outcome and retry policy. Caller identities and
+                // free-form verification evidence remain private.
+                data.insert("resolution".to_owned(), json!(kind));
+                data.insert(
+                    "resolved_at_millis".to_owned(),
+                    json!(resolution.resolved_at_millis()),
+                );
             }
             // Surface the live result content of a succeeded action as parsed JSON. Absent on
             // durable re-reads, which retain only the integrity digest.

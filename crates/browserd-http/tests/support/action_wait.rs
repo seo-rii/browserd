@@ -813,3 +813,39 @@ fn wait_configuration_rejects_zero_and_above_hard_limits() {
         "tenant caps clamp to their global limits"
     );
 }
+
+#[tokio::test]
+async fn missing_action_receipt_times_out_without_releasing_the_running_job() {
+    let gate = Arc::new(Gate::default());
+    let mut fixture = Fixture::new(
+        HttpConfig::default()
+            .with_ingress_timeouts(Duration::from_secs(1), Duration::from_millis(10))
+            .unwrap()
+            .with_admission_limits(2, 1, 1)
+            .unwrap(),
+        &["browser:act", "session:read"],
+        Poll::Queued,
+        Some(gate.clone()),
+        None,
+        None,
+    );
+    let response = fixture.post(0, Some("wait=0")).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key("location"));
+    assert!(!response.headers().contains_key("preference-applied"));
+    let error = body_json(response).await;
+    assert_eq!(
+        error["error"]["details"]["reason"],
+        "action_acceptance_unknown"
+    );
+    assert_eq!(error["error"]["retryable"], false);
+    fixture.event(Event::Submit).await;
+    let busy = body_json(fixture.post(0, Some("wait=0")).await).await;
+    assert_eq!(busy["error"]["code"], "overloaded");
+    assert_eq!(fixture.session_read().await.status(), StatusCode::NOT_FOUND);
+    gate.release();
+    fixture.event(Event::Accepted).await;
+    fixture.event(Event::Submitted).await;
+    assert_eq!(fixture.service.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.service.cancel_calls.load(Ordering::SeqCst), 0);
+}

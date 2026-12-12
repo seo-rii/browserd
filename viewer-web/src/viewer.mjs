@@ -51,6 +51,7 @@ export class BrowserViewer {
   #control = null;
   #inputSequence = 0;
   #latestTransformEpoch = -1n;
+  #selectedPageId = null;
   #setInterval;
   #clearInterval;
   #heartbeat = null;
@@ -106,6 +107,7 @@ export class BrowserViewer {
     }
     this.#setPhase("ticketing");
     this.#latestTransformEpoch = -1n;
+    this.#selectedPageId = null;
 
     let ticketResponse;
     try {
@@ -252,6 +254,8 @@ export class BrowserViewer {
     try {
       const frame = parseFrame(data, this.#frameLimits);
       this.#send({ type: "ack", frame_id: frame.frameId.toString() });
+      if (frame.metadata.page_id && this.#selectedPageId &&
+          frame.metadata.page_id !== this.#selectedPageId) return;
       if (frame.transformEpoch < this.#latestTransformEpoch) {
         return;
       }
@@ -260,7 +264,7 @@ export class BrowserViewer {
     } catch (error) {
       this.#setPhase("error");
       if (error instanceof ProtocolError) {
-        this.#socket?.close(1002, "invalid frame");
+        this.#socket?.close(4002, "invalid frame");
         return;
       }
       throw error;
@@ -272,7 +276,11 @@ export class BrowserViewer {
     try {
       message = JSON.parse(raw);
     } catch {
-      this.#socket?.close(1002, "invalid JSON message");
+      this.#socket?.close(4002, "invalid JSON message");
+      return;
+    }
+    if (!message || typeof message.type !== "string") {
+      this.#socket?.close(4002, "invalid server message");
       return;
     }
     if (message.type !== "control_changed") {
@@ -280,6 +288,10 @@ export class BrowserViewer {
       return;
     }
 
+    if (typeof message.page_id === "string" && message.page_id !== this.#selectedPageId) {
+      this.#selectedPageId = message.page_id;
+      this.#latestTransformEpoch = -1n;
+    }
     if (message.controller === "human") {
       if (
         !Number.isSafeInteger(message.lease_epoch) ||
@@ -288,10 +300,11 @@ export class BrowserViewer {
         !Number.isSafeInteger(message.frame_transform_id) ||
         message.frame_transform_id < 0
       ) {
-        this.#socket?.close(1002, "invalid control lease");
+        this.#socket?.close(4002, "invalid control lease");
         return;
       }
-      const sameLease = this.#control?.leaseEpoch === message.lease_epoch;
+      const previous = this.#control;
+      const sameLease = previous?.leaseEpoch === message.lease_epoch;
       this.#control = {
         leaseEpoch: message.lease_epoch,
         pageId: message.page_id,
@@ -301,6 +314,16 @@ export class BrowserViewer {
         this.#inputSequence = 0;
         this.#compositionActive = false;
         this.#committedText = null;
+      } else if (this.#compositionActive) {
+        // Only the new transform can accept a cancellation. A page switch must
+        // release the original input state without sending input to another page.
+        if (previous.pageId !== message.page_id) {
+          this.#compositionActive = false;
+          this.#committedText = null;
+          this.releaseControl();
+        } else if (previous.frameTransformId !== message.frame_transform_id) {
+          this.compositionCancel();
+        }
       }
     } else {
       this.#control = null;

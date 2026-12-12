@@ -132,6 +132,7 @@ fn viewer_control_serializes_with_agent_and_discards_stale_or_replayed_input()
         controlled.control.controller,
         WorkerViewerController::ThisConnection
     );
+    assert!(controlled.frame.is_none());
     let epoch = controlled.control.lease_epoch;
     let input = |sequence, transform| serde_json::json!({"type":"insert_text","lease_epoch":epoch,"input_sequence":sequence,"page_id":created.primary_page_id,"frame_transform_id":transform,"text":"한글"});
     assert!(
@@ -523,4 +524,91 @@ fn runtime_viewer_kill_stops_acquisition_and_input_but_keeps_release_and_read() 
         )
         .expect("read remains available");
     assert_eq!(view.control.controller, WorkerViewerController::Agent);
+}
+
+#[test]
+fn viewer_stream_joins_share_the_epoch_and_failed_stops_remain_owned()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (worker, peer, driver, _) = fixture()?;
+    let tenant = TenantId::new();
+    let created = worker
+        .create_session(
+            &peer,
+            create_command(tenant.clone(), "viewer-share", 1),
+            SessionTime::new(0),
+        )
+        .expect("session");
+    let open = |time| {
+        let (fence, connection) = grant(&created, &tenant, false).expect("grant");
+        let request = WorkerViewerOpenRequest { fence, connection };
+        worker
+            .viewer_open(&peer, &request, SessionTime::new(time))
+            .map(|snapshot| WorkerViewerCloseRequest {
+                fence: request.fence,
+                connection_id: snapshot.connection_id,
+            })
+    };
+    let first = open(1).expect("stream");
+    let second = open(2).expect("join");
+    assert_eq!(driver.viewer_rebinds.load(Ordering::SeqCst), 1);
+    worker
+        .viewer_close(&peer, &first, SessionTime::new(3))
+        .expect("first detach");
+    assert_eq!(driver.viewer_stops.load(Ordering::SeqCst), 0);
+    driver.viewer_stop_fails.store(true, Ordering::SeqCst);
+    assert!(
+        worker
+            .viewer_close(&peer, &second, SessionTime::new(4))
+            .is_err()
+    );
+    assert!(worker.expire_viewers(&peer, SessionTime::new(5)).is_err());
+    driver.viewer_stop_fails.store(false, Ordering::SeqCst);
+    worker
+        .expire_viewers(&peer, SessionTime::new(6))
+        .expect("retry stop");
+    assert_eq!(driver.viewer_stops.load(Ordering::SeqCst), 3);
+    driver.viewer_rebind_fails.store(true, Ordering::SeqCst);
+    driver.viewer_stop_fails.store(true, Ordering::SeqCst);
+    assert!(open(7).is_err());
+    driver.viewer_stop_fails.store(false, Ordering::SeqCst);
+    worker
+        .expire_viewers(&peer, SessionTime::new(8))
+        .expect("rollback retry");
+    assert_eq!(driver.viewer_stops.load(Ordering::SeqCst), 5);
+    driver.viewer_rebind_fails.store(false, Ordering::SeqCst);
+    let retry = open(9).expect("slot reusable");
+    let page = worker
+        .create_page(
+            &peer,
+            &created.session_id,
+            &created.fence,
+            SessionTime::new(10),
+        )
+        .expect("page");
+    driver.viewer_rebind_fails.store(true, Ordering::SeqCst);
+    driver.viewer_stop_fails.store(true, Ordering::SeqCst);
+    let select = WorkerViewerMessageRequest {
+        fence: retry.fence.clone(),
+        connection_id: retry.connection_id.clone(),
+        message: ViewerClientMessage::SelectPage {
+            page_id: page.clone(),
+        },
+    };
+    assert!(
+        worker
+            .viewer_message(&peer, &select, SessionTime::new(11))
+            .is_err()
+    );
+    driver.viewer_stop_fails.store(false, Ordering::SeqCst);
+    worker
+        .expire_viewers(&peer, SessionTime::new(12))
+        .expect("selection rollback");
+    assert_eq!(driver.viewer_stops.load(Ordering::SeqCst), 7);
+    driver.viewer_rebind_fails.store(false, Ordering::SeqCst);
+    let selected = worker
+        .viewer_message(&peer, &select, SessionTime::new(13))
+        .expect("retry");
+    assert_eq!(selected.page_id, page);
+    assert_eq!(driver.viewer_stops.load(Ordering::SeqCst), 8);
+    Ok(())
 }

@@ -323,9 +323,22 @@ impl ControlManager {
         input: ControlInput,
         now_millis: u64,
     ) -> Result<InputDecision, ControlError> {
+        self.process_input_with_dispatch(connection_id, input, now_millis, || Ok(()))
+    }
+
+    /// Reserve the sequence and any new cleanup obligations before delivery. Releases
+    /// only take effect on confirmed success. As with acquire_with_commit the callback
+    /// runs under the control lock and must not re-enter this manager.
+    pub fn process_input_with_dispatch<E: From<ControlError>>(
+        &self,
+        connection_id: &ConnectionId,
+        input: ControlInput,
+        now_millis: u64,
+        dispatch: impl FnOnce() -> Result<(), E>,
+    ) -> Result<InputDecision, E> {
         let mut state = self.lock_state()?;
         if !state.connections.contains_key(connection_id) {
-            return Err(ControlError::ConnectionNotFound);
+            return Err(ControlError::ConnectionNotFound.into());
         }
         let input_times = state
             .input_times
@@ -374,18 +387,12 @@ impl ControlManager {
             .as_mut()
             .ok_or(ControlError::StateUnavailable)?;
         active.lease.last_input_sequence = input.input_sequence;
-        let effect = match input.kind {
+        let effect = match &input.kind {
             InputKind::MouseDown(button) => {
-                active.input.mouse_buttons.insert(button);
+                active.input.mouse_buttons.insert(*button);
                 InputEffect::None
             }
-            InputKind::MouseUp(button) => {
-                active.input.mouse_buttons.remove(&button);
-                if active.input.mouse_buttons.is_empty() {
-                    active.input.drag_active = false;
-                }
-                InputEffect::None
-            }
+            InputKind::MouseUp(_) | InputKind::KeyUp(_) => InputEffect::None,
             InputKind::MouseMove => {
                 if !active.input.mouse_buttons.is_empty() {
                     active.input.drag_active = true;
@@ -394,14 +401,10 @@ impl ControlManager {
             }
             InputKind::Wheel => InputEffect::None,
             InputKind::KeyDown(key) => {
-                active.input.keys.insert(key);
+                active.input.keys.insert(key.clone());
                 InputEffect::None
             }
-            InputKind::KeyUp(key) => {
-                active.input.keys.remove(&key);
-                InputEffect::None
-            }
-            InputKind::InsertText(text) => InputEffect::TextInserted(text),
+            InputKind::InsertText(text) => InputEffect::TextInserted(text.clone()),
             InputKind::CompositionStart => {
                 if active.input.composition_preedit.is_some() {
                     return Ok(InputDecision::Discarded(
@@ -417,19 +420,19 @@ impl ControlManager {
                         InputDiscardReason::CompositionNotActive,
                     ));
                 };
-                *current = preedit;
+                current.clone_from(preedit);
                 InputEffect::None
             }
             InputKind::CompositionCommit(committed) => {
-                if active.input.composition_preedit.take().is_none() {
+                if active.input.composition_preedit.is_none() {
                     return Ok(InputDecision::Discarded(
                         InputDiscardReason::CompositionNotActive,
                     ));
                 }
-                InputEffect::CompositionCommitted(committed)
+                InputEffect::CompositionCommitted(committed.clone())
             }
             InputKind::CompositionCancel => {
-                if active.input.composition_preedit.take().is_none() {
+                if active.input.composition_preedit.is_none() {
                     return Ok(InputDecision::Discarded(
                         InputDiscardReason::CompositionNotActive,
                     ));
@@ -437,6 +440,22 @@ impl ControlManager {
                 InputEffect::None
             }
         };
+        dispatch()?;
+        match input.kind {
+            InputKind::MouseUp(button) => {
+                active.input.mouse_buttons.remove(&button);
+                if active.input.mouse_buttons.is_empty() {
+                    active.input.drag_active = false;
+                }
+            }
+            InputKind::KeyUp(key) => {
+                active.input.keys.remove(&key);
+            }
+            InputKind::CompositionCommit(_) | InputKind::CompositionCancel => {
+                active.input.composition_preedit = None;
+            }
+            _ => {}
+        }
         Ok(InputDecision::Accepted(effect))
     }
 

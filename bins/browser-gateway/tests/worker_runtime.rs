@@ -3156,3 +3156,43 @@ fn approval_route_preflight_fails_closed_when_the_active_route_bound_is_exceeded
     );
     Ok(())
 }
+
+#[test]
+fn ownership_operations_are_nonretryable_on_the_bundled_gateway() -> Result<(), Box<dyn Error>> {
+    use browserd_session::{ClientBinding, OwnershipFence, ReconnectToken, SessionTime};
+    let tenant = TenantId::new();
+    let principal = authenticated_principal_with_scopes(
+        tenant.clone(),
+        &["session:read", "admin:force-close"],
+    )?;
+    let worker = resource_worker(tenant, principal.principal_id().clone());
+    let runtime = Arc::new(GatewayWorkerRuntime::new(
+        Arc::clone(&worker),
+        gateway_placement()?,
+    )?);
+    let router = ApiRouter::new(runtime);
+    for request in [
+        ApiRequest::ReconnectSession(browserd_api::SessionReconnectRequest {
+            session_id: worker.session_id.clone(),
+            token: ReconnectToken::new(),
+            binding: ClientBinding::new("principal", "channel"),
+            now: SessionTime::new(1),
+        }),
+        ApiRequest::TransferSession(browserd_api::SessionTransferRequest {
+            session_id: worker.session_id.clone(),
+            current_fence: OwnershipFence::new(WorkerId::new("worker-a")?, 1, 1, 1),
+            new_worker_id: WorkerId::new("worker-b")?,
+            new_worker_epoch: 2,
+            now: SessionTime::new(1),
+        }),
+    ] {
+        let error = router
+            .execute(&principal, request)
+            .expect_err("unsupported");
+        assert_eq!(error.code(), ErrorCode::InvalidRequest);
+        assert!(!error.retryable());
+        assert_eq!(error.details()["reason"], "unsupported_operation");
+    }
+    assert!(worker.requests.lock().expect("requests").is_empty());
+    Ok(())
+}

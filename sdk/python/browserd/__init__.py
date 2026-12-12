@@ -6,6 +6,8 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
+from http.cookiejar import CookieJar
 from typing import Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -36,11 +38,34 @@ ActionStatus = Literal[
 ]
 
 
-class Action(TypedDict, total=False):
+class _ActionFields(TypedDict, total=False):
+    url: str | None
+    wait_until: Literal["domcontentloaded", "load"]
+    node_ref: str | None
+    value: str
+    secret_ref: str
+    text: str
+    key: str
+    delta_x: int
+    delta_y: int
+    values: list[str]
+    artifact_ids: list[str]
+    accept: bool
+    prompt_text: str | None
+    name: str
+    selector: str
+    frame_path: list[str]
+    condition: JsonObject
+    expression: str
+    options: JsonObject
+    origins: list[str]
+
+
+class Action(_ActionFields):
     type: ActionType
 
 
-class ActionRequest(TypedDict, total=False):
+class ActionRequest(TypedDict):
     action: Action
     page_id: str
     if_session_incarnation: int
@@ -48,6 +73,8 @@ class ActionRequest(TypedDict, total=False):
 
 
 class ActionResponse(TypedDict):
+    resolution: NotRequired[Literal["confirmed_executed", "confirmed_not_executed", "abandoned"]]
+    resolved_at_millis: NotRequired[int]
     action_id: str
     status: ActionStatus
     session_sequence: int
@@ -62,6 +89,7 @@ OperationState = Literal["accepted", "queued", "reserving", "creating", "succeed
 
 
 class SessionResource(TypedDict):
+    reconciliation_action_id: NotRequired[str]
     backend: NotRequired[SessionBackend]
     trace_id: NotRequired[str]
     id: str
@@ -295,6 +323,8 @@ def _urllib_transport(
     headers: Mapping[str, str],
     body: bytes | None,
     timeout: float,
+    *,
+    viewer_cookie_jar: CookieJar,
 ) -> Response:
     request = Request(url, data=body, headers=dict(headers), method=method)
     # A redirect can reissue a write or change its method. Token consumption is also single-use.
@@ -303,6 +333,9 @@ def _urllib_transport(
         open_request = build_opener(_NoRedirect).open
     try:
         with open_request(request, timeout=timeout) as opened:
+            if method == "POST" and url.endswith("/viewer-ticket") and 200 <= opened.status < 300:
+                # The WebSocket client consumes the ticket. Never attach it to API requests.
+                viewer_cookie_jar.extract_cookies(opened, request)
             return Response(
                 status=opened.status,
                 headers=dict(opened.headers.items()),
@@ -314,6 +347,54 @@ def _urllib_transport(
             headers=dict(error.headers.items()) if error.headers else {},
             body=error.read(),
         )
+
+
+class WebhookGap(TypedDict):
+    pruned_through: int
+    tail: int
+
+
+class WebhookEndpoint(TypedDict):
+    id: str
+    revision: int
+    url: str
+    status: Literal["active", "suspended", "deleted"]
+    cursor: int
+    failure_count: int
+    suspension_reason: Literal["operator", "consecutive_failures", "event_gap"] | None
+    gap_observation: WebhookGap | None
+    signing_key_id: str
+    created_at: str
+    updated_at: str
+    trace_id: str
+
+
+class RegisteredWebhook(WebhookEndpoint):
+    signing_secret: str
+
+
+class WebhookPutBody(TypedDict):
+    url: str
+    expected_revision: NotRequired[int]
+
+
+class WebhookDeleteBody(TypedDict):
+    expected_revision: int
+
+
+class WebhookContinue(TypedDict):
+    type: Literal["continue"]
+
+
+class WebhookAcceptGap(TypedDict):
+    type: Literal["accept_gap_to_tail"]
+    expected_pruned_through: int
+    expected_tail: int
+
+
+class WebhookResumeBody(TypedDict):
+    expected_revision: int
+    mode: WebhookContinue | WebhookAcceptGap
 
 
 class BrowserdClient:
@@ -354,11 +435,55 @@ class BrowserdClient:
             )
         )
         self.token = token
-        self.transport = transport or _urllib_transport
+        self.viewer_cookie_jar = CookieJar()
+        self.transport = transport or partial(
+            _urllib_transport, viewer_cookie_jar=self.viewer_cookie_jar
+        )
         self.timeout = max(0.001, timeout)
         self.max_retries = max(0, max_retries)
         self.retry_base = max(0.0, retry_base)
         self.sleep = sleep
+
+    def get_webhook_endpoint(self, *, request_id: str | None = None) -> WebhookEndpoint:
+        return cast(WebhookEndpoint, self._request(
+            "GET", "/v1/webhook-endpoint", replay="read", request_id=request_id,
+        ))
+
+    def put_webhook_endpoint(
+        self,
+        body: WebhookPutBody,
+        *,
+        request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> RegisteredWebhook:
+        return cast(RegisteredWebhook, self._request(
+            "PUT", "/v1/webhook-endpoint", body=body, replay="pre-dispatch",
+            request_id=request_id, idempotency_key=idempotency_key,
+        ))
+
+    def delete_webhook_endpoint(
+        self,
+        body: WebhookDeleteBody,
+        *,
+        request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> WebhookEndpoint:
+        return cast(WebhookEndpoint, self._request(
+            "DELETE", "/v1/webhook-endpoint", body=body, replay="pre-dispatch",
+            request_id=request_id, idempotency_key=idempotency_key,
+        ))
+
+    def resume_webhook_endpoint(
+        self,
+        body: WebhookResumeBody,
+        *,
+        request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> WebhookEndpoint:
+        return cast(WebhookEndpoint, self._request(
+            "POST", "/v1/webhook-endpoint/resume", body=body, replay="pre-dispatch",
+            request_id=request_id, idempotency_key=idempotency_key,
+        ))
 
     def create_session(
         self,
@@ -366,7 +491,6 @@ class BrowserdClient:
         *,
         request_id: str | None = None,
         idempotency_key: str | None = None,
-        wait_ms: int | None = None,
     ) -> Operation:
         if body.get("requires_file_transfer") is False:
             body = dict(body)
@@ -378,7 +502,6 @@ class BrowserdClient:
             replay="pre-dispatch",
             request_id=request_id,
             idempotency_key=idempotency_key,
-            wait_ms=wait_ms,
         ))
 
     def get_operation(
@@ -536,7 +659,7 @@ class BrowserdClient:
     def create_action(
         self,
         session_id: str,
-        body: Mapping[str, Any],
+        body: ActionRequest,
         *,
         request_id: str | None = None,
         idempotency_key: str | None = None,
@@ -957,6 +1080,8 @@ class BrowserdClient:
                 trace_id=cast(str | None, envelope.get("trace_id")),
                 request_id=self._header(response.headers, "x-request-id") or request_id,
             )
+            if replay == "pre-dispatch" and error.details.get("reason") == "action_acceptance_unknown":
+                raise DispatchUncertainError(request_id, idempotency_key, error) from error
             replay_safe = replay == "read" or (
                 replay == "pre-dispatch" and error.code in _PRE_DISPATCH_CODES
             )
@@ -976,6 +1101,11 @@ class BrowserdClient:
 
 
 __all__ = [
+    "WebhookEndpoint",
+    "RegisteredWebhook",
+    "WebhookPutBody",
+    "WebhookDeleteBody",
+    "WebhookResumeBody",
     "ArtifactState",
     "ViewerTicketIssued",
     "SessionState",

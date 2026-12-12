@@ -2866,6 +2866,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             );
         }
         let mut resource = SessionResource {
+            reconciliation_action_id: None,
             backend: receipt.backend,
             id: receipt.session_id.clone(),
             lifecycle: SessionLifecycle::Ready,
@@ -3146,6 +3147,14 @@ where
                 }
                 self.catalog
                     .upsert(principal.tenant_id().clone(), resource.clone(), Utc::now())?;
+                // Do not cache the action barrier in the lifecycle directory. Its authority
+                // is the action store and a resolution may come from another gateway.
+                if resource.lifecycle == SessionLifecycle::Ready {
+                    resource.reconciliation_action_id = self
+                        .actions
+                        .unresolved_mutation(principal.tenant_id(), &session_id)
+                        .map_err(action_coordination_api_error)?;
+                }
                 Ok(ApiResponse::Session(ApiEnvelope::new(resource)))
             }
             ApiRequest::DeleteSession(session_id) => {
@@ -3316,6 +3325,16 @@ where
             ApiRequest::DecideApproval { approval_id, body } => {
                 self.decide_approval(principal, approval_id, body)
             }
+            ApiRequest::ReconnectSession(_) | ApiRequest::TransferSession(_) => Err(
+                ApiError::invalid_request("session ownership operation is unsupported")
+                    .with_failure_metadata(
+                        false,
+                        std::collections::BTreeMap::from([(
+                            "reason".into(),
+                            "unsupported_operation".into(),
+                        )]),
+                    ),
+            ),
             _ => Err(ApiError::new(
                 ErrorCode::WorkerUnavailable,
                 "runtime endpoint is not available",

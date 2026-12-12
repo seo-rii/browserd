@@ -74,6 +74,10 @@ struct FakeDriver {
     execution_barriers: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     approved_effect_gate: Mutex<()>,
     viewer_inputs: AtomicUsize,
+    viewer_rebinds: AtomicUsize,
+    viewer_stops: AtomicUsize,
+    viewer_stop_fails: AtomicBool,
+    viewer_rebind_fails: AtomicBool,
     viewer_cleanup_fails: AtomicBool,
 }
 
@@ -126,6 +130,10 @@ impl ChromiumDriver for FakeDriver {
         _page: &PageId,
         _fence: &OwnershipFence,
     ) -> Result<(), DependencyError> {
+        self.viewer_stops.fetch_add(1, Ordering::SeqCst);
+        if self.viewer_stop_fails.load(Ordering::SeqCst) {
+            return Err(DependencyError::Unavailable);
+        }
         Ok(())
     }
     fn viewer_rebind(
@@ -134,6 +142,10 @@ impl ChromiumDriver for FakeDriver {
         _page: &PageId,
         _fence: &OwnershipFence,
     ) -> Result<u64, DependencyError> {
+        self.viewer_rebinds.fetch_add(1, Ordering::SeqCst);
+        if self.viewer_rebind_fails.load(Ordering::SeqCst) {
+            return Err(DependencyError::Unavailable);
+        }
         Ok(1)
     }
     fn viewer_frame(

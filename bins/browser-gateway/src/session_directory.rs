@@ -32,6 +32,7 @@ fn phase(value: WorkerSessionLifecycle) -> Phase {
 }
 fn resource(record: &Record) -> SessionResource {
     SessionResource {
+        reconciliation_action_id: None,
         backend: record.backend(),
         id: record.session_id().clone(),
         incarnation: record.placement().directory_fence().session_incarnation(),

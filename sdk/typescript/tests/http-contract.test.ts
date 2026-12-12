@@ -50,7 +50,7 @@ test("every SDK method unwraps the HTTP envelope and its endpoint resource exact
     ["page", (c) => c.createPage("ses"), "page"],
     ["page_deleted", (c) => c.closePage("ses", "page"), "page"],
     ["page", (c) => c.activatePage("ses", "page"), "page"],
-    ["action_unknown", (c) => c.createAction("ses", { action: { type: "click" } })],
+    ["action_unknown", (c) => c.createAction("ses", { page_id: "page-1", if_session_incarnation: 1, execution_timeout_ms: 30_000, action: { type: "click" } })],
     ["action_unknown", (c) => c.getAction("ses", "act")],
     ["action_unknown", (c) => c.cancelAction("ses", "act")],
     ["action_unknown", (c) => c.resolveAction("ses", "act", {})],

@@ -16,7 +16,7 @@ pub use browserd_features::{
     CaptureDelivery, PdfOptions, ScrapeOptions, ScreenshotClip, ScreenshotFormat, ScreenshotOptions,
 };
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -173,6 +173,86 @@ impl From<IsolationRequest> for IsolationProfile {
     }
 }
 
+/// Admission-time workflow requirements listed in docs/backend-capabilities.v1.json.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionFeature {
+    Navigate,
+    Screenshot,
+    MultiplePages,
+    FileTransfer,
+    FillSecret,
+    Checkpoint,
+    Viewer,
+}
+
+impl SessionFeature {
+    const ALL: [Self; 7] = [
+        Self::Navigate,
+        Self::Screenshot,
+        Self::MultiplePages,
+        Self::FileTransfer,
+        Self::FillSecret,
+        Self::Checkpoint,
+        Self::Viewer,
+    ];
+
+    #[must_use]
+    pub const fn supported_by(self, backend: browserd_core::SessionBackend) -> bool {
+        match self {
+            Self::Navigate | Self::Screenshot => true,
+            Self::MultiplePages
+            | Self::FileTransfer
+            | Self::FillSecret
+            | Self::Checkpoint
+            | Self::Viewer => {
+                matches!(backend, browserd_core::SessionBackend::Chromium)
+            }
+        }
+    }
+}
+
+/// Keep the small, closed feature catalog inline. Only the ordered list of
+/// feature names is serialized or included in the idempotency hash.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BTreeSet<SessionFeature>", into = "Vec<SessionFeature>")]
+pub struct SessionFeatures(u8);
+
+impl SessionFeatures {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = SessionFeature> {
+        SessionFeature::ALL
+            .into_iter()
+            .filter(|feature| self.0 & (1 << *feature as u8) != 0)
+    }
+}
+
+impl FromIterator<SessionFeature> for SessionFeatures {
+    fn from_iter<T: IntoIterator<Item = SessionFeature>>(features: T) -> Self {
+        Self(
+            features
+                .into_iter()
+                .fold(0, |bits, feature| bits | (1 << feature as u8)),
+        )
+    }
+}
+
+impl From<BTreeSet<SessionFeature>> for SessionFeatures {
+    fn from(features: BTreeSet<SessionFeature>) -> Self {
+        features.into_iter().collect()
+    }
+}
+
+impl From<SessionFeatures> for Vec<SessionFeature> {
+    fn from(features: SessionFeatures) -> Self {
+        features.iter().collect()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateRequest {
@@ -186,6 +266,8 @@ pub struct SessionCreateRequest {
     /// The workflow needs browser file inputs or browser-initiated downloads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_file_transfer: bool,
+    #[serde(default, skip_serializing_if = "SessionFeatures::is_empty")]
+    pub required_features: SessionFeatures,
     pub workload_class_hint: String,
     pub viewport: ViewportRequest,
     pub locale: String,
@@ -291,7 +373,11 @@ impl SessionCreateRequest {
         }
         .supported()
             && self.isolation != IsolationRequest::DedicatedWorker
-            && !self.requires_file_transfer;
+            && !self.requires_file_transfer
+            && self
+                .required_features
+                .iter()
+                .all(|feature| feature.supported_by(Kitesurf));
         match self.backend {
             Some(Kitesurf) if !supports_options => None,
             Some(backend) => Some(backend),
@@ -312,6 +398,11 @@ impl SessionCreateRequest {
                 )
             })?;
         }
+        if let Some(features) = intent.policy_context().get("required_features") {
+            body.required_features = serde_json::from_value(features.clone()).map_err(|_| {
+                ApiError::new(ErrorCode::Internal, "invalid stored session requirements")
+            })?;
+        }
         // Records written before backend selection always refer to Chromium. A stored explicit
         // selection requires a matching admission result, including after a gateway restart.
         let selected_backend: browserd_core::SessionBackend =
@@ -319,7 +410,10 @@ impl SessionCreateRequest {
                 Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
                     ApiError::new(ErrorCode::Internal, "invalid stored session backend")
                 })?,
-                None if body.backend.is_none() && !body.requires_file_transfer => {
+                None if body.backend.is_none()
+                    && !body.requires_file_transfer
+                    && body.required_features.is_empty() =>
+                {
                     browserd_core::SessionBackend::Chromium
                 }
                 None => {
@@ -332,6 +426,10 @@ impl SessionCreateRequest {
         if body
             .backend
             .is_some_and(|requested| requested != selected_backend)
+            || body
+                .required_features
+                .iter()
+                .any(|feature| !feature.supported_by(selected_backend))
             || (body.requires_file_transfer
                 && selected_backend != browserd_core::SessionBackend::Chromium)
         {
@@ -755,15 +853,26 @@ impl From<ResolutionRequestKind> for ResolutionKind {
 pub struct ActionResolveBody {
     pub resolution: ResolutionRequestKind,
     pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl ActionResolveBody {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.note.is_some() {
+            return Err(ApiError::invalid_request("resolution note is unsupported"));
+        }
+        if !ResolutionAnnotation::is_valid_basis(&self.basis) {
+            return Err(ApiError::invalid_request("resolution basis is invalid"));
+        }
+        Ok(())
+    }
 }
 
 pub fn decode_action_resolve(json: &str) -> Result<ActionResolveBody, ApiError> {
     let request: ActionResolveBody = serde_json::from_str(json)
         .map_err(|_| ApiError::invalid_request("invalid action resolution body"))?;
-    if !ResolutionAnnotation::is_valid_basis(&request.basis) {
-        return Err(ApiError::invalid_request("resolution basis is invalid"));
-    }
+    request.validate()?;
     Ok(request)
 }
 
@@ -1056,6 +1165,8 @@ impl SessionCreateResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionResource {
+    /// Populated on individual session reads when a mutation blocks further writes.
+    pub reconciliation_action_id: Option<ActionId>,
     pub backend: browserd_core::SessionBackend,
     pub id: SessionId,
     pub lifecycle: SessionLifecycle,
@@ -1083,7 +1194,7 @@ impl SessionResource {
             IsolationProfile::DedicatedProcess => "dedicated_process",
             IsolationProfile::DedicatedWorker => "dedicated_worker",
         };
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "id": self.id,
             "backend": self.backend,
             "state": lifecycle,
@@ -1092,7 +1203,11 @@ impl SessionResource {
             "requested_isolation": isolation_name(self.requested_isolation),
             "effective_isolation": isolation_name(self.effective_isolation),
             "metadata": self.metadata,
-        })
+        });
+        if let Some(id) = &self.reconciliation_action_id {
+            value["reconciliation_action_id"] = serde_json::json!(id);
+        }
+        value
     }
 }
 
@@ -2436,11 +2551,7 @@ impl ApiRequest {
                 public_approval_id(*approval_id)?;
                 body.validate()?;
             }
-            Self::ResolveAction(command) => {
-                if !ResolutionAnnotation::is_valid_basis(&command.body.basis) {
-                    return Err(ApiError::invalid_request("resolution basis is invalid"));
-                }
-            }
+            Self::ResolveAction(command) => command.body.validate()?,
             Self::ResumeEvents {
                 last_event_id,
                 limit,
@@ -2854,13 +2965,15 @@ where
         } else {
             serde_json::json!({"backend_admitted": false})
         };
-        // The hash above binds the client's full request. Store this admission-only field
-        // alongside the election so older readers can still deserialize the dispatch body.
-        if let Some(requirement) = request_json
-            .as_object_mut()
-            .and_then(|fields| fields.remove("requires_file_transfer"))
-        {
-            policy_context["requires_file_transfer"] = requirement;
+        // Bind admission requirements to the request hash but keep the dispatch body
+        // readable by older gateways. Replays use the persisted election.
+        for field in ["requires_file_transfer", "required_features"] {
+            if let Some(requirement) = request_json
+                .as_object_mut()
+                .and_then(|fields| fields.remove(field))
+            {
+                policy_context[field] = requirement;
+            }
         }
         let intent = RecoverableCreateIntent::new(
             &operation_id,
@@ -3459,6 +3572,7 @@ where
                     })
                 })?;
             Some(SessionResource {
+                reconciliation_action_id: None,
                 backend,
                 id: stored_id,
                 lifecycle,

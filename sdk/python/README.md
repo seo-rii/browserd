@@ -91,6 +91,10 @@ ticket = client.create_artifact_download_token(session_id, artifact_id)
 data = client.get_artifact_content(session_id, artifact_id, ticket["download_token"])
 ```
 
+Use a Chromium session for the following three examples. Session creation
+returns an operation. Poll with `wait_for_operation` if necessary. The wait
+preference is supported only on action submission.
+
 Attach available artifacts from the same session to a file input obtained with
 `query_all`. The capability needs `browser:act` and `artifact:read`. File paths
 are managed by the server; send only artifact IDs. Upload basenames are preserved.
@@ -98,10 +102,12 @@ are managed by the server; send only artifact IDs. Upload basenames are preserve
 ```python
 client.create_action(session_id, {
     "page_id": page_id,
+    "if_session_incarnation": session_incarnation,
+    "execution_timeout_ms": 30000,
     "action": {
         "type": "set_files", "node_ref": input_node_ref,
-        "artifact_ids": [artifact_id],
-    },
+        "artifact_ids": [artifact_id]
+    }
 })
 ```
 
@@ -112,10 +118,12 @@ Send the reference and node handle; keep the value in the worker's private provi
 ```python
 client.create_action(session_id, {
     "page_id": page_id,
+    "if_session_incarnation": session_incarnation,
+    "execution_timeout_ms": 30000,
     "action": {
         "type": "fill_secret", "node_ref": input_node_ref,
-        "secret_ref": "login/password",
-    },
+        "secret_ref": "login/password"
+    }
 })
 ```
 
@@ -127,7 +135,10 @@ It creates a new session and requires the same tenant and Chromium artifact.
 
 ```python
 client.create_action(session_id, {
-    "action": {"type": "checkpoint", "origins": ["https://example.test"]},
+    "page_id": page_id,
+    "if_session_incarnation": session_incarnation,
+    "execution_timeout_ms": 30000,
+    "action": {"type": "checkpoint", "origins": ["https://example.test"]}
 })
 # After polling the action and reading its checkpoint_ref:
 client.create_session({**session_options, "checkpoint_ref": checkpoint_ref})
@@ -141,3 +152,46 @@ retrieving stored artifacts works with either engine.
 For an explicit engine, pass `"backend": "kitesurf"` or `"backend": "chromium"`.
 Use Chromium for checkpoints and viewer control. When retrying with the same
 idempotency key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
+
+## Viewer handshake
+
+Issue a ticket over HTTPS immediately before each handshake. The default
+transport retains the gateway's single-use cookie in `client.viewer_cookie_jar`.
+A custom transport must handle its own cookies. Pass the matching Cookie header
+to your WebSocket library for the exact WSS URL, with the allowed Origin and
+redirects disabled. Keep cookies and handshake headers out of logs.
+
+```python
+from urllib.request import Request
+
+client.create_viewer_ticket(session_id, {
+    "session_incarnation": session_incarnation,
+    "scopes": {"read": True, "control": False, "admin": False},
+    "ttl_seconds": 60,
+})
+handshake = Request(client.viewer_websocket_url(session_id))
+client.viewer_cookie_jar.add_cookie_header(handshake)
+if not handshake.has_header("Cookie"):
+    raise RuntimeError("No viewer cookie matches the secure WebSocket URL")
+# Connect using handshake.full_url and dict(handshake.header_items()).
+```
+
+## Webhook management
+
+Use `get_webhook_endpoint`, `put_webhook_endpoint`, `resume_webhook_endpoint` and `delete_webhook_endpoint` to manage the tenant webhook. Supply `expected_revision` when replacing, resuming or deleting an endpoint. Each mutation generates an idempotency key unless you pass one. Reuse the original key and body when recovering an uncertain write. Only PUT returns `signing_secret`. Store it privately and keep it out of logs.
+
+## Session requirements
+
+Include `"required_features": ["viewer", "checkpoint"]` in the session creation
+body to require an engine that supports both features. An explicit incompatible
+`backend` fails admission. The [versioned capability list](../../docs/backend-capabilities.v1.json)
+describes engine support for workflow requirements. Local installation, policy,
+access grants and individual action options can impose additional limits.
+Retries must retain the same requirements and idempotency key.
+
+## Gateway support
+
+The bundled gateway rejects session reconnect and ownership transfer with
+`invalid_request` and `details.reason = "unsupported_operation"`. Do not retry
+these calls. For action resolution, supply `resolution` and `basis`. The v1
+gateway rejects a separate `note` string.

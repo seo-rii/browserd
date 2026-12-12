@@ -21,6 +21,7 @@ pub(super) struct ViewerSession {
     observers: HashMap<ConnectionId, Observer>,
     seen: std::collections::HashSet<ConnectionId>,
     transforms: HashMap<PageId, u64>,
+    pending_stops: std::collections::HashSet<PageId>,
     pending_cleanup: Option<(PageId, InputCleanup)>,
 }
 
@@ -37,16 +38,19 @@ impl ViewerSession {
             observers: HashMap::new(),
             seen: std::collections::HashSet::new(),
             transforms: HashMap::new(),
+            pending_stops: std::collections::HashSet::new(),
             pending_cleanup: None,
         })
     }
 }
 
-fn control_error(error: browserd_viewer::ControlError) -> WorkerError {
-    if error == browserd_viewer::ControlError::DurabilityUnavailable {
-        WorkerError::DurabilityUnavailable
-    } else {
-        WorkerError::InvalidActionTransition
+impl From<browserd_viewer::ControlError> for WorkerError {
+    fn from(error: browserd_viewer::ControlError) -> Self {
+        if error == browserd_viewer::ControlError::DurabilityUnavailable {
+            WorkerError::DurabilityUnavailable
+        } else {
+            WorkerError::InvalidActionTransition
+        }
     }
 }
 fn dependency(_: DependencyError) -> WorkerError {
@@ -158,17 +162,14 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 .map_err(map_session_error)?;
             self.control_event_journal.record(
                 fence.clone(),
-                viewer.control.snapshot().map_err(control_error)?.epoch(),
+                viewer.control.snapshot()?.epoch(),
                 false,
                 None,
             )?;
             state.machine = machine;
         }
         viewer.pending_cleanup = None;
-        let _ = viewer
-            .control
-            .drain_cleanup_events()
-            .map_err(control_error)?;
+        let _ = viewer.control.drain_cleanup_events()?;
         Ok(())
     }
 
@@ -183,7 +184,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         if viewer.pending_cleanup.is_some() {
             return self.finish_viewer_cleanup(executor, fence, ownership, viewer, now);
         }
-        let snapshot = viewer.control.snapshot().map_err(control_error)?;
+        let snapshot = viewer.control.snapshot()?;
         if let Some(lease) = snapshot.lease() {
             self.viewer_audit(
                 fence,
@@ -194,8 +195,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             )?;
             let cleanup = viewer
                 .control
-                .release(lease.connection_id(), lease.epoch())
-                .map_err(control_error)?;
+                .release(lease.connection_id(), lease.epoch())?;
             viewer.pending_cleanup = Some((lease.page_id().clone(), cleanup));
             self.finish_viewer_cleanup(executor, fence, ownership, viewer, now)?;
         }
@@ -211,7 +211,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         now: SessionTime,
     ) -> Result<(), WorkerError> {
         self.finish_viewer_cleanup(executor, fence, ownership, viewer, now)?;
-        let control = viewer.control.snapshot().map_err(control_error)?;
+        let control = viewer.control.snapshot()?;
         if control
             .lease()
             .is_some_and(|lease| now.get() >= lease.expires_at_millis())
@@ -230,6 +230,66 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         Ok(())
     }
 
+    fn stop_unused_viewer_stream(
+        &self,
+        viewer: &mut ViewerSession,
+        session: &SessionId,
+        page: &PageId,
+        ownership: &OwnershipFence,
+    ) -> Result<(), WorkerError> {
+        if viewer
+            .observers
+            .values()
+            .any(|observer| &observer.page == page)
+        {
+            return Ok(());
+        }
+        // Retain the cleanup obligation until the owner acknowledges the stop.
+        viewer.pending_stops.insert(page.clone());
+        self.driver
+            .viewer_stop(session, page, ownership)
+            .map_err(dependency)?;
+        viewer.pending_stops.remove(page);
+        viewer.transforms.remove(page);
+        Ok(())
+    }
+
+    fn join_viewer_stream(
+        &self,
+        viewer: &mut ViewerSession,
+        session: &SessionId,
+        page: &PageId,
+        ownership: &OwnershipFence,
+    ) -> Result<(), WorkerError> {
+        if viewer
+            .observers
+            .values()
+            .any(|observer| &observer.page == page)
+        {
+            // A second observer must not reset the controller's page-wide epoch.
+            return Ok(());
+        }
+        if viewer.pending_stops.contains(page) {
+            self.stop_unused_viewer_stream(viewer, session, page, ownership)?;
+        }
+        self.driver
+            .viewer_start(session, page, ownership)
+            .map_err(dependency)?;
+        let bind = self
+            .driver
+            .viewer_rebind(session, page, ownership)
+            .map_err(dependency)
+            .and_then(|epoch| {
+                viewer.control.observe_transform(page.clone(), epoch)?;
+                viewer.transforms.insert(page.clone(), epoch);
+                Ok(())
+            });
+        if bind.is_err() {
+            let _ = self.stop_unused_viewer_stream(viewer, session, page, ownership);
+        }
+        bind
+    }
+
     fn detach_viewer(
         &self,
         executor: &SessionExecutor,
@@ -241,8 +301,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
     ) -> Result<(), WorkerError> {
         if viewer
             .control
-            .snapshot()
-            .map_err(control_error)?
+            .snapshot()?
             .lease()
             .is_some_and(|lease| lease.connection_id() == connection)
         {
@@ -250,24 +309,13 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         }
         if let Some(observer) = viewer.observers.get(connection) {
             let page = observer.page.clone();
-            let cleanup = viewer
-                .control
-                .disconnect(connection)
-                .map_err(control_error)?;
+            let cleanup = viewer.control.disconnect(connection)?;
             if let Some(cleanup) = cleanup {
                 viewer.pending_cleanup = Some((page.clone(), cleanup));
                 self.finish_viewer_cleanup(executor, fence, ownership, viewer, now)?;
             }
             viewer.observers.remove(connection);
-            if !viewer
-                .observers
-                .values()
-                .any(|observer| observer.page == page)
-            {
-                self.driver
-                    .viewer_stop(&fence.session_id, &page, ownership)
-                    .map_err(dependency)?;
-            }
+            self.stop_unused_viewer_stream(viewer, &fence.session_id, &page, ownership)?;
         }
         Ok(())
     }
@@ -291,10 +339,15 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             .page
             .clone();
         self.viewer_live_page(executor, ownership, Some(&page))?;
-        let frame = self
-            .driver
-            .viewer_frame(&fence.session_id, &page, ownership)
-            .map_err(dependency)?;
+        // Only open and poll deliver image data. Input, heartbeat and ACK responses
+        // need control metadata and must not materialize a second JPEG.
+        let frame = if after_frame_id == u64::MAX {
+            None
+        } else {
+            self.driver
+                .viewer_frame_after(&fence.session_id, &page, ownership, after_frame_id)
+                .map_err(dependency)?
+        };
         if let Some(frame) = &frame {
             if frame.page_id != page
                 || frame.frame_id == 0
@@ -306,13 +359,12 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             }
             viewer
                 .control
-                .observe_transform(page.clone(), frame.frame_transform_id)
-                .map_err(control_error)?;
+                .observe_transform(page.clone(), frame.frame_transform_id)?;
             viewer
                 .transforms
                 .insert(page.clone(), frame.frame_transform_id);
         }
-        let control = viewer.control.snapshot().map_err(control_error)?;
+        let control = viewer.control.snapshot()?;
         let controller = match control.lease() {
             Some(lease) if lease.connection_id() == connection => {
                 WorkerViewerController::ThisConnection
@@ -373,38 +425,11 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         }
         let page = self.viewer_live_page(&executor, &ownership, None)?;
         viewer.seen.insert(request.connection.id().clone());
-        let shared = viewer
-            .observers
-            .values()
-            .any(|observer| observer.page == page);
-        if !shared {
-            self.driver
-                .viewer_start(&fence.session_id, &page, &ownership)
-                .map_err(dependency)?;
+        self.join_viewer_stream(viewer, &fence.session_id, &page, &ownership)?;
+        if let Err(error) = viewer.control.attach(request.connection.clone()) {
+            let _ = self.stop_unused_viewer_stream(viewer, &fence.session_id, &page, &ownership);
+            return Err(error.into());
         }
-        let transform = match self
-            .driver
-            .viewer_rebind(&fence.session_id, &page, &ownership)
-        {
-            Ok(transform) if transform > 0 => transform,
-            _ => {
-                if !shared {
-                    let _ = self
-                        .driver
-                        .viewer_stop(&fence.session_id, &page, &ownership);
-                }
-                return Err(WorkerError::DependencyUnavailable);
-            }
-        };
-        viewer
-            .control
-            .observe_transform(page.clone(), transform)
-            .map_err(control_error)?;
-        viewer.transforms.insert(page.clone(), transform);
-        viewer
-            .control
-            .attach(request.connection.clone())
-            .map_err(control_error)?;
         viewer.observers.insert(
             request.connection.id().clone(),
             Observer {
@@ -519,7 +544,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 if !scopes.can_control() || (*force && !scopes.can_admin()) {
                     return Err(WorkerError::UnauthorizedPeer);
                 }
-                let control = viewer.control.snapshot().map_err(control_error)?;
+                let control = viewer.control.snapshot()?;
                 if let Some(lease) = control.lease()
                     && lease.connection_id() != &request.connection_id
                 {
@@ -528,13 +553,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                     }
                     self.release_viewer_control(&executor, fence, &ownership, viewer, now)?;
                 }
-                if viewer
-                    .control
-                    .snapshot()
-                    .map_err(control_error)?
-                    .lease()
-                    .is_none()
-                {
+                if viewer.control.snapshot()?.lease().is_none() {
                     let mut state = executor
                         .state
                         .lock()
@@ -546,8 +565,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                         .map_err(map_session_error)?;
                     let epoch = viewer
                         .control
-                        .snapshot()
-                        .map_err(control_error)?
+                        .snapshot()?
                         .epoch()
                         .checked_add(1)
                         .ok_or(WorkerError::StateUnavailable)?;
@@ -563,35 +581,29 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                         &fence.session_id,
                         "browser:viewer_control",
                     )?;
-                    viewer
-                        .control
-                        .acquire_with_commit(
-                            &request.connection_id,
-                            page.clone(),
-                            now.get(),
-                            |outcome| {
-                                self.control_event_journal
-                                    .record(
-                                        fence.clone(),
-                                        outcome.lease().epoch(),
-                                        true,
-                                        Some(page.clone()),
-                                    )
-                                    .map(|_| ())
-                                    .map_err(|_| {
-                                        browserd_viewer::ControlError::DurabilityUnavailable
-                                    })
-                            },
-                        )
-                        .map_err(control_error)?;
+                    viewer.control.acquire_with_commit(
+                        &request.connection_id,
+                        page.clone(),
+                        now.get(),
+                        |outcome| {
+                            self.control_event_journal
+                                .record(
+                                    fence.clone(),
+                                    outcome.lease().epoch(),
+                                    true,
+                                    Some(page.clone()),
+                                )
+                                .map(|_| ())
+                                .map_err(|_| browserd_viewer::ControlError::DurabilityUnavailable)
+                        },
+                    )?;
                     state.machine = machine;
                 }
             }
             ViewerClientMessage::ReleaseControl {} => {
                 if !viewer
                     .control
-                    .snapshot()
-                    .map_err(control_error)?
+                    .snapshot()?
                     .lease()
                     .is_some_and(|lease| lease.connection_id() == &request.connection_id)
                 {
@@ -600,22 +612,20 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 self.release_viewer_control(&executor, fence, &ownership, viewer, now)?;
             }
             ViewerClientMessage::Ping {} => {
-                let control = viewer.control.snapshot().map_err(control_error)?;
+                let control = viewer.control.snapshot()?;
                 if let Some(lease) = control
                     .lease()
                     .filter(|lease| lease.connection_id() == &request.connection_id)
                 {
                     viewer
                         .control
-                        .heartbeat(&request.connection_id, lease.epoch(), now.get())
-                        .map_err(control_error)?;
+                        .heartbeat(&request.connection_id, lease.epoch(), now.get())?;
                 }
             }
             ViewerClientMessage::SelectPage { page_id } => {
                 if viewer
                     .control
-                    .snapshot()
-                    .map_err(control_error)?
+                    .snapshot()?
                     .lease()
                     .is_some_and(|lease| lease.connection_id() == &request.connection_id)
                 {
@@ -623,82 +633,54 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 }
                 self.viewer_live_page(&executor, &ownership, Some(page_id))?;
                 if page_id != &page {
-                    if !viewer
-                        .observers
-                        .values()
-                        .any(|observer| &observer.page == page_id)
-                    {
-                        self.driver
-                            .viewer_start(&fence.session_id, page_id, &ownership)
-                            .map_err(dependency)?;
-                    }
-                    let transform = self
-                        .driver
-                        .viewer_rebind(&fence.session_id, page_id, &ownership)
-                        .map_err(dependency)?;
-                    viewer
-                        .control
-                        .observe_transform(page_id.clone(), transform)
-                        .map_err(control_error)?;
-                    viewer.transforms.insert(page_id.clone(), transform);
+                    self.join_viewer_stream(viewer, &fence.session_id, page_id, &ownership)?;
                     viewer
                         .observers
                         .get_mut(&request.connection_id)
                         .ok_or(WorkerError::StateUnavailable)?
                         .page = page_id.clone();
-                    if !viewer
-                        .observers
-                        .values()
-                        .any(|observer| observer.page == page)
-                    {
-                        self.driver
-                            .viewer_stop(&fence.session_id, &page, &ownership)
-                            .map_err(dependency)?;
-                    }
+                    self.stop_unused_viewer_stream(viewer, &fence.session_id, &page, &ownership)?;
                 }
             }
             ViewerClientMessage::Ack { .. } | ViewerClientMessage::ResizeViewOnly { .. } => {}
             input => {
-                self.viewer_snapshot(
-                    &executor,
-                    fence,
-                    &ownership,
-                    viewer,
-                    &request.connection_id,
-                    u64::MAX,
-                )?;
                 let (epoch, sequence, input_page, transform) = input
                     .input_meta()
                     .ok_or(WorkerError::InvalidConfiguration)?;
                 let kind = input
                     .input_kind()
                     .ok_or(WorkerError::InvalidConfiguration)?;
-                let decision = viewer
-                    .control
-                    .process_input(
-                        &request.connection_id,
-                        ControlInput::new(epoch, sequence, input_page.clone(), transform, kind),
-                        now.get(),
-                    )
-                    .map_err(control_error)?;
+                let decision = viewer.control.process_input_with_dispatch(
+                    &request.connection_id,
+                    ControlInput::new(epoch, sequence, input_page.clone(), transform, kind),
+                    now.get(),
+                    || {
+                        self.viewer_audit(
+                            fence,
+                            &request.connection_id,
+                            "viewer.input",
+                            epoch,
+                            sequence,
+                        )?;
+                        self.admit_runtime_operation(
+                            &fence.tenant_id,
+                            &fence.session_id,
+                            "browser:viewer_control",
+                        )?;
+                        self.driver
+                            .viewer_input(
+                                &fence.session_id,
+                                input_page,
+                                &ownership,
+                                transform,
+                                input,
+                            )
+                            .map_err(dependency)
+                    },
+                )?;
                 if !matches!(decision, InputDecision::Accepted(_)) {
                     return Err(WorkerError::InvalidActionTransition);
                 }
-                self.viewer_audit(
-                    fence,
-                    &request.connection_id,
-                    "viewer.input",
-                    epoch,
-                    sequence,
-                )?;
-                self.admit_runtime_operation(
-                    &fence.tenant_id,
-                    &fence.session_id,
-                    "browser:viewer_control",
-                )?;
-                self.driver
-                    .viewer_input(&fence.session_id, input_page, &ownership, transform, input)
-                    .map_err(dependency)?;
             }
         }
         {
@@ -718,7 +700,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             &ownership,
             viewer,
             &request.connection_id,
-            0,
+            u64::MAX,
         )
     }
 
@@ -810,6 +792,14 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 };
                 (fence, ownership)
             };
+            for page in viewer.pending_stops.clone() {
+                if self
+                    .stop_unused_viewer_stream(viewer, &fence.session_id, &page, &ownership)
+                    .is_err()
+                {
+                    failed = true;
+                }
+            }
             if self
                 .expire_viewer_state(&executor, &fence, &ownership, viewer, now)
                 .is_err()

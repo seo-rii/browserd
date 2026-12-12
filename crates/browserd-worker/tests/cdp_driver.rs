@@ -5739,6 +5739,23 @@ async fn viewer_shares_stream_and_acknowledges_frame_before_any_observer_poll() 
         first, second,
         "each observer independently reads the shared latest frame"
     );
+    let driver = page.driver.clone();
+    let session = page.session_id.clone();
+    let page_id = page.page_id.clone();
+    let cursor = first.frame_id;
+    tokio::task::spawn_blocking(move || {
+        for _observer in 0..4 {
+            let unchanged = driver
+                .viewer_frame_after(&session, &page_id, &ownership_fence(), cursor)
+                .unwrap();
+            assert!(
+                unchanged.is_none(),
+                "unchanged page must not return encoded data"
+            );
+        }
+    })
+    .await
+    .unwrap();
     assert!(first.frame_transform_id > 0);
     assert_eq!(
         serde_json::from_slice::<Value>(&first.metadata).unwrap()["width"].as_u64(),

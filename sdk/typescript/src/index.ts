@@ -32,14 +32,15 @@ export type ActionType =
   | "screenshot" | "pdf" | "scrape" | "checkpoint";
 
 export interface Action extends JsonObject { type: ActionType }
-export interface ActionRequest extends JsonObject { action: Action; page_id?: string; if_session_incarnation?: number; execution_timeout_ms?: number }
-export interface ActionResponse extends JsonObject { action_id: string; status: ActionStatus; session_sequence: number; trace_id?: string; retryable?: false }
+export interface ActionRequest extends JsonObject { action: Action; page_id: string; if_session_incarnation: number; execution_timeout_ms: number }
+export interface ActionResponse extends JsonObject { resolution?: "confirmed_executed" | "confirmed_not_executed" | "abandoned"; resolved_at_millis?: number; action_id: string; status: ActionStatus; session_sequence: number; trace_id?: string; retryable?: false }
 export interface ApiEnvelope<T> { data: T; trace_id: string }
 export type Isolation = "shared_context" | "tenant_dedicated_shard" | "dedicated_process" | "dedicated_worker";
 export type SessionState = "creating" | "ready" | "closing" | "closed" | "failed";
 export type SessionBackend = "chromium" | "kitesurf";
-export type SessionCreateBody = JsonObject & { backend?: SessionBackend; requires_file_transfer?: boolean };
-export interface SessionResource extends JsonObject { id: string; backend?: SessionBackend; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
+export type SessionFeature = "navigate" | "screenshot" | "multiple_pages" | "file_transfer" | "fill_secret" | "checkpoint" | "viewer";
+export type SessionCreateBody = JsonObject & { backend?: SessionBackend; requires_file_transfer?: boolean; required_features?: SessionFeature[] };
+export interface SessionResource extends JsonObject { reconciliation_action_id?: string; id: string; backend?: SessionBackend; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
 export interface SessionListPage extends JsonObject { sessions: SessionResource[]; next_page_token: string | null; trace_id?: string }
 export interface PageResource extends JsonObject { id: string; session_id: string; active: boolean; target_incarnation: number; document_epoch: number; url_revision: number; trace_id?: string }
 export interface PageList extends JsonObject { pages: PageResource[]; trace_id?: string }
@@ -121,6 +122,26 @@ export class EventGapError extends Error {
   }
 }
 
+export interface WebhookEndpoint extends JsonObject {
+  id: string;
+  revision: number;
+  url: string;
+  status: "active" | "suspended" | "deleted";
+  cursor: number;
+  failure_count: number;
+  suspension_reason: "operator" | "consecutive_failures" | "event_gap" | null;
+  gap_observation: { pruned_through: number; tail: number } | null;
+  signing_key_id: string;
+  created_at: string;
+  updated_at: string;
+  trace_id: string;
+}
+
+export type RegisteredWebhook = WebhookEndpoint & { signing_secret: string };
+export type WebhookResumeMode =
+  | { type: "continue" }
+  | { type: "accept_gap_to_tail"; expected_pruned_through: number; expected_tail: number };
+
 export interface ClientOptions {
   baseUrl: string;
   token?: string;
@@ -174,6 +195,7 @@ function wireArray(value: unknown, check: (item: unknown) => void): void { requi
 function checkSession(value: unknown): void {
   const session = wireObject(value);
   wireString(session.id);
+  if ("reconciliation_action_id" in session) wireString(session.reconciliation_action_id);
   if ("backend" in session) wireState(session.backend, SESSION_BACKENDS);
   wireState(session.state, SESSION_STATES);
   wireState(session.lifecycle, SESSION_STATES);
@@ -213,6 +235,11 @@ function checkAction(value: unknown): void {
   wireString(action.action_id);
   wireState(action.status, ACTION_STATES);
   wireInteger(action.session_sequence, 1);
+  if ("resolution" in action || "resolved_at_millis" in action) {
+    requireWire(action.status === "outcome_unknown");
+    wireState(action.resolution, new Set(["confirmed_executed", "confirmed_not_executed", "abandoned"]));
+    wireInteger(action.resolved_at_millis);
+  }
   if (action.status === "outcome_unknown") requireWire(action.retryable === false);
 }
 function checkArtifact(value: unknown): void {
@@ -265,6 +292,20 @@ function decodeSuccess(value: unknown, method: string, path: string): JsonObject
   let result = data;
   if (parts[1] === "operations" || (parts.length === 2 && parts[1] === "sessions" && method === "POST")) {
     result = wireObject(data.operation); checkOperation(result);
+  } else if (parts[1] === "webhook-endpoint") {
+    for (const field of ["id", "url", "signing_key_id", "created_at", "updated_at"]) wireString(data[field]);
+    wireInteger(data.revision, 1);
+    wireInteger(data.cursor, 0);
+    wireInteger(data.failure_count, 0);
+    wireState(data.status, new Set(["active", "suspended", "deleted"]));
+    if (data.suspension_reason !== null) wireState(data.suspension_reason, new Set(["operator", "consecutive_failures", "event_gap"]));
+    if (data.gap_observation !== null) {
+      const gap = wireObject(data.gap_observation);
+      wireInteger(gap.pruned_through, 0);
+      wireInteger(gap.tail, 0);
+    }
+    if (method === "PUT") wireString(data.signing_secret);
+    else requireWire(!Object.hasOwn(data, "signing_secret"));
   } else if (parts[1] === "events") {
     wireArray(data.events, checkEvent); requireWire(typeof data.gap === "boolean"); wireCursor(data.next_cursor);
   } else if (parts[1] === "approvals") {
@@ -327,7 +368,24 @@ export class BrowserdClient {
     this.customSleep = options.sleep;
   }
 
-  async createSession(body: SessionCreateBody, options: RequestOptions = {}): Promise<Operation> {
+  async getWebhookEndpoint(options: Pick<RequestOptions, "requestId"> = {}): Promise<WebhookEndpoint> {
+    return this.request("GET", "/v1/webhook-endpoint", { replay: "read", ...options });
+  }
+
+  async putWebhookEndpoint(body: { url: string; expected_revision?: number }, options: Omit<RequestOptions, "waitMs"> = {}): Promise<RegisteredWebhook> {
+    return this.request("PUT", "/v1/webhook-endpoint", { body, replay: "pre-dispatch", ...options });
+  }
+
+  async deleteWebhookEndpoint(body: { expected_revision: number }, options: Omit<RequestOptions, "waitMs"> = {}): Promise<WebhookEndpoint> {
+    return this.request("DELETE", "/v1/webhook-endpoint", { body, replay: "pre-dispatch", ...options });
+  }
+
+  async resumeWebhookEndpoint(body: { expected_revision: number; mode: WebhookResumeMode }, options: Omit<RequestOptions, "waitMs"> = {}): Promise<WebhookEndpoint> {
+    return this.request("POST", "/v1/webhook-endpoint/resume", { body, replay: "pre-dispatch", ...options });
+  }
+
+  async createSession(body: SessionCreateBody, options: Omit<RequestOptions, "waitMs"> = {}): Promise<Operation> {
+    if ("waitMs" in options) throw new TypeError("waitMs is only supported for actions. Use waitForOperation for sessions.");
     if (body.requires_file_transfer === false) {
       body = { ...body };
       delete body.requires_file_transfer;
@@ -646,6 +704,9 @@ export class BrowserdClient {
         trace_id: raw?.trace_id,
       };
       const error = new BrowserdError(response.status, envelope, response.headers.get("x-request-id") ?? requestId);
+      if (options.replay === "pre-dispatch" && error.details.reason === "action_acceptance_unknown") {
+        throw new DispatchUncertainError(requestId, idempotencyKey, error);
+      }
       const replaySafe = options.replay === "read" || (options.replay === "pre-dispatch" && PRE_DISPATCH_CODES.has(error.code));
       if (error.retryable && replaySafe && attempt < this.maxRetries) {
         await this.delay(this.retryBaseMs * 2 ** attempt, readSignal);

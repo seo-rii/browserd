@@ -24,6 +24,7 @@ export function mapPointerToFrame(event, rect, frame) {
 export function createTicketFetcher({
   endpoint,
   locationOrigin,
+  control = false,
   fetchImpl = globalThis.fetch,
   requestId = () => globalThis.crypto.randomUUID(),
 }) {
@@ -50,13 +51,14 @@ export function createTicketFetcher({
     const response = await fetchImpl(url.toString(), {
       method: "POST",
       credentials: "same-origin",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "X-Request-Id": requestId(),
       },
       body: JSON.stringify({
         session_incarnation: sessionIncarnation,
-        scopes: { read: true, control: true, admin: false },
+        scopes: { read: true, control, admin: false },
         ttl_seconds: 60,
       }),
     });

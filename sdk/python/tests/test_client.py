@@ -47,6 +47,108 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_action_request_requires_context_and_accepts_documented_payload_fields(self):
+        from browserd import Action, ActionRequest
+
+        self.assertEqual(ActionRequest.__required_keys__, {
+            "page_id", "if_session_incarnation", "execution_timeout_ms", "action",
+        })
+        self.assertEqual(Action.__required_keys__, {"type"})
+        self.assertTrue({"node_ref", "artifact_ids", "secret_ref", "origins"} <= Action.__optional_keys__)
+
+    def test_polling_distinguishes_action_outcome_from_reconciliation(self):
+        transport = ScriptedTransport([
+            response(200, wire("session", {"reconciliation_action_id": "action-1"})),
+            response(200, wire("action_unknown", {"resolution": "confirmed_executed", "resolved_at_millis": 1234})),
+            response(200, wire("action_unknown", {"resolution": "confirmed_executed"})),
+        ])
+        client = BrowserdClient("https://api.example", transport=transport)
+        self.assertEqual(client.get_session("s")["reconciliation_action_id"], "action-1")
+        result = client.get_action("s", "action-1")
+        self.assertEqual(result["status"], "outcome_unknown")
+        self.assertEqual(result["resolution"], "confirmed_executed")
+        self.assertEqual(result["resolved_at_millis"], 1234)
+        with self.assertRaises(TransportError):
+            client.get_action("s", "action-1")
+
+    def test_ambiguous_acceptance_recovers_original_key_without_retry(self):
+        transport = ScriptedTransport([response(503, {"error": {
+            "code": "worker_unavailable", "message": "request failed", "retryable": False,
+            "details": {"reason": "action_acceptance_unknown"}, "trace_id": "trace",
+        }})])
+        client = BrowserdClient("https://api.example", transport=transport)
+        with self.assertRaises(DispatchUncertainError) as caught:
+            client.create_action("ses", {
+                "page_id": "page-1", "if_session_incarnation": 1, "execution_timeout_ms": 1000,
+                "action": {"type": "click", "node_ref": "node"},
+            }, wait_ms=0)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(caught.exception.idempotency_key, transport.calls[0][2]["Idempotency-Key"])
+
+    def test_webhook_management_preserves_revision_and_uses_idempotent_writes(self):
+        import uuid
+
+        data = {
+            "id": "test", "url": "https://example.test/", "revision": 1, "status": "active",
+            "failure_count": 0, "cursor": 0, "suspension_reason": None, "gap_observation": None,
+            "signing_key_id": "key", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }
+        envelope = {"data": data, "trace_id": "test"}
+        registered = {**envelope, "data": {**data, "signing_secret": "test-only"}}
+        transport = ScriptedTransport([response(200, wire) for wire in (
+            envelope, registered, envelope, envelope, registered, envelope,
+        )])
+        client = BrowserdClient("https://api.example", transport=transport)
+        self.assertEqual(client.get_webhook_endpoint()["revision"], 1)
+        self.assertIn("signing_secret", client.put_webhook_endpoint({"url": data["url"]}))
+        resume = {"expected_revision": 1, "mode": {"type": "continue"}}
+        client.resume_webhook_endpoint(resume)
+        client.delete_webhook_endpoint({"expected_revision": 2})
+        self.assertEqual([call[0] for call in transport.calls], ["GET", "PUT", "POST", "DELETE"])
+        self.assertTrue(transport.calls[2][1].endswith("/v1/webhook-endpoint/resume"))
+        self.assertEqual(json.loads(transport.calls[2][3]), resume)
+        self.assertEqual(json.loads(transport.calls[3][3]), {"expected_revision": 2})
+        keys = {uuid.UUID(call[2]["Idempotency-Key"]) for call in transport.calls[1:]}
+        self.assertEqual(len(keys), 3)
+        with self.assertRaises(TransportError):
+            client.get_webhook_endpoint()
+        with self.assertRaises(DispatchUncertainError):
+            client.put_webhook_endpoint({"url": data["url"]})
+
+    def test_default_transport_exposes_scoped_cookie_to_websocket_client(self):
+        from urllib.request import Request
+
+        class Gateway(BaseHTTPRequestHandler):
+            def do_POST(peer):
+                peer.send_response(200)
+                peer.send_header("Set-Cookie", (
+                    "browserd_viewer_ticket=test-only; Path=/v1/sessions/s/viewer; "
+                    "Secure; HttpOnly; SameSite=Strict"
+                ))
+                peer.end_headers()
+                peer.wfile.write(json.dumps(wire("viewer_ticket")).encode())
+
+            def log_message(peer, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Gateway) as server:
+            thread = Thread(target=server.handle_request)
+            thread.start()
+            client = BrowserdClient(f"http://127.0.0.1:{server.server_port}")
+            try:
+                issued = client.create_viewer_ticket("s", {"session_incarnation": 1, "scopes": {"read": True, "control": False, "admin": False}, "ttl_seconds": 60})
+            finally:
+                thread.join()
+        self.assertNotIn("test-only", str(issued))
+        url = client.viewer_websocket_url("s")
+        for candidate in (url, url.replace("/s/", "/other/"), url.replace("127.0.0.1", "localhost")):
+            request = Request(candidate)
+            client.viewer_cookie_jar.add_cookie_header(request)
+            self.assertFalse(request.has_header("Cookie"))
+        secure = Request(url.replace("ws:", "wss:"))
+        client.viewer_cookie_jar.add_cookie_header(secure)
+        self.assertEqual(secure.get_header("Cookie"), "browserd_viewer_ticket=test-only")
+
     def test_default_transport_stops_at_mutation_redirects(self):
         calls = []
 
@@ -134,7 +236,7 @@ class ClientTests(unittest.TestCase):
         responses = [response(200, wire(name)) for name in ["operation_queued", "operation_queued", "operation_queued", "sessions", "session", "session", "ownership", "ownership", "pages", "page", "page_deleted", "page", "action_queued", "action_queued", "action_queued", "action_queued", "event_page", "viewer_ticket", "artifact", "artifact", "artifact_download", "approvals", "approval", "approval"]]
         transport = ScriptedTransport(responses)
         client = BrowserdClient("https://api.example/", token="secret", transport=transport)
-        client.create_session({"backend": "chromium", "requires_file_transfer": False}, idempotency_key="idem-session", wait_ms=500)
+        client.create_session({"backend": "chromium", "requires_file_transfer": False}, idempotency_key="idem-session")
         self.assertEqual(json.loads(transport.calls[-1][3]), {"backend": "chromium"})
         client.get_operation("op/a")
         client.cancel_operation("op/a")
@@ -154,7 +256,7 @@ class ClientTests(unittest.TestCase):
         client.create_action(
             "ses/a",
             {"action": {"type": "navigate"}},
-            idempotency_key="idem-action",
+            idempotency_key="idem-action", wait_ms=500,
         )
         client.get_action("ses/a", "act/a")
         client.cancel_action("ses/a", "act/a")
@@ -164,7 +266,7 @@ class ClientTests(unittest.TestCase):
             {"resolution": "abandoned", "basis": "caller_choice"},
         )
         client.list_events(cursor="cur/a", limit=25)
-        client.create_viewer_ticket("ses/a", {"scope": "viewer:read"})
+        client.create_viewer_ticket("ses/a", {"session_incarnation": 1, "scopes": {"read": True, "control": False, "admin": False}, "ttl_seconds": 60})
         client.create_artifact_upload("ses/a", {"filename": "file.txt"})
         client.get_artifact("ses/a", "art/a")
         client.create_artifact_download_token("ses/a", "art/a")
@@ -212,7 +314,11 @@ class ClientTests(unittest.TestCase):
         headers = transport.calls[0][2]
         self.assertEqual(headers["Authorization"], "Bearer secret")
         self.assertEqual(headers["Idempotency-Key"], "idem-session")
-        self.assertEqual(headers["Prefer"], "wait=500")
+        self.assertNotIn("Prefer", headers)
+        self.assertEqual(transport.calls[12][2]["Prefer"], "wait=500")
+        for wait_ms in (0, 500):
+            with self.assertRaises(TypeError):
+                client.create_session({}, wait_ms=wait_ms)
         self.assertTrue(headers["X-Request-Id"])
         approval_query = __import__("urllib.parse").parse.urlsplit(
             transport.calls[21][1]

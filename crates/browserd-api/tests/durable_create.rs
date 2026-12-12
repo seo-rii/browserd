@@ -80,6 +80,7 @@ impl RuntimeApiBackend for RecordingRuntime {
     ) -> RuntimeCreateResult {
         self.calls.fetch_add(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
+            reconciliation_action_id: None,
             backend: request.backend.unwrap_or_default(),
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
@@ -610,6 +611,7 @@ fn expired_dispatch_lease_has_one_recovery_owner_and_persists_the_terminal_resul
         CoordinationActorConfig::new(32, 8, Duration::from_secs(1), Duration::from_secs(1))?,
     )?;
     let recovered_session = SessionResource {
+        reconciliation_action_id: None,
         backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
@@ -735,6 +737,7 @@ impl RuntimeApiBackend for AmbiguousOnceRuntime {
 
 fn ambiguous_once_runtime() -> Arc<AmbiguousOnceRuntime> {
     let session = SessionResource {
+        reconciliation_action_id: None,
         backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
@@ -882,6 +885,7 @@ impl RuntimeApiBackend for SlowRuntime {
         thread::sleep(Duration::from_millis(500));
         self.active.fetch_sub(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
+            reconciliation_action_id: None,
             backend: browserd_core::SessionBackend::Chromium,
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
@@ -1126,6 +1130,7 @@ impl RuntimeApiBackend for DeferredManagedRuntime {
             };
         }
         RuntimeCreateResult::Succeeded(SessionResource {
+            reconciliation_action_id: None,
             backend: browserd_core::SessionBackend::Chromium,
             id: self.session.clone(),
             lifecycle: SessionLifecycle::Ready,
@@ -1350,6 +1355,73 @@ fn compatible_implicit_session_pins_kitesurf_and_replays_without_a_second_dispat
     );
     assert_eq!(submit()?.id(), first.id());
     assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn workflow_features_match_the_catalog_and_survive_replay() -> Result<(), Box<dyn Error>> {
+    use browserd_api::SessionFeature;
+    use browserd_core::SessionBackend::{Chromium, Kitesurf};
+    let catalog: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/backend-capabilities.v1.json"))?;
+    assert_eq!(catalog["version"], 1);
+    let database = MemoryCoordinationDatabase::default();
+    let runtime = Arc::new(RecordingRuntime::new());
+    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
+    let submit = |body: SessionCreateRequest, key: &str| {
+        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
+        router
+            .execute(&principal, create_request(body, key.to_owned()))
+            .map(create_response)
+    };
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.locale = "ko-KR".into();
+    let features: browserd_api::SessionFeatures =
+        serde_json::from_str(r#"["viewer","navigate","viewer","checkpoint"]"#)?;
+    assert_eq!(
+        serde_json::to_string(&features)?,
+        r#"["navigate","checkpoint","viewer"]"#
+    );
+    for feature in catalog["backends"]["chromium"]
+        .as_array()
+        .expect("catalog or admission")
+    {
+        let required: SessionFeature = serde_json::from_value(feature.clone())?;
+        body.required_features = [required].into_iter().collect();
+        assert_eq!(
+            serde_json::to_value(body.required_features)?,
+            serde_json::json!([feature])
+        );
+        let kitesurf = catalog["backends"]["kitesurf"]
+            .as_array()
+            .expect("catalog or admission")
+            .contains(feature);
+        let expected = if kitesurf { Kitesurf } else { Chromium };
+        let key = Uuid::new_v4().to_string();
+        let first = submit(body.clone(), &key)?;
+        assert_eq!(first.session().expect("session").backend, expected);
+        let saved = actor(database.clone())
+            .get(principal.tenant_id(), first.id())?
+            .expect("catalog or admission");
+        let recovered = SessionCreateRequest::from_admitted_intent(saved.intent())?;
+        assert_eq!(recovered.required_features, body.required_features);
+        assert_eq!(submit(body.clone(), &key)?.id(), first.id());
+        let mut changed = body.clone();
+        changed.required_features = Default::default();
+        assert_eq!(
+            submit(changed, &key).expect_err("identity conflict").code(),
+            browserd_core::ErrorCode::IdempotencyConflict
+        );
+        if !kitesurf {
+            let mut explicit = body.clone();
+            explicit.backend = Some(Kitesurf);
+            let rejected = submit(explicit, &Uuid::new_v4().to_string())?;
+            assert_eq!(
+                rejected.failure().expect("catalog or admission").code,
+                "invalid_request"
+            );
+        }
+    }
     Ok(())
 }
 

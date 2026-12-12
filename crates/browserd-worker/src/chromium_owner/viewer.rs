@@ -19,7 +19,9 @@ use tokio::sync::Semaphore;
 pub(crate) enum ViewerOperation {
     Start,
     Stop,
-    Frame,
+    Frame {
+        after_frame_id: u64,
+    },
     Input {
         transform_epoch: u64,
         message: ViewerClientMessage,
@@ -313,7 +315,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 }
             }
             ViewerOperation::Stop => {
-                if self.viewer.streams.remove(page).is_some() {
+                if self.viewer.streams.contains_key(page) {
                     self.command_event_first(
                         "Page.stopScreencast",
                         json!({}),
@@ -323,15 +325,18 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         None,
                     )
                     .await?;
+                    self.viewer.streams.remove(page);
                 }
             }
-            ViewerOperation::Frame => {
+            ViewerOperation::Frame { after_frame_id } => {
                 return Ok(self
                     .viewer
                     .streams
                     .get(page)
                     .filter(|stream| stream.identity == identity)
-                    .and_then(|stream| stream.latest.clone()));
+                    .and_then(|stream| stream.latest.as_ref())
+                    .filter(|frame| frame.frame_id > after_frame_id)
+                    .cloned());
             }
             ViewerOperation::Input {
                 transform_epoch,
