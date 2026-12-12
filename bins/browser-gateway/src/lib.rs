@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod action_custody;
+mod progress;
+pub use progress::CustodyProgress;
 mod action_custody_catchup;
 mod action_recovery;
 mod action_retention;
@@ -164,6 +166,7 @@ impl Authenticator for GatewayAuthenticator {
 pub struct GatewayReadiness {
     worker_ready: AtomicBool,
     coordination_ready: AtomicBool,
+    progress: progress::Progress,
 }
 
 impl GatewayReadiness {
@@ -172,6 +175,7 @@ impl GatewayReadiness {
         Self {
             worker_ready: AtomicBool::new(false),
             coordination_ready: AtomicBool::new(false),
+            progress: progress::Progress::new(),
         }
     }
 
@@ -185,6 +189,9 @@ impl GatewayReadiness {
 }
 
 impl Readiness for GatewayReadiness {
+    fn progress_metrics(&self) -> String {
+        self.progress.render()
+    }
     fn ready(&self) -> bool {
         self.worker_ready.load(Ordering::Acquire) && self.coordination_ready.load(Ordering::Acquire)
     }

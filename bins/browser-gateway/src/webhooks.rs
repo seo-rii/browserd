@@ -23,6 +23,9 @@ pub struct WebhookDeliveryPass {
     pub examined: usize,
     pub claimed: usize,
     pub finished: usize,
+    pub failed: usize,
+    pub deferred: usize,
+    pub maintenance_failed: usize,
 }
 
 struct DeliveryCursors {
@@ -96,6 +99,9 @@ impl GatewayWebhookDelivery {
             examined: page.examined(),
             claimed: page.attempts().len(),
             finished: 0,
+            failed: page.failed(),
+            deferred: page.deferred(),
+            maintenance_failed: 0,
         };
         let mut sends = JoinSet::new();
         for attempt in page.attempts() {
@@ -135,17 +141,27 @@ impl GatewayWebhookDelivery {
         if let Ok(Ok(page)) =
             tokio::task::spawn_blocking(move || store.maintain(cursor, EXAMINED_LIMIT)).await
         {
+            report.maintenance_failed = page.failed();
             cursors.maintenance = if page.is_complete() {
                 WebhookDeliveryCursor::default()
             } else {
                 page.next_cursor().clone()
             };
+        } else {
+            report.maintenance_failed = 1;
         }
         Ok(report)
     }
 
     /// Run immediately, then skip missed ticks. Complete a started bounded pass on shutdown.
     pub async fn run(self, shutdown: CancellationToken) {
+        self.run_observed(shutdown, |_| {}).await;
+    }
+    pub async fn run_observed(
+        self,
+        shutdown: CancellationToken,
+        observe: impl Fn(Option<WebhookDeliveryPass>),
+    ) {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -153,7 +169,9 @@ impl GatewayWebhookDelivery {
                 biased;
                 () = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    if self.run_pass().await.is_err() {
+                    let page=self.run_pass().await.ok();
+                    observe(page);
+                    if page.is_none() {
                         eprintln!("browser gateway webhook delivery pass unavailable");
                     }
                 }
