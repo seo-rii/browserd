@@ -2981,6 +2981,16 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         fence: &OwnershipFence,
         now: SessionTime,
     ) -> Result<SessionSnapshot, WorkerError> {
+        self.close_session_with_time(peer, session_id, fence, |_| now)
+    }
+
+    fn close_session_with_time(
+        &self,
+        peer: &AuthenticatedPeer,
+        session_id: &SessionId,
+        fence: &OwnershipFence,
+        close_time: impl FnOnce(&SessionMachine) -> SessionTime,
+    ) -> Result<SessionSnapshot, WorkerError> {
         self.authorize(peer)?;
         let executor = self.session(session_id)?;
         {
@@ -3010,6 +3020,9 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 phase => break (session, phase),
             }
         };
+        // A maintenance timestamp can predate work observed while waiting for
+        // cleanup ownership. Resolve it under the final state lock.
+        let now = close_time(&session.machine);
         let stopped_dispatch_terminalization =
             if approved_dispatch_phase == APPROVED_DISPATCH_STOPPED {
                 terminalize_stopped_approved_dispatch(
@@ -5707,7 +5720,9 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         fence: &OwnershipFence,
         now: SessionTime,
     ) -> Result<bool, WorkerError> {
-        match self.close_session(peer, id, fence, now) {
+        match self.close_session_with_time(peer, id, fence, |machine| {
+            now.max(machine.last_observed_at())
+        }) {
             Ok(_) => Ok(true),
             Err(WorkerError::CleanupFailed)
                 if self.driver.context_reclamation_pending(id, fence) =>
