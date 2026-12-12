@@ -2308,6 +2308,76 @@ where
         &self,
         tenant_id: &TenantId,
     ) -> Result<Vec<GatewaySessionRecord>, ApiError> {
+        if self.durable_sessions && self.fleet.is_none() {
+            let mut query = browserd_api::SessionListQuery::default();
+            let mut routes = Vec::new();
+            loop {
+                let page = self.list_durable_sessions(tenant_id, &query)?;
+                for item in page.items() {
+                    if matches!(
+                        item.lifecycle,
+                        SessionLifecycle::Closed | SessionLifecycle::Failed
+                    ) {
+                        continue;
+                    }
+                    if routes.len() >= MAX_APPROVAL_ROUTE_SCAN {
+                        return Err(ApiError::new(
+                            ErrorCode::WorkerUnavailable,
+                            "specify a session for this approval list",
+                        ));
+                    }
+                    routes.push(self.session_record(tenant_id, &item.id)?);
+                }
+                let Some(next) = page.next_page_token() else {
+                    return Ok(routes);
+                };
+                query.page_token = Some(next.to_owned());
+            }
+        }
+        if self.fleet.is_some() {
+            use browserd_coordination::{
+                GatewaySessionAdmissionCursor, GatewaySessionAdmissionState,
+            };
+            let mut cursor = GatewaySessionAdmissionCursor::default();
+            let mut routes = Vec::new();
+            for _ in 0..64 {
+                let page = self
+                    .actions
+                    .scan_session_admissions(cursor, 64)
+                    .map_err(action_coordination_api_error)?;
+                for item in page.admissions() {
+                    if item.request().key().tenant_id() != tenant_id
+                        || !matches!(
+                            item.state(),
+                            GatewaySessionAdmissionState::Active
+                                | GatewaySessionAdmissionState::Closing
+                        )
+                    {
+                        continue;
+                    }
+                    let placement = item.placement().ok_or_else(|| {
+                        ApiError::new(ErrorCode::PlacementMismatch, "approval owner missing")
+                    })?;
+                    if routes.len() >= MAX_APPROVAL_ROUTE_SCAN {
+                        return Err(ApiError::new(
+                            ErrorCode::WorkerUnavailable,
+                            "specify a session for this approval list",
+                        ));
+                    }
+                    routes.push(
+                        self.session_record(tenant_id, placement.entry().key().session_id())?,
+                    );
+                }
+                if page.is_complete() {
+                    return Ok(routes);
+                }
+                cursor = page.next_cursor().clone();
+            }
+            return Err(ApiError::new(
+                ErrorCode::WorkerUnavailable,
+                "approval directory scan incomplete",
+            ));
+        }
         let sessions = self.sessions.lock().map_err(|_| {
             ApiError::new(ErrorCode::WorkerUnavailable, "session state unavailable")
         })?;
@@ -2398,7 +2468,21 @@ where
         ),
         ApiError,
     > {
-        let routes = self.active_approval_routes(tenant_id)?;
+        // A committed approval notification selects the exact durable owner even
+        // after gateway replacement. During projection lag, use the directory.
+        let hint = self
+            .outbox
+            .as_ref()
+            .map(|outbox| outbox.approval_session(tenant_id, approval_id))
+            .transpose()
+            .map_err(|_| ApiError::new(ErrorCode::WorkerUnavailable, "approval route unavailable"))?
+            .flatten();
+        let routes = if let Some(session) = hint {
+            vec![self.session_record(tenant_id, &session)?]
+        } else {
+            self.active_approval_routes(tenant_id)?
+        };
+        let mut unavailable = None;
         let mut found = None;
         for route in routes {
             let response = match self.request_worker(WorkerRpcRequest::GetApproval {
@@ -2412,12 +2496,13 @@ where
                     continue;
                 }
                 Err(error) => {
-                    return Err(worker_api_error_with_codes(
+                    unavailable = Some(worker_api_error_with_codes(
                         error,
                         ErrorCode::OperationNotFound,
                         ErrorCode::ApprovalStale,
                         ErrorCode::GlobalCapacityExceeded,
                     ));
+                    continue;
                 }
             };
             let receipt = match response {
@@ -2428,12 +2513,13 @@ where
                     continue;
                 }
                 WorkerRpcResponse::Failure(failure) => {
-                    return Err(worker_api_error_with_codes(
+                    unavailable = Some(worker_api_error_with_codes(
                         WorkerRpcError::Remote(failure),
                         ErrorCode::OperationNotFound,
                         ErrorCode::ApprovalStale,
                         ErrorCode::GlobalCapacityExceeded,
                     ));
+                    continue;
                 }
                 _ => {
                     return Err(ApiError::new(
@@ -2452,7 +2538,11 @@ where
             }
             found = Some((route, receipt, resource));
         }
-        found.ok_or_else(|| ApiError::new(ErrorCode::OperationNotFound, "approval not found"))
+        found.ok_or_else(|| {
+            unavailable.unwrap_or_else(|| {
+                ApiError::new(ErrorCode::OperationNotFound, "approval not found")
+            })
+        })
     }
 
     fn list_approvals(

@@ -478,3 +478,41 @@ async fn usage_is_replayable_after_event_expiry_and_reconnect() {
     assert_eq!(rows, vec![(event.event_id(), "action_terminal".to_owned())]);
     cleanup(&store, &tenant).await;
 }
+
+#[tokio::test]
+async fn approval_route_survives_reconnect_and_is_tenant_scoped() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let approval = browserd_core::ApprovalId::new();
+    let append = OutboxAppend::state_changed(
+        tenant.clone(),
+        browserd_coordination::OutboxAggregate::Action {
+            session_id: session.clone(),
+            action_id: ActionId::new(),
+        },
+        1,
+        OutboxEventKind::ActionApprovalRequired,
+        browserd_coordination::EventStateSummary::ApprovalRequired {
+            approval_id: approval.clone(),
+        },
+    )
+    .expect("required");
+    store.append(append, at(0)).await.expect("publish");
+    let reopened = setup().await.expect("reconnect");
+    assert_eq!(
+        reopened
+            .approval_session(&tenant, &approval)
+            .await
+            .expect("lookup"),
+        Some(session)
+    );
+    assert_eq!(
+        reopened
+            .approval_session(&TenantId::new(), &approval)
+            .await
+            .expect("unrelated"),
+        None
+    );
+    cleanup(&store, &tenant).await;
+}

@@ -129,6 +129,13 @@ impl PostgresEventOutbox {
                 include_str!("../../migrations/outbox/0008_usage_events.sql").into_sql_str(),
                 false,
             ),
+            Migration::new(
+                9,
+                Cow::Borrowed("approval route indexes"),
+                MigrationType::Simple,
+                include_str!("../../migrations/outbox/0009_approval_routes.sql").into_sql_str(),
+                false,
+            ),
         ]);
         migrator.dangerous_set_table_name("_browserd_event_outbox_migrations");
         migrator
@@ -547,6 +554,27 @@ impl PostgresEventOutbox {
 
 #[async_trait]
 impl EventOutbox for PostgresEventOutbox {
+    async fn approval_session(
+        &self,
+        tenant: &TenantId,
+        approval: &ApprovalId,
+    ) -> Result<Option<SessionId>, EventOutboxError> {
+        let encoded = serde_json::to_value(approval).map_err(|_| EventOutboxError::InvalidEvent)?;
+        let sessions:Vec<Uuid>=sqlx::query_scalar(
+            "SELECT DISTINCT session_id FROM browserd_event_outbox
+             WHERE tenant_id=$1 AND ((kind='action_approval_required' AND state_summary->>'approval_id'=$2)
+                 OR (kind='approval_decided' AND approval_id=$3)) LIMIT 2")
+            .bind(tenant.as_uuid()).bind(encoded.as_str().ok_or(EventOutboxError::InvalidEvent)?).bind(approval.as_uuid())
+            .fetch_all(&self.pool).await.map_err(|_|EventOutboxError::PostgresUnavailable)?;
+        match sessions.as_slice() {
+            [] => Ok(None),
+            [id] => SessionId::from_uuid(*id)
+                .map(Some)
+                .map_err(|_| EventOutboxError::InvalidPostgresState),
+            _ => Err(EventOutboxError::ConflictingEvent),
+        }
+    }
+
     async fn append_notification_commit(
         &self,
         commit: NotificationCommit,

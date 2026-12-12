@@ -401,6 +401,15 @@ pub enum EventOutboxError {
 /// A durable, ordered, per-tenant event outbox providing at-least-once notification.
 #[async_trait]
 pub trait EventOutbox: Send + Sync {
+    /// Advisory session lookup only. The current owner must validate every receipt.
+    async fn approval_session(
+        &self,
+        _tenant: &TenantId,
+        _approval: &ApprovalId,
+    ) -> Result<Option<SessionId>, EventOutboxError> {
+        Ok(None)
+    }
+
     /// Append a terminal transition, assigning it the next per-tenant sequence, and return the
     /// recorded event. The call is **idempotent** on `(aggregate, aggregate_revision, kind)`: a
     /// re-driven terminal commit returns the already-recorded event unchanged rather than minting
@@ -707,6 +716,43 @@ impl Default for MemoryEventOutbox {
 
 #[async_trait]
 impl EventOutbox for MemoryEventOutbox {
+    async fn approval_session(
+        &self,
+        tenant: &TenantId,
+        approval: &ApprovalId,
+    ) -> Result<Option<SessionId>, EventOutboxError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| EventOutboxError::LockUnavailable)?;
+        let Some(stream) = state.get(tenant) else {
+            return Ok(None);
+        };
+        let mut owner = None;
+        for event in &stream.events {
+            let session = match (event.aggregate(), event.summary()) {
+                (
+                    OutboxAggregate::Action { session_id, .. },
+                    Some(EventStateSummary::ApprovalRequired { approval_id }),
+                ) if approval_id == approval => session_id,
+                (
+                    OutboxAggregate::Approval {
+                        session_id,
+                        approval_id,
+                        ..
+                    },
+                    _,
+                ) if approval_id == approval => session_id,
+                _ => continue,
+            };
+            if owner.as_ref().is_some_and(|previous| previous != session) {
+                return Err(EventOutboxError::ConflictingEvent);
+            }
+            owner = Some(session.clone());
+        }
+        Ok(owner)
+    }
+
     async fn append_notification_commit(
         &self,
         commit: NotificationCommit,
@@ -913,6 +959,15 @@ impl EventOutboxBlockingClient {
             runtime: Arc::new(runtime),
             outbox,
         })
+    }
+
+    pub fn approval_session(
+        &self,
+        tenant: &TenantId,
+        approval: &ApprovalId,
+    ) -> Result<Option<SessionId>, EventOutboxError> {
+        self.runtime
+            .block_on(self.outbox.approval_session(tenant, approval))
     }
 
     /// Blocking [`EventOutbox::append`].
