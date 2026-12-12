@@ -110,6 +110,11 @@ async fn setup() -> Option<PostgresEventOutbox> {
 }
 
 async fn cleanup(store: &PostgresEventOutbox, tenant: &TenantId) {
+    sqlx::query("DELETE FROM browserd_usage_event WHERE tenant_id=$1")
+        .bind(tenant.as_uuid())
+        .execute(store.pool())
+        .await
+        .expect("usage cleanup");
     sqlx::query("DELETE FROM browserd_event_projection_watermark WHERE tenant_id = $1")
         .bind(tenant.as_uuid())
         .execute(store.pool())
@@ -445,5 +450,31 @@ async fn expiry_is_logical_before_the_last_cleanup_batch_and_survives_clock_regr
         .expect("reuse an expired key");
     assert_eq!(fresh.cursor().position(), 771);
     assert_ne!(fresh.event_id(), last.event_id());
+    cleanup(&store, &tenant).await;
+}
+
+#[tokio::test]
+async fn usage_is_replayable_after_event_expiry_and_reconnect() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let terminal = action_terminal(&tenant, &session, 1);
+    let event = store
+        .append(terminal.clone(), at(0))
+        .await
+        .expect("terminal");
+    let reopened = setup().await.expect("reopen");
+    reopened
+        .append(terminal, at(DAY.as_secs() as i64 + 1))
+        .await
+        .expect("replay");
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT first_event_id,dimension FROM browserd_usage_event WHERE tenant_id=$1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_all(reopened.pool())
+    .await
+    .expect("usage");
+    assert_eq!(rows, vec![(event.event_id(), "action_terminal".to_owned())]);
     cleanup(&store, &tenant).await;
 }

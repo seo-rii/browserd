@@ -122,6 +122,13 @@ impl PostgresEventOutbox {
                 include_str!("../../migrations/outbox/0007_bounded_expiry.sql").into_sql_str(),
                 false,
             ),
+            Migration::new(
+                8,
+                Cow::Borrowed("durable usage measurements"),
+                MigrationType::Simple,
+                include_str!("../../migrations/outbox/0008_usage_events.sql").into_sql_str(),
+                false,
+            ),
         ]);
         migrator.dangerous_set_table_name("_browserd_event_outbox_migrations");
         migrator
