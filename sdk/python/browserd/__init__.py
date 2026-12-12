@@ -38,7 +38,30 @@ ActionStatus = Literal[
 ]
 
 
-class Action(TypedDict):
+class _ActionFields(TypedDict, total=False):
+    url: str | None
+    wait_until: Literal["domcontentloaded", "load"]
+    node_ref: str | None
+    value: str
+    secret_ref: str
+    text: str
+    key: str
+    delta_x: int
+    delta_y: int
+    values: list[str]
+    artifact_ids: list[str]
+    accept: bool
+    prompt_text: str | None
+    name: str
+    selector: str
+    frame_path: list[str]
+    condition: JsonObject
+    expression: str
+    options: JsonObject
+    origins: list[str]
+
+
+class Action(_ActionFields):
     type: ActionType
 
 

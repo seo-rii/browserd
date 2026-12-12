@@ -47,6 +47,15 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_action_request_requires_context_and_accepts_documented_payload_fields(self):
+        from browserd import Action, ActionRequest
+
+        self.assertEqual(ActionRequest.__required_keys__, {
+            "page_id", "if_session_incarnation", "execution_timeout_ms", "action",
+        })
+        self.assertEqual(Action.__required_keys__, {"type"})
+        self.assertTrue({"node_ref", "artifact_ids", "secret_ref", "origins"} <= Action.__optional_keys__)
+
     def test_polling_distinguishes_action_outcome_from_reconciliation(self):
         transport = ScriptedTransport([
             response(200, wire("session", {"reconciliation_action_id": "action-1"})),
