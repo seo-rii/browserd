@@ -433,7 +433,7 @@ impl PostgresEventOutbox {
         identity: EventInsertIdentity,
     ) -> Result<OutboxEvent, EventOutboxError> {
         append.validate()?;
-        let cutoff = self.cutoff(now)?;
+        let requested_cutoff = self.cutoff(now)?;
         let dedup_key =
             super::model::dedup_key(&append.aggregate, append.aggregate_revision, append.kind);
         let session_id = append.session_id();
@@ -454,7 +454,7 @@ impl PostgresEventOutbox {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|_| EventOutboxError::InvalidEvent)?;
-        let cutoff = Self::prune(transaction, &append.tenant_id, cutoff).await?;
+        let cutoff = Self::prune(transaction, &append.tenant_id, requested_cutoff).await?;
         // Remove at most two expired unique keys which may be outside the batch.
         sqlx::query(
             "DELETE FROM browserd_event_outbox WHERE tenant_id=$1 AND (dedup_key=$2 OR event_id=$3)
@@ -514,6 +514,21 @@ impl PostgresEventOutbox {
         .get("next_seq");
 
         let event_id = identity.event_id;
+        // A regressed clock must not make an acknowledged append immediately
+        // eligible for expiry. Keep the original event timestamp on the wire.
+        let retention_started_at = if cutoff > requested_cutoff {
+            let logical_now = now
+                .checked_add_signed(cutoff.signed_duration_since(requested_cutoff))
+                .ok_or(EventOutboxError::RetentionTimestampOverflow)?;
+            Some(
+                identity
+                    .retention_started_at
+                    .unwrap_or(now)
+                    .max(logical_now),
+            )
+        } else {
+            identity.retention_started_at
+        };
         let persisted_created_at: DateTime<Utc> = sqlx::query(
             "INSERT INTO browserd_event_outbox
              (tenant_id, tenant_seq, event_id, kind, session_id, action_id, aggregate_revision, dedup_key, created_at, operation_id, approval_id, artifact_id, state_summary, retention_started_at)
@@ -533,7 +548,7 @@ impl PostgresEventOutbox {
         .bind(approval_id.map(ApprovalId::as_uuid))
         .bind(artifact_id.map(ArtifactId::as_uuid))
         .bind(summary)
-        .bind(identity.retention_started_at)
+        .bind(retention_started_at)
         .fetch_one(&mut **transaction)
         .await
         .map_err(|_| EventOutboxError::PostgresUnavailable)?

@@ -454,6 +454,39 @@ async fn expiry_is_logical_before_the_last_cleanup_batch_and_survives_clock_regr
 }
 
 #[tokio::test]
+async fn append_after_clock_regression_keeps_its_full_retention_and_original_timestamp() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let day = DAY.as_secs() as i64;
+    let old = store
+        .append(action_terminal(&tenant, &session, 1), at(0))
+        .await
+        .expect("old event");
+    store
+        .read_from(&tenant, EventCursor::start(), 10, at(day + 1))
+        .await
+        .expect("advance the expiry floor");
+    let request = action_terminal(&tenant, &session, 2);
+    let fresh = store.append(request.clone(), at(1)).await.expect("append");
+    assert_eq!(fresh.created_at(), at(1));
+    let replay = store.append(request, at(1)).await.expect("retry");
+    assert_eq!(replay.event_id(), fresh.event_id());
+    let retained = store
+        .read_from(&tenant, old.cursor(), 10, at(2 * day))
+        .await
+        .expect("read before the retention deadline");
+    assert!(!retained.cursor_expired());
+    assert_eq!(retained.events(), &[fresh]);
+    let expired = store
+        .read_from(&tenant, old.cursor(), 10, at(2 * day + 1))
+        .await
+        .expect("read at the retention deadline");
+    assert!(expired.cursor_expired() && expired.events().is_empty());
+    cleanup(&store, &tenant).await;
+}
+
+#[tokio::test]
 async fn usage_is_replayable_after_event_expiry_and_reconnect() {
     let Some(store) = setup().await else { return };
     let tenant = TenantId::new();
