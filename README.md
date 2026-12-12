@@ -673,6 +673,23 @@ viewer hosting and an existing delegated cgroup v2 subtree are prerequisites.
    Restore the prior immutable release/configuration, recompute epochs and qualify
    the kernel/artifact combination again. Archive creation performs no deployment.
 
+### Retaining gateway access during a worker outage
+
+The standard gateway unit stops with its worker. Sites needing access during
+an outage can install only `deploy/systemd/browser-gateway-independent.service`
+as their gateway unit. It starts after the worker, allows an already running
+gateway to survive a worker stop and retains the manual epoch restart policy.
+The worker must answer the initial metadata probe. A cold start without a
+worker still fails. Both gateway units use the same listener and conflict.
+
+While the worker is offline, remove the gateway from browser traffic. Use a
+separate operator route for liveness and authenticated durable event reads
+while PostgreSQL is available. Readiness follows the dependency probes with
+hysteresis. Live actions, downloads and viewer connections need a responding
+worker. Keep outstanding obligations for recovery. Before changing epochs,
+stop this gateway too and follow steps 3 through 5 above. Verify readiness and
+pending recovery before restoring browser traffic.
+
 ## HTTP action waiting
 
 `POST /v1/sessions/{session_id}/actions` accepts one optional `Prefer: wait=N`
