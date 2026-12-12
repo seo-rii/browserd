@@ -198,6 +198,13 @@ impl GatewayActionCoordination for FaultStore {
         self.claim_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.claim_action(claim, now).await
     }
+    async fn unresolved_mutation(
+        &self,
+        tenant_id: &TenantId,
+        session_id: &SessionId,
+    ) -> Result<Option<ActionId>, GatewayActionCoordinationError> {
+        self.inner.unresolved_mutation(tenant_id, session_id).await
+    }
     async fn get_effective_action(
         &self,
         tenant_id: &TenantId,
