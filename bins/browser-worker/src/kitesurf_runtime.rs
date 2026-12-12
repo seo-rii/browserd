@@ -328,7 +328,7 @@ impl KitesurfRuntime {
             {
                 return Err(DependencyError::Rejected);
             }
-            crate::kitesurf_read_fixture::page_driver(
+            crate::kitesurf_page::page_driver(
                 tenant.clone(),
                 session.clone(),
                 fence.clone(),

@@ -54,7 +54,7 @@ const staging = await mkdtemp(join(engine, ".browserd-host-"));
 try {
   const session = mode === "bundle-session";
   const files = session ? sessionBundle.modules.map(path => new URL(path, repo)) :
-    ["hooks.mjs", "egress.mjs", "read-fixture.mjs", "index.mjs"].map(name => new URL(name, import.meta.url));
+    ["hooks.mjs", "egress.mjs", "document.mjs", "read-fixture.mjs", "index.mjs"].map(name => new URL(name, import.meta.url));
   for (const file of files) await copyFile(file, join(staging, basename(file.pathname)));
   if (!bundle) await copyFile(join(import.meta.dirname, "test/fixture.mjs"), join(staging, "policy.mjs"));
   const inputCheck = mode === "qualify-input";

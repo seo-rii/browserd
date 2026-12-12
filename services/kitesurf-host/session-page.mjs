@@ -1,6 +1,6 @@
 import { ENGINE_REVISION, SESSION_PROFILE, validGeneration } from "./hooks.mjs";
 import { documentCommand, documentMethods } from "./session-dom.mjs";
-import { documentHtml } from "./read-fixture.mjs";
+import { documentHtml } from "./document.mjs";
 
 // A dedicated workerd inherits the session environment before any isolate is created.
 const { locale, timeZone } = new Intl.DateTimeFormat().resolvedOptions();

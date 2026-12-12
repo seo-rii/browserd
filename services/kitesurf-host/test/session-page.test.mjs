@@ -256,3 +256,19 @@ test("navigation and load spend one caller budget and an expired request is neve
     assert.notEqual((await call("inspect")).result.token, token);
   }
 });
+
+test("the session extension loads with only production manifest modules", async t => {
+  const { copyFile, mkdtemp, readFile, rm } = await import("node:fs/promises");
+  const { join, basename } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const root = new URL("../../../", import.meta.url);
+  const { session_bundle } = JSON.parse(await readFile(new URL("scripts/kitesurf/runtime.json", root)));
+  const directory = await mkdtemp(join(tmpdir(), "browserd-session-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const path of session_bundle.modules) {
+    assert(!path.includes("fixture"));
+    await copyFile(new URL(path, root), join(directory, basename(path)));
+  }
+  const extension = await import(join(directory, "session-page.mjs"));
+  assert.equal(typeof extension.sessionPage, "function");
+});

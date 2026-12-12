@@ -21,7 +21,7 @@
     "modules": [
       "services/kitesurf-host/hooks.mjs",
       "services/kitesurf-host/egress.mjs",
-      "services/kitesurf-host/read-fixture.mjs",
+      "services/kitesurf-host/document.mjs",
       "services/kitesurf-host/session.mjs",
       "services/kitesurf-host/session-page.mjs",
       "services/kitesurf-host/session-dom.mjs"

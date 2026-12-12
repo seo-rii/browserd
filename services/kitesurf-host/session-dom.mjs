@@ -1,4 +1,4 @@
-import { documentHtml } from "./read-fixture.mjs";
+import { documentHtml } from "./document.mjs";
 
 export const documentMethods = new Set(["Kitesurf.snapshotBrowserdPage", "Kitesurf.inspectBrowserdNode",
   "Kitesurf.resolveBrowserdNode", "Kitesurf.readBrowserdNode", "Kitesurf.actBrowserdPage"]);
