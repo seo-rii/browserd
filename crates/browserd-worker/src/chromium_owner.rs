@@ -2051,6 +2051,9 @@ impl TargetRouteEntry {
 /// response returned, so a navigate action only completes on its own document.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct DocumentLoadState {
+    // History traversal requires a main-frame event. The route revision
+    // separately fences approvals that can include same-process subframes.
+    root_url_revision: u64,
     loader_id: Option<String>,
     dom_content_loaded: bool,
     loaded: bool,
@@ -5569,7 +5572,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 .routes
                 .get(target_id)
                 .ok_or(OwnerActorError::OutcomeUncertain)?;
-            (route.document.loader_id.clone(), route.url_revision)
+            (
+                route.document.loader_id.clone(),
+                route.document.root_url_revision,
+            )
         };
         let result = self
             .command_event_first(
@@ -5596,7 +5602,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
     ///
     /// Like reload, the traversal returns no `loaderId`. A cross-document entry commits a
     /// fresh loader and is awaited through the shared lifecycle wait; a same-document entry
-    /// fires `Page.navigatedWithinDocument`, which advances `url_revision` without a new
+    /// fires `Page.navigatedWithinDocument`, which advances `root_url_revision` without a new
     /// document and completes with no lifecycle to observe. The browser itself signals which
     /// occurred, so no URL heuristic is needed.
     async fn await_history_lifecycle(
@@ -5624,7 +5630,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         .await_document_lifecycle(target_id, &fresh, wait_until, deadline)
                         .await;
                 }
-                _ if route.url_revision != prior_url_revision => return Ok(()),
+                _ if route.document.root_url_revision != prior_url_revision => return Ok(()),
                 _ => {}
             }
             tokio::select! {
@@ -5734,11 +5740,22 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 return Err(OwnerActorError::OutcomeUncertain);
             }
             let now = Instant::now();
-            if route.network.quiet_for(quiet, now, started) {
-                return Ok(json!({ "ok": true }));
-            }
             if now >= expires_at {
                 return Err(self.context_wait_timeout());
+            }
+            if route.network.quiet_for(quiet, now, started) {
+                // Use the empty read as the observation point. The timer and
+                // a new request can become ready on the same scheduler tick.
+                match self.events.try_recv() {
+                    Ok(event) => {
+                        self.handle_incoming(event, None)?;
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        return Err(OwnerActorError::OutcomeUncertain);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => return Ok(json!({ "ok": true })),
+                }
             }
             // Wake when the quiet window would elapse (if currently idle) or at the deadline,
             // whichever is sooner; an incoming event wakes us earlier to re-evaluate the ledger.
@@ -5756,7 +5773,6 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     self.finish_control(completed.ok_or(OwnerActorError::OutcomeUncertain)?)?;
                 }
                 () = tokio::time::sleep(downloads::DOWNLOAD_TICK), if self.downloads.enabled() => {}
-                () = tokio::time::sleep_until(wake.into()) => {}
                 bootstrap = self.bootstrap_requests.recv(), if !self.bootstrap_in_progress => {
                     let bootstrap = bootstrap.ok_or(OwnerActorError::OutcomeUncertain)?;
                     self.handle_bootstrap_request(bootstrap, Some(expires_at)).await?;
@@ -5765,6 +5781,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     let incoming = incoming.ok_or(OwnerActorError::OutcomeUncertain)?;
                     self.handle_incoming(incoming, None)?;
                 }
+                () = tokio::time::sleep_until(wake.into()) => {}
             }
         }
     }
@@ -6461,6 +6478,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         Instant::now(),
                     );
                     route.document = DocumentLoadState {
+                        root_url_revision: route.url_revision,
                         loader_id,
                         dom_content_loaded: false,
                         loaded: false,
@@ -6493,15 +6511,23 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     .as_deref()
                     .filter(|session_id| valid_identifier(session_id))
                     .ok_or(OwnerActorError::OutcomeUncertain)?;
-                let route = self
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_identifier(id))
+                    .ok_or(OwnerActorError::OutcomeUncertain)?;
+                let (target, route) = self
                     .routes
-                    .values_mut()
-                    .find(|route| route.route.session_id == session_id)
+                    .iter_mut()
+                    .find(|(_, route)| route.route.session_id == session_id)
                     .ok_or(OwnerActorError::UnknownOwnership)?;
                 route.url_revision = route
                     .url_revision
                     .checked_add(1)
                     .ok_or(OwnerActorError::StateOverflow)?;
+                if self.frames.is_root(target, frame_id) {
+                    route.document.root_url_revision = route.url_revision;
+                }
             }
             "Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed" => {
                 // Maintain the per-target in-flight request ledger that `wait_for(network_quiet)`

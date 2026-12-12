@@ -3673,13 +3673,26 @@ async fn go_back_to_a_same_document_entry_completes_without_a_load() {
     assert_eq!(traverse["params"]["entryId"], 10);
     respond(&mut page.writer, &traverse, json!({})).await;
 
+    // A child URL change shares the flattened session but cannot complete top-level history.
+    write_message(
+        &mut page.writer,
+        json!({
+            "method": "Page.navigatedWithinDocument",
+            "sessionId": "flat-primary",
+            "params": {"frameId": "child", "url": "https://example.test/a#child"}
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!go_back.is_finished());
+
     // A same-document entry fires navigatedWithinDocument and commits no new loader.
     write_message(
         &mut page.writer,
         json!({
             "method": "Page.navigatedWithinDocument",
             "sessionId": "flat-primary",
-            "params": {"frameId": "frame", "url": "https://example.test/a"}
+            "params": {"frameId": "frame-flat-primary", "url": "https://example.test/a"}
         }),
     )
     .await;

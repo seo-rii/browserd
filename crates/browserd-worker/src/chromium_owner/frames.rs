@@ -93,6 +93,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
 }
 
 impl FrameRegistry {
+    pub(super) fn is_root(&self, target: &str, frame: &str) -> bool {
+        self.roots.get(target).is_some_and(|root| root == frame)
+    }
+
     pub(super) fn mark_ready(&mut self, target: &str) {
         self.ready_targets.insert(target.to_owned());
     }
