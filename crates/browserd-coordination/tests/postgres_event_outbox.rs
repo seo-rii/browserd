@@ -429,7 +429,7 @@ async fn expiry_is_logical_before_the_last_cleanup_batch_and_survives_clock_regr
             .await
             .expect("append");
     }
-    let last = store.append(last_key.clone(), at(0)).await.expect("last");
+    let last = store.append(last_key.clone(), at(1)).await.expect("last");
     let later = at(DAY.as_secs() as i64 + 1);
     let page = store
         .read_from(&tenant, EventCursor::start(), 10, later)

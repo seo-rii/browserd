@@ -197,7 +197,7 @@ impl PostgresEventOutbox {
             "WITH batch AS MATERIALIZED (
                 SELECT tenant_seq FROM browserd_event_outbox
                 WHERE tenant_id=$1 AND COALESCE(retention_started_at,created_at)<=$2
-                ORDER BY COALESCE(retention_started_at,created_at),tenant_seq LIMIT 256
+                ORDER BY COALESCE(retention_started_at,created_at) LIMIT 256
              ), removed AS (
                 DELETE FROM browserd_event_outbox WHERE tenant_id=$1 AND tenant_seq IN (SELECT tenant_seq FROM batch)
                 RETURNING tenant_seq
