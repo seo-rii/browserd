@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use browserd_core::{OperationId, TenantId};
 
@@ -99,6 +99,7 @@ pub struct FairQueue {
     weights: HashMap<TenantId, u32>,
     deficits: HashMap<TenantId, u64>,
     queued_operation_ids: HashSet<OperationId>,
+    deadlines: BTreeSet<(QueueTime, TenantId, OperationId)>,
     in_flight: HashMap<OperationId, InFlightOwnership>,
     next_claim_generation: u64,
     expired_count: u64,
@@ -116,6 +117,7 @@ impl FairQueue {
             weights: HashMap::new(),
             deficits: HashMap::new(),
             queued_operation_ids: HashSet::new(),
+            deadlines: BTreeSet::new(),
             in_flight: HashMap::new(),
             next_claim_generation: 0,
             expired_count: 0,
@@ -160,6 +162,11 @@ impl FairQueue {
         let was_empty = queue.is_empty();
         self.queued_operation_ids
             .insert(operation.operation_id.clone());
+        self.deadlines.insert((
+            operation.deadline,
+            tenant_id.clone(),
+            operation.operation_id.clone(),
+        ));
         queue.push_back(operation);
         if was_empty {
             self.order.push_back(tenant_id.clone());
@@ -179,7 +186,13 @@ impl FairQueue {
                 .iter()
                 .position(|operation| &operation.operation_id == operation_id)
             {
-                queue.remove(index);
+                if let Some(removed) = queue.remove(index) {
+                    self.deadlines.remove(&(
+                        removed.deadline,
+                        tenant_id.clone(),
+                        removed.operation_id,
+                    ));
+                }
                 removed = true;
                 if queue.is_empty() {
                     emptied = Some(tenant_id.clone());
@@ -193,6 +206,7 @@ impl FairQueue {
         }
         self.queued_operation_ids.remove(operation_id);
         if let Some(tenant_id) = emptied {
+            self.queues.remove(&tenant_id);
             self.order.retain(|candidate| candidate != &tenant_id);
             self.deficits.remove(&tenant_id);
         }
@@ -200,31 +214,48 @@ impl FairQueue {
     }
 
     pub fn dequeue(&mut self, now: QueueTime) -> Option<QueueClaim> {
-        let tenant_ids = self.queues.keys().cloned().collect::<Vec<_>>();
-        for tenant_id in tenant_ids {
-            let Some(queue) = self.queues.get_mut(&tenant_id) else {
-                continue;
-            };
-            let mut retained = VecDeque::with_capacity(queue.len());
-            while let Some(operation) = queue.pop_front() {
-                if operation.deadline <= now {
-                    self.queued_operation_ids.remove(&operation.operation_id);
-                    self.expired_count = self.expired_count.saturating_add(1);
-                } else {
-                    retained.push_back(operation);
-                }
-            }
-            *queue = retained;
+        // Touch only queues with expirations and never rebuild their live prefixes.
+        let mut affected = HashSet::new();
+        while self
+            .deadlines
+            .first()
+            .is_some_and(|(deadline, _, _)| *deadline <= now)
+        {
+            let (_, tenant, op) = self.deadlines.pop_first()?;
+            affected.insert(tenant);
+            self.queued_operation_ids.remove(&op);
+            self.expired_count = self.expired_count.saturating_add(1);
+        }
+        let mut emptied = false;
+        for tenant in affected {
+            let queue = self.queues.get_mut(&tenant)?;
+            queue.retain(|op| op.deadline > now);
             if queue.is_empty() {
-                self.order.retain(|candidate| candidate != &tenant_id);
-                self.deficits.remove(&tenant_id);
+                self.queues.remove(&tenant);
+                self.deficits.remove(&tenant);
+                emptied = true;
             }
         }
+        if emptied {
+            self.order.retain(|tenant| self.queues.contains_key(tenant));
+        }
 
-        let mut visits = 0usize;
-        let maximum_visits = self.order.len().saturating_mul(1_000).max(1);
-        while !self.order.is_empty() && visits < maximum_visits {
-            visits = visits.saturating_add(1);
+        let mut visits = 0;
+        let mut skip = u64::MAX;
+        while !self.order.is_empty() {
+            // Once all heads have missed a round, skip only the common rounds
+            // where no tenant can afford its head. The next pass must make progress.
+            if visits == self.order.len() {
+                for tenant in &self.order {
+                    let quantum =
+                        self.base_quantum * u64::from(*self.weights.get(tenant).unwrap_or(&1));
+                    let deficit = self.deficits.get_mut(tenant)?;
+                    *deficit = deficit.saturating_add(quantum.saturating_mul(skip));
+                }
+                visits = 0;
+                skip = u64::MAX;
+            }
+            visits += 1;
             let tenant_id = self.order.front()?.clone();
             let weight = u64::from(*self.weights.get(&tenant_id).unwrap_or(&1));
             let quantum = self.base_quantum.saturating_mul(weight);
@@ -242,6 +273,7 @@ impl FairQueue {
                 *deficit = deficit.saturating_add(quantum);
             }
             if *deficit < front_cost {
+                skip = skip.min((front_cost - *deficit - 1) / quantum);
                 self.order.rotate_left(1);
                 continue;
             }
@@ -252,6 +284,8 @@ impl FairQueue {
             let operation_id = operation.operation_id.clone();
             let was_queued = self.queued_operation_ids.remove(&operation_id);
             debug_assert!(was_queued, "dequeued operation must have queued ownership");
+            self.deadlines
+                .remove(&(operation.deadline, tenant_id.clone(), operation_id.clone()));
             let claim = QueueClaim {
                 operation: operation.clone(),
                 generation,
@@ -265,6 +299,7 @@ impl FairQueue {
             );
             debug_assert!(previous.is_none(), "operation cannot have two owners");
             if queue.is_empty() {
+                self.queues.remove(&tenant_id);
                 self.order.pop_front();
                 self.deficits.remove(&tenant_id);
             } else {
@@ -318,6 +353,11 @@ impl FairQueue {
         self.queued_operation_ids.insert(operation_id.clone());
         let deficit = self.deficits.entry(tenant_id.clone()).or_insert(0);
         *deficit = deficit.saturating_add(u64::from(ownership.operation.cost));
+        self.deadlines.insert((
+            ownership.operation.deadline,
+            tenant_id.clone(),
+            operation_id.clone(),
+        ));
         queue.push_front(ownership.operation);
         if was_empty {
             self.order.push_back(tenant_id);
