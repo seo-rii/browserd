@@ -6,8 +6,10 @@ async fn snapshot_page() -> OwnedPage {
     // This fixture exercises the SPEC result limit rather than the unrelated small-command
     // frame bound used by the shared fixture. Every test still uses a bounded real CDP pipe.
     config.transport.max_frame_bytes = 8 * 1024 * 1024;
-    config.transport.default_command_timeout = Duration::from_secs(5);
-    config.transport.write_timeout = Duration::from_secs(5);
+    // A six-MiB response is produced and parsed in a debug build over a
+    // real bounded pipe. Scheduling latency is not part of this size test.
+    config.transport.default_command_timeout = Duration::from_secs(30);
+    config.transport.write_timeout = Duration::from_secs(30);
     let (owner, manager) = ChromiumConnectionOwner::new_bounded(
         identity(),
         config,
