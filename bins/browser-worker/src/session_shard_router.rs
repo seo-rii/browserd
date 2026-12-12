@@ -311,12 +311,15 @@ pub struct SessionShardRouter<F: ?Sized, A> {
 }
 
 struct RouterState {
+    // Retain close receipts for replay without scanning them on every renewal.
     entries: HashMap<SessionId, Arc<SessionEntry>>,
+    live: HashMap<SessionId, Arc<SessionEntry>>,
     occupied: usize,
     max_sessions: usize,
 }
 
 struct SessionEntry {
+    session_id: SessionId,
     tenant_id: TenantId,
     fence: OwnershipFence,
     options: Option<WorkerSessionOptionsV1>,
@@ -406,6 +409,7 @@ where
             heartbeat_round: Mutex::new(()),
             state: Mutex::new(RouterState {
                 entries: HashMap::new(),
+                live: HashMap::new(),
                 occupied: 0,
                 max_sessions,
             }),
@@ -433,12 +437,12 @@ where
             .ok_or(DependencyError::Rejected)
     }
 
-    fn entries(&self) -> Result<Vec<Arc<SessionEntry>>, DependencyError> {
+    fn live_entries(&self) -> Result<Vec<Arc<SessionEntry>>, DependencyError> {
         Ok(self
             .state
             .lock()
             .map_err(|_| DependencyError::Unavailable)?
-            .entries
+            .live
             .values()
             .cloned()
             .collect())
@@ -485,7 +489,7 @@ where
     fn qualify_all(&self) -> Result<(), DependencyError> {
         self.factory.qualify_daemon()?;
         let mut shards = HashSet::new();
-        for entry in self.entries()? {
+        for entry in self.live_entries()? {
             let Some((shard, _active)) = Self::pin_active(entry)? else {
                 continue;
             };
@@ -593,7 +597,10 @@ where
             .map_err(|_| DependencyError::Unavailable)?;
         self.factory
             .heartbeat_daemon(&self.worker_id, self.worker_epoch)?;
-        let entries = self.entries()?;
+        let entries = self.live_entries()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
         let worker_count = entries.len().min(MAX_PARALLEL_SHARD_RENEWALS);
         let pending = Mutex::new(entries.into_iter());
         let shards = Mutex::new(HashSet::new());
@@ -727,14 +734,6 @@ where
         entry: &Arc<SessionEntry>,
         error: DependencyError,
     ) {
-        if error == DependencyError::OutcomeUncertain {
-            if let Ok(mut state) = entry.state.lock() {
-                *state = EntryState::CreateFailed(error);
-                entry.changed.notify_all();
-            }
-            return;
-        }
-
         let Ok(mut router) = self.state.lock() else {
             if let Ok(mut state) = entry.state.lock() {
                 *state = EntryState::CreateFailed(DependencyError::OutcomeUncertain);
@@ -751,8 +750,11 @@ where
             .get(session_id)
             .is_some_and(|stored| Arc::ptr_eq(stored, entry))
         {
-            router.entries.remove(session_id);
-            router.occupied = router.occupied.saturating_sub(1);
+            router.live.remove(session_id);
+            if error != DependencyError::OutcomeUncertain {
+                router.entries.remove(session_id);
+                router.occupied = router.occupied.saturating_sub(1);
+            }
         }
         entry.changed.notify_all();
     }
@@ -778,6 +780,7 @@ where
                     return Err(DependencyError::Unavailable);
                 }
                 let entry = Arc::new(SessionEntry {
+                    session_id: session_id.clone(),
                     tenant_id: tenant_id.clone(),
                     fence: fence.clone(),
                     options: options.cloned(),
@@ -786,6 +789,7 @@ where
                     changed: Condvar::new(),
                 });
                 state.entries.insert(session_id.clone(), Arc::clone(&entry));
+                state.live.insert(session_id.clone(), Arc::clone(&entry));
                 state.occupied += 1;
                 (entry, true)
             }
@@ -1004,6 +1008,7 @@ where
             .occupied
             .checked_sub(1)
             .ok_or(DependencyError::OutcomeUncertain)?;
+        router.live.remove(&entry.session_id);
         *state = EntryState::Tombstone;
         entry.changed.notify_all();
         Ok(())
@@ -1856,6 +1861,22 @@ mod disposal_tests {
             termination_error: None,
             gate: None,
         })
+    }
+
+    #[test]
+    fn maintenance_visits_only_live_routes_and_preserves_close_replay() {
+        let (router, tenant, active, fence) = open(lifecycle(None));
+        for _ in 0..10_000 {
+            let id = SessionId::new();
+            router
+                .create_context_owned(&tenant, &id, &fence)
+                .expect("create");
+            router.close_context_fenced(&id, &fence).expect("close");
+            router.close_context_fenced(&id, &fence).expect("replay");
+        }
+        let entries = router.live_entries().expect("live index");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, active);
     }
 
     #[test]
