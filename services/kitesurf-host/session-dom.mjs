@@ -124,7 +124,10 @@ export async function documentCommand(ctx, req, pin, live, buildTree, handleInpu
     }
     return { objectId: object.objectId };
   }
-  if (field === "html") return { html: await documentHtml(pin.page, nodeId) };
+  if (field === "html") {
+    const html = await documentHtml(pin.page, nodeId);
+    return html === null ? { tooLarge: true } : { html };
+  }
   if (field === "attribute" && typeof name === "string" && name.length > 0 && name.length <= 1024) {
     return { value: attribute(node, name) };
   }

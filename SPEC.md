@@ -1695,6 +1695,8 @@ query_all
 extract_table
 ```
 
+일반 읽기 결과의 JSON 직렬화 크기는 최대 65,536바이트다. 한도를 넘는 읽기는 `failed_known` 상태와 `result_too_large` 사유를 반환한다. 스냅샷은 §16의 별도 한도를 따른다.
+
 Cookie/storage 원문 조회는 기본 action에 포함하지 않는다. 별도 `browser:storage:read` scope와 tenant policy가 필요한 privileged feature다.
 
 ### Page lifecycle

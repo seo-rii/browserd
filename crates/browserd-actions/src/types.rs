@@ -234,6 +234,7 @@ pub enum KnownFailureReason {
     ExecutionTimedOut,
     SnapshotTooLarge,
     DocumentChanged,
+    ResultTooLarge,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

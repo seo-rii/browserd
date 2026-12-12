@@ -87,6 +87,8 @@ const DOCUMENT: &str = r#"(() => {
 
 #[derive(Debug, Error)]
 pub enum ObservationError {
+    #[error("the read exceeds the inline result budget")]
+    ReadTooLarge,
     #[error("a dedicated loopback endpoint and trusted fixture URL are required")]
     InvalidConfiguration,
     #[error("the endpoint did not identify itself as Kitesurf")]
@@ -168,6 +170,9 @@ impl KitesurfPage {
         params["targetId"] = json!(self.target_id);
         params["token"] = json!(guard.token);
         let reply = self.command(method, params, Route::Page).await?;
+        if matches!(command, SessionDomCommand::Read) && reply == json!({"tooLarge":true}) {
+            return Err(ObservationError::ReadTooLarge);
+        }
         if matches!(command, SessionDomCommand::Snapshot) && reply == json!({"tooLarge":true}) {
             return Err(ObservationError::SnapshotTooLarge);
         }
@@ -415,17 +420,22 @@ impl KitesurfPage {
             self.command("Kitesurf.readBrowserdFixture",
             json!({"targetId": self.target_id, "loaderId": loader, "token": guard.token, "field": key}), Route::Page).await?
         };
+        if result == json!({"tooLarge":true}) {
+            return Err(ObservationError::ReadTooLarge);
+        }
         let text = result
             .get(key)
             .and_then(Value::as_str)
             .ok_or(ObservationError::InvalidResult)?;
         if result.as_object().is_none_or(|m| m.len() != 1)
-            || text.len() > 65536
             || matches!(field, FixtureField::Url)
                 && text != guard.url.as_deref().unwrap_or(READER_FIXTURE)
             || matches!(field, FixtureField::Title) && text.chars().any(char::is_control)
         {
             return Err(ObservationError::InvalidResult);
+        }
+        if text.len() > 65536 {
+            return Err(ObservationError::ReadTooLarge);
         }
         Ok(result)
     }

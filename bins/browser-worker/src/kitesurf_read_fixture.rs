@@ -436,6 +436,8 @@ impl BrowserDriver for KitesurfDriver {
         if Instant::now() >= deadline {
             return Err(ApprovedActionError::DeadlineBeforeDispatch);
         }
+        let read = matches!(&operation, Operation::Read(_))
+            || matches!(&operation,Operation::Document(op) if op.is_read());
         let snapshot = matches!(&operation, Operation::Document(op) if op.is_snapshot());
         let nodes = Arc::clone(&self.nodes);
         authorize_and_commit(&now)?;
@@ -467,6 +469,11 @@ impl BrowserDriver for KitesurfDriver {
         });
         let value = match result {
             Ok(Ok(value)) => value,
+            Ok(Err(ObservationError::ReadTooLarge)) if read => {
+                return Ok(ActionExecutionResult::FailedKnown(
+                    "result_too_large".into(),
+                ));
+            }
             Ok(Err(ObservationError::SnapshotTooLarge)) if snapshot => {
                 return Ok(ActionExecutionResult::FailedKnown(
                     "snapshot_too_large".into(),
@@ -482,6 +489,7 @@ impl BrowserDriver for KitesurfDriver {
         Ok(match serde_json::to_vec(&value) {
             Ok(bytes) if bytes.len() <= limit => ActionExecutionResult::Succeeded(bytes),
             Ok(_) if snapshot => ActionExecutionResult::FailedKnown("snapshot_too_large".into()),
+            Ok(_) if read => ActionExecutionResult::FailedKnown("result_too_large".into()),
             _ => ActionExecutionResult::OutcomeUnknown,
         })
     }

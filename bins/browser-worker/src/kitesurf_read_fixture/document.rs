@@ -201,6 +201,10 @@ impl DocumentOperation {
         })
     }
 
+    pub(super) fn is_read(&self) -> bool {
+        matches!(self.command, SessionDomCommand::Read)
+    }
+
     pub(super) fn is_snapshot(&self) -> bool {
         matches!(self.command, SessionDomCommand::Snapshot)
     }
@@ -234,7 +238,7 @@ impl DocumentOperation {
         let valid = match self.result_key {
             "ok" => result.as_bool() == Some(true),
             "value" if result.is_null() => true,
-            _ => result.as_str().is_some_and(|s| s.len() <= 65536),
+            _ => result.is_string(),
         };
         if !valid || value.as_object().is_none_or(|object| object.len() != 1) {
             return Err(ObservationError::InvalidResult);

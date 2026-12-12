@@ -9,6 +9,7 @@ export async function documentHtml(page, selectedNode) {
   const { byteLength, outerHTMLUtf8 } = await page.call.getOuterHTML({ nodeId });
   const reader = outerHTMLUtf8.getReader();
   try {
+    if (Number.isSafeInteger(byteLength) && byteLength > 64 * 1024) return null;
     if (!Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > 64 * 1024) {
       throw new Error("invalid document size");
     }

@@ -91,7 +91,11 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       if (!valid(pin) || state.href !== pin.url) throw new Error("browserd document changed");
       const value = field === "html" ? await documentHtml(pin.page) : field === "url" ? state.href : state.title;
       await requireActive();
-      if (!valid(pin) || observed !== pin || typeof value !== "string" || value.length > 65536) {
+      if (valid(pin) && observed === pin && (field === "html" && value === null ||
+          typeof value === "string" && value.length > 65536)) {
+        return { handled: true, result: { tooLarge: true } };
+      }
+      if (!valid(pin) || observed !== pin || typeof value !== "string") {
         throw new Error("invalid browserd read result");
       }
       return { handled: true, result: { [field]: value } };

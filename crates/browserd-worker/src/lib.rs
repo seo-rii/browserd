@@ -4538,6 +4538,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         if let ActionExecutionResult::FailedKnown(reason) = &outcome {
             known_failure_reason = match reason.as_str() {
                 "snapshot_too_large" => Some(KnownFailureReason::SnapshotTooLarge),
+                "result_too_large" => Some(KnownFailureReason::ResultTooLarge),
                 "document_changed" => Some(KnownFailureReason::DocumentChanged),
                 _ => known_failure_reason,
             };
