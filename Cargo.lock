@@ -505,6 +505,7 @@ dependencies = [
  "async-trait",
  "browserd-actions",
  "browserd-core",
+ "browserd-fleet",
  "chrono",
  "hex",
  "nix",

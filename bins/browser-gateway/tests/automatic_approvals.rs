@@ -185,6 +185,7 @@ struct Client {
     submissions: AtomicUsize,
     decisions: AtomicUsize,
     corrupt_worker: AtomicBool,
+    offline_session: std::sync::OnceLock<SessionId>,
 }
 impl GatewayWorkerClient for Client {
     type PendingAction = Pending;
@@ -202,6 +203,11 @@ impl GatewayWorkerClient for Client {
         Ok(Pending(self.request(request)))
     }
     fn request(&self, request: WorkerRpcRequest) -> Result<WorkerRpcResponse, WorkerRpcError> {
+        if let WorkerRpcRequest::InspectSession { fence, .. } = &request
+            && self.offline_session.get() == Some(&fence.session_id)
+        {
+            return Err(WorkerRpcError::Timeout);
+        }
         if let WorkerRpcRequest::SubmitAction { approval, .. } = &request {
             assert!(
                 approval.is_none(),
@@ -259,6 +265,7 @@ struct Fixture {
     requester: AuthenticatedPrincipal,
     decider: AuthenticatedPrincipal,
     router: ApiRouter<GatewayWorkerRuntime<Client>>,
+    peer_router: ApiRouter<GatewayWorkerRuntime<Client>>,
     driver: Arc<Driver>,
     client: Arc<Client>,
     session: SessionId,
@@ -342,32 +349,48 @@ impl Fixture {
             submissions: AtomicUsize::new(0),
             decisions: AtomicUsize::new(0),
             corrupt_worker: AtomicBool::new(false),
+            offline_session: std::sync::OnceLock::new(),
         });
-        let router = ApiRouter::new(Arc::new(
-            GatewayWorkerRuntime::new(
-                client.clone(),
-                GatewayWorkerPlacement::new(worker_id, 7, 3, 1).unwrap(),
-            )
-            .unwrap(),
-        ));
-        let response = router.execute(&requester, ApiRequest::CreateSession {
-            body: decode_session_create(r#"{"backend":"chromium","isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"en-US","timezone":"UTC","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":60,"idle_timeout_seconds":30,"metadata":{}}"#).unwrap(),
-            idempotency_key: Uuid::new_v4().to_string(), received_at: Instant::now(),
-        }).unwrap();
-        let ApiResponse::SessionCreate(response) = response else {
-            panic!("create response")
+        let store = Arc::new(browserd_coordination::MemoryGatewayActionStore::default());
+        let gateway = || {
+            ApiRouter::new(Arc::new(
+                GatewayWorkerRuntime::with_action_coordination(
+                    client.clone(),
+                    GatewayWorkerPlacement::new(worker_id.clone(), 7, 3, 1).unwrap(),
+                    Arc::clone(&store),
+                    browserd_coordination::CoordinationActorConfig::default(),
+                )
+                .unwrap()
+                .with_durable_session_directory(),
+            ))
         };
-        let session = response.data().operation().session().unwrap().id.clone();
+        let router = gateway();
+        let peer_router = gateway();
+        let session = Self::create_session(&router, &requester);
         Self {
             requester,
             decider,
             router,
+            peer_router,
             driver,
             client,
             session,
             key: Uuid::new_v4(),
             _journal: journal,
         }
+    }
+    fn create_session(
+        router: &ApiRouter<GatewayWorkerRuntime<Client>>,
+        requester: &AuthenticatedPrincipal,
+    ) -> SessionId {
+        let response = router.execute(requester, ApiRequest::CreateSession {
+            body: decode_session_create(r#"{"backend":"chromium","isolation":"shared_context","workload_class_hint":"interactive","viewport":{"width":1280,"height":720,"device_scale_factor":1},"locale":"en-US","timezone":"UTC","user_agent":null,"network_policy_id":"public-web-default","network_class":"public","checkpoint_ref":null,"dialog_policy":"auto_dismiss","feature_profile":"standard","ttl_seconds":60,"idle_timeout_seconds":30,"metadata":{}}"#).unwrap(),
+            idempotency_key: Uuid::new_v4().to_string(), received_at: Instant::now(),
+        }).unwrap();
+        let ApiResponse::SessionCreate(response) = response else {
+            panic!("create response")
+        };
+        response.data().operation().session().unwrap().id.clone()
     }
     fn submit(&self) -> ActionSnapshot {
         let response = self
@@ -577,4 +600,63 @@ fn approval_read_rejects_a_validly_hashed_proposal_from_another_worker() {
             .is_err()
     );
     assert_eq!(f.driver.effects.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn fresh_gateway_can_list_read_and_deny_an_approval_without_a_session_get() {
+    let mut f = Fixture::new(None);
+    let pending = f.submit();
+    assert_eq!(pending.state(), ActionState::PendingApproval);
+    std::mem::swap(&mut f.router, &mut f.peer_router);
+    let ApiResponse::Approvals(page) = f
+        .router
+        .execute(
+            &f.decider,
+            ApiRequest::ListApprovals(ApprovalListQuery::default()),
+        )
+        .unwrap()
+    else {
+        panic!("approval list")
+    };
+    assert_eq!(page.data().items().len(), 1);
+    let id = page.data().items()[0].approval_id;
+    assert!(matches!(
+        f.router.execute(&f.decider, ApiRequest::GetApproval(id)),
+        Ok(ApiResponse::Approval(_))
+    ));
+    f.decide(&f.decider, id, ApprovalDecisionRequest::Deny)
+        .unwrap();
+    assert_eq!(f.driver.effects.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn approval_lookup_survives_an_unrelated_offline_directory_entry() {
+    let f = Fixture::new(None);
+    f.submit();
+    let id = f.approvals().remove(0).approval_id;
+    let other = Fixture::create_session(&f.router, &f.requester);
+    f.client.offline_session.set(other).unwrap();
+    assert!(matches!(
+        f.peer_router
+            .execute(&f.decider, ApiRequest::GetApproval(id)),
+        Ok(ApiResponse::Approval(_))
+    ));
+    // A list must still report an incomplete result, and a miss must not claim
+    // that the approval is absent while an owner could not be checked.
+    assert!(
+        f.peer_router
+            .execute(
+                &f.decider,
+                ApiRequest::ListApprovals(ApprovalListQuery::default())
+            )
+            .is_err()
+    );
+    assert_eq!(
+        f.peer_router
+            .execute(&f.decider, ApiRequest::GetApproval(Uuid::now_v7()))
+            .err()
+            .unwrap()
+            .code(),
+        browserd_core::ErrorCode::WorkerUnavailable
+    );
 }

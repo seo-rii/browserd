@@ -115,6 +115,27 @@ impl PostgresEventOutbox {
             projection_migration,
             control_migration,
             notification_migration,
+            Migration::new(
+                7,
+                Cow::Borrowed("bounded event expiry"),
+                MigrationType::Simple,
+                include_str!("../../migrations/outbox/0007_bounded_expiry.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                8,
+                Cow::Borrowed("durable usage measurements"),
+                MigrationType::Simple,
+                include_str!("../../migrations/outbox/0008_usage_events.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                9,
+                Cow::Borrowed("approval route indexes"),
+                MigrationType::Simple,
+                include_str!("../../migrations/outbox/0009_approval_routes.sql").into_sql_str(),
+                false,
+            ),
         ]);
         migrator.dangerous_set_table_name("_browserd_event_outbox_migrations");
         migrator
@@ -162,43 +183,34 @@ impl PostgresEventOutbox {
         Ok(())
     }
 
-    /// Drop events older than retention and advance `pruned_through`, matching the memory backend so
-    /// a resume from at-or-before the pruned high-water is reported as a gap. Assumes the caller
-    /// holds the per-tenant advisory lock.
+    /// The tenant lock covers logical expiry, deletion and the subsequent
+    /// lookup. Readers see the full gap even when physical cleanup takes several passes.
     async fn prune(
         transaction: &mut Transaction<'_, sqlx::Postgres>,
         tenant_id: &TenantId,
-        now: DateTime<Utc>,
         cutoff: DateTime<Utc>,
-    ) -> Result<(), EventOutboxError> {
-        let _ = now;
-        let pruned = sqlx::query(
-            "DELETE FROM browserd_event_outbox
-             WHERE tenant_id = $1 AND COALESCE(retention_started_at, created_at) <= $2
-             RETURNING tenant_seq",
-        )
-        .bind(tenant_id.as_uuid())
-        .bind(cutoff)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(|_| EventOutboxError::PostgresUnavailable)?;
-        let max_pruned = pruned
-            .iter()
-            .map(|row| row.get::<i64, _>("tenant_seq"))
-            .max();
-        if let Some(max_pruned) = max_pruned {
-            sqlx::query(
-                "UPDATE browserd_event_outbox_cursor
-                 SET pruned_through = GREATEST(pruned_through, $2)
-                 WHERE tenant_id = $1",
-            )
-            .bind(tenant_id.as_uuid())
-            .bind(max_pruned)
-            .execute(&mut **transaction)
-            .await
-            .map_err(|_| EventOutboxError::PostgresUnavailable)?;
+    ) -> Result<DateTime<Utc>, EventOutboxError> {
+        let cutoff:DateTime<Utc>=sqlx::query_scalar(
+            "SELECT GREATEST($2::timestamptz,(SELECT expired_through FROM browserd_event_outbox_cursor WHERE tenant_id=$1))")
+            .bind(tenant_id.as_uuid()).bind(cutoff).fetch_one(&mut **transaction).await.map_err(|_|EventOutboxError::PostgresUnavailable)?;
+        let last:Option<i64>=sqlx::query_scalar(
+            "WITH batch AS MATERIALIZED (
+                SELECT tenant_seq FROM browserd_event_outbox
+                WHERE tenant_id=$1 AND COALESCE(retention_started_at,created_at)<=$2
+                ORDER BY COALESCE(retention_started_at,created_at) LIMIT 256
+             ), removed AS (
+                DELETE FROM browserd_event_outbox WHERE tenant_id=$1 AND tenant_seq IN (SELECT tenant_seq FROM batch)
+                RETURNING tenant_seq
+             ) SELECT CASE WHEN count(*)=256 THEN
+                (SELECT max(tenant_seq) FROM browserd_event_outbox
+                 WHERE tenant_id=$1 AND COALESCE(retention_started_at,created_at)<=$2)
+                ELSE max(tenant_seq) END FROM removed")
+            .bind(tenant_id.as_uuid()).bind(cutoff).fetch_one(&mut **transaction).await.map_err(|_|EventOutboxError::PostgresUnavailable)?;
+        if let Some(last) = last {
+            sqlx::query("UPDATE browserd_event_outbox_cursor SET pruned_through=GREATEST(pruned_through,$2), expired_through=$3 WHERE tenant_id=$1")
+                .bind(tenant_id.as_uuid()).bind(last).bind(cutoff).execute(&mut **transaction).await.map_err(|_|EventOutboxError::PostgresUnavailable)?;
         }
-        Ok(())
+        Ok(cutoff)
     }
 
     fn row_to_event(
@@ -294,17 +306,19 @@ impl PostgresEventOutbox {
         after_seq: u64,
         limit: usize,
         cursor_expired: bool,
+        cutoff: DateTime<Utc>,
     ) -> Result<OutboxPage, EventOutboxError> {
         let rows = sqlx::query(
             "SELECT tenant_seq, event_id, kind, session_id, action_id, operation_id, approval_id, artifact_id, state_summary, aggregate_revision, created_at
              FROM browserd_event_outbox
-             WHERE tenant_id = $1 AND tenant_seq > $2
+             WHERE tenant_id = $1 AND tenant_seq > $2 AND COALESCE(retention_started_at,created_at)>$4
              ORDER BY tenant_seq ASC
              LIMIT $3",
         )
         .bind(tenant_id.as_uuid())
         .bind(Self::seq_to_i64(after_seq)?)
         .bind(i64::try_from(limit).map_err(|_| EventOutboxError::InvalidPageLimit)?)
+        .bind(cutoff)
         .fetch_all(&mut **transaction)
         .await
         .map_err(|_| EventOutboxError::PostgresUnavailable)?;
@@ -362,7 +376,7 @@ impl PostgresEventOutbox {
         now: DateTime<Utc>,
     ) -> Result<super::WebhookOutboxSource, EventOutboxError> {
         Self::lock_tenant(transaction, tenant).await?;
-        Self::prune(transaction, tenant, now, self.cutoff(now)?).await?;
+        let cutoff = Self::prune(transaction, tenant, self.cutoff(now)?).await?;
         let cursor = sqlx::query("SELECT next_seq, pruned_through FROM browserd_event_outbox_cursor WHERE tenant_id = $1")
             .bind(tenant.as_uuid()).fetch_optional(&mut **transaction).await.map_err(|_| EventOutboxError::PostgresUnavailable)?;
         let (tail, pruned) = match cursor {
@@ -373,11 +387,13 @@ impl PostgresEventOutbox {
             None => (0, 0),
         };
         let next_event = match after {
-            Some(after) => Self::fetch_page(transaction, tenant, after.position(), 1, false)
-                .await?
-                .events
-                .into_iter()
-                .next(),
+            Some(after) => {
+                Self::fetch_page(transaction, tenant, after.position(), 1, false, cutoff)
+                    .await?
+                    .events
+                    .into_iter()
+                    .next()
+            }
             None => None,
         };
         Ok(super::WebhookOutboxSource {
@@ -417,7 +433,7 @@ impl PostgresEventOutbox {
         identity: EventInsertIdentity,
     ) -> Result<OutboxEvent, EventOutboxError> {
         append.validate()?;
-        let cutoff = self.cutoff(now)?;
+        let requested_cutoff = self.cutoff(now)?;
         let dedup_key =
             super::model::dedup_key(&append.aggregate, append.aggregate_revision, append.kind);
         let session_id = append.session_id();
@@ -438,7 +454,19 @@ impl PostgresEventOutbox {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|_| EventOutboxError::InvalidEvent)?;
-        Self::prune(transaction, &append.tenant_id, now, cutoff).await?;
+        let cutoff = Self::prune(transaction, &append.tenant_id, requested_cutoff).await?;
+        // Remove at most two expired unique keys which may be outside the batch.
+        sqlx::query(
+            "DELETE FROM browserd_event_outbox WHERE tenant_id=$1 AND (dedup_key=$2 OR event_id=$3)
+                     AND COALESCE(retention_started_at,created_at)<=$4",
+        )
+        .bind(append.tenant_id.as_uuid())
+        .bind(&dedup_key)
+        .bind(identity.event_id)
+        .bind(cutoff)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|_| EventOutboxError::PostgresUnavailable)?;
 
         // Idempotency: a re-driven terminal commit returns the recorded event unchanged.
         if let Some(row) = sqlx::query(
@@ -486,6 +514,21 @@ impl PostgresEventOutbox {
         .get("next_seq");
 
         let event_id = identity.event_id;
+        // A regressed clock must not make an acknowledged append immediately
+        // eligible for expiry. Keep the original event timestamp on the wire.
+        let retention_started_at = if cutoff > requested_cutoff {
+            let logical_now = now
+                .checked_add_signed(cutoff.signed_duration_since(requested_cutoff))
+                .ok_or(EventOutboxError::RetentionTimestampOverflow)?;
+            Some(
+                identity
+                    .retention_started_at
+                    .unwrap_or(now)
+                    .max(logical_now),
+            )
+        } else {
+            identity.retention_started_at
+        };
         let persisted_created_at: DateTime<Utc> = sqlx::query(
             "INSERT INTO browserd_event_outbox
              (tenant_id, tenant_seq, event_id, kind, session_id, action_id, aggregate_revision, dedup_key, created_at, operation_id, approval_id, artifact_id, state_summary, retention_started_at)
@@ -505,7 +548,7 @@ impl PostgresEventOutbox {
         .bind(approval_id.map(ApprovalId::as_uuid))
         .bind(artifact_id.map(ArtifactId::as_uuid))
         .bind(summary)
-        .bind(identity.retention_started_at)
+        .bind(retention_started_at)
         .fetch_one(&mut **transaction)
         .await
         .map_err(|_| EventOutboxError::PostgresUnavailable)?
@@ -526,6 +569,27 @@ impl PostgresEventOutbox {
 
 #[async_trait]
 impl EventOutbox for PostgresEventOutbox {
+    async fn approval_session(
+        &self,
+        tenant: &TenantId,
+        approval: &ApprovalId,
+    ) -> Result<Option<SessionId>, EventOutboxError> {
+        let encoded = serde_json::to_value(approval).map_err(|_| EventOutboxError::InvalidEvent)?;
+        let sessions:Vec<Uuid>=sqlx::query_scalar(
+            "SELECT DISTINCT session_id FROM browserd_event_outbox
+             WHERE tenant_id=$1 AND ((kind='action_approval_required' AND state_summary->>'approval_id'=$2)
+                 OR (kind='approval_decided' AND approval_id=$3)) LIMIT 2")
+            .bind(tenant.as_uuid()).bind(encoded.as_str().ok_or(EventOutboxError::InvalidEvent)?).bind(approval.as_uuid())
+            .fetch_all(&self.pool).await.map_err(|_|EventOutboxError::PostgresUnavailable)?;
+        match sessions.as_slice() {
+            [] => Ok(None),
+            [id] => SessionId::from_uuid(*id)
+                .map(Some)
+                .map_err(|_| EventOutboxError::InvalidPostgresState),
+            _ => Err(EventOutboxError::ConflictingEvent),
+        }
+    }
+
     async fn append_notification_commit(
         &self,
         commit: NotificationCommit,
@@ -630,7 +694,7 @@ impl EventOutbox for PostgresEventOutbox {
             .await
             .map_err(|_| EventOutboxError::PostgresUnavailable)?;
         Self::lock_tenant(&mut transaction, tenant_id).await?;
-        Self::prune(&mut transaction, tenant_id, now, cutoff).await?;
+        let cutoff = Self::prune(&mut transaction, tenant_id, cutoff).await?;
         let pruned_through = Self::pruned_through(&mut transaction, tenant_id).await?;
         let after_seq = after.position();
         let cursor_expired = pruned_through > after_seq;
@@ -640,6 +704,7 @@ impl EventOutbox for PostgresEventOutbox {
             after_seq,
             limit,
             cursor_expired,
+            cutoff,
         )
         .await?;
         transaction
@@ -666,7 +731,7 @@ impl EventOutbox for PostgresEventOutbox {
             .await
             .map_err(|_| EventOutboxError::PostgresUnavailable)?;
         Self::lock_tenant(&mut transaction, tenant_id).await?;
-        Self::prune(&mut transaction, tenant_id, now, cutoff).await?;
+        let cutoff = Self::prune(&mut transaction, tenant_id, cutoff).await?;
 
         let (after_seq, cursor_expired) = match after {
             None => (
@@ -676,10 +741,10 @@ impl EventOutbox for PostgresEventOutbox {
             Some(event_id) => {
                 let row = sqlx::query(
                     "SELECT tenant_seq FROM browserd_event_outbox
-                     WHERE tenant_id = $1 AND event_id = $2",
+                     WHERE tenant_id = $1 AND event_id = $2 AND COALESCE(retention_started_at,created_at)>$3",
                 )
                 .bind(tenant_id.as_uuid())
-                .bind(event_id)
+                .bind(event_id).bind(cutoff)
                 .fetch_optional(&mut *transaction)
                 .await
                 .map_err(|_| EventOutboxError::PostgresUnavailable)?;
@@ -695,6 +760,7 @@ impl EventOutbox for PostgresEventOutbox {
             after_seq,
             limit,
             cursor_expired,
+            cutoff,
         )
         .await?;
         transaction

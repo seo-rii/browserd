@@ -414,6 +414,9 @@ impl Default for ViewerSocketLimits {
 
 pub trait Readiness: Send + Sync {
     fn ready(&self) -> bool;
+    fn progress_metrics(&self) -> String {
+        String::new()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -625,7 +628,7 @@ async fn metrics(State(state): State<HttpState>) -> Response {
     let trace_id = Uuid::now_v7();
     let mut response = (
         StatusCode::OK,
-        format!("# TYPE browserd_gateway_up gauge\nbrowserd_gateway_up 1\n# TYPE browserd_gateway_ready gauge\nbrowserd_gateway_ready {ready}\n"),
+        format!("# TYPE browserd_gateway_up gauge\nbrowserd_gateway_up 1\n# TYPE browserd_gateway_ready gauge\nbrowserd_gateway_ready {ready}\n{}", state.readiness.progress_metrics()),
     )
         .into_response();
     if let Ok(value) = HeaderValue::from_str(&trace_id.to_string()) {

@@ -234,7 +234,8 @@ async fn main() -> anyhow::Result<()> {
         }
         runtime = runtime.with_fleet(fleet.inventory(clients)?, coordination.clone());
     }
-    let runtime = Arc::new(runtime);
+    let readiness = Arc::new(GatewayReadiness::new());
+    let runtime = Arc::new(runtime.with_progress(Arc::clone(&readiness)));
     let recovery_runtime = Arc::clone(&runtime);
     let managed_fleet = fleet_config.is_some();
     tokio::task::spawn_blocking(move || {
@@ -258,7 +259,6 @@ async fn main() -> anyhow::Result<()> {
         api = api.with_webhooks(webhook_api.clone());
     }
     let api = Arc::new(api);
-    let readiness = Arc::new(GatewayReadiness::new());
     readiness.set_worker_ready(initially_worker_ready);
     readiness.set_coordination_ready(true);
 
@@ -269,8 +269,12 @@ async fn main() -> anyhow::Result<()> {
     // sustained outage) without flapping on a transient blip. The loop stops when the shutdown
     // token is cancelled, so it never outlives graceful drain.
     let shutdown_token = CancellationToken::new();
-    let webhook_monitor =
-        webhooks.map(|(_, sender)| tokio::spawn(sender.run(shutdown_token.clone())));
+    let webhook_monitor = webhooks.map(|(_, sender)| {
+        let health = Arc::clone(&readiness);
+        tokio::spawn(sender.run_observed(shutdown_token.clone(), move |report| {
+            health.record_webhooks(report)
+        }))
+    });
     let notification_monitor = {
         let runtime = Arc::clone(&runtime);
         let shutdown = shutdown_token.clone();
@@ -359,27 +363,25 @@ async fn main() -> anyhow::Result<()> {
     let custody_monitor = {
         let runtime = Arc::clone(&runtime);
         let shutdown = shutdown_token.clone();
+        let health = Arc::clone(&readiness);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut delay = Duration::ZERO;
             loop {
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    _ = ticker.tick() => {}
+                    () = tokio::time::sleep(delay) => {}
                 }
                 let runtime = Arc::clone(&runtime);
                 let pass =
-                    tokio::task::spawn_blocking(move || runtime.reconcile_terminal_custody(16));
-                tokio::select! {
+                    tokio::task::spawn_blocking(move || runtime.advance_terminal_custody(16));
+                let page = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    result = pass => match result {
-                        Ok(Ok(_)) => {},
-                        Ok(Err(_)) => eprintln!("browser gateway terminal custody remains pending"),
-                        Err(_) => eprintln!("browser gateway terminal custody task panicked"),
-                    }
-                }
+                    result = pass => result.ok().and_then(Result::ok),
+                };
+                health.record_custody(page);
+                delay = page.map_or(Duration::from_secs(3), |page| page.delay());
             }
         })
     };

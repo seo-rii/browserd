@@ -63,6 +63,10 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     /// cleanup; a positive release response then removes the exact coordinator obligation.
     /// Each RPC uses the configured client timeout; at most sixteen RPCs run in one pass.
     pub fn reconcile_terminal_custody(&self, limit: usize) -> Result<usize, ApiError> {
+        self.advance_terminal_custody(limit).map(|p| p.acknowledged)
+    }
+
+    pub fn advance_terminal_custody(&self, limit: usize) -> Result<CustodyProgress, ApiError> {
         if !(1..=256).contains(&limit) {
             return Err(ApiError::invalid_request(
                 "terminal custody limit must be 1..=256",
@@ -73,7 +77,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Ok(0);
+            return Ok(CustodyProgress::default());
         }
         let _running = CustodyRunningGuard(&self.custody_running);
         let mut cursor = self.custody_scan.lock().map_err(|_| {
@@ -108,7 +112,11 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         } else {
             page.next_cursor().clone()
         };
-        Ok(acknowledged)
+        Ok(CustodyProgress {
+            examined: page.entries().len(),
+            acknowledged,
+            more: !page.is_complete(),
+        })
     }
 
     fn ack_worker_custody(&self, entry: &GatewayPendingCustody) -> Result<bool, ApiError> {

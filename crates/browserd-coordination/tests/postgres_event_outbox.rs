@@ -110,6 +110,11 @@ async fn setup() -> Option<PostgresEventOutbox> {
 }
 
 async fn cleanup(store: &PostgresEventOutbox, tenant: &TenantId) {
+    sqlx::query("DELETE FROM browserd_usage_event WHERE tenant_id=$1")
+        .bind(tenant.as_uuid())
+        .execute(store.pool())
+        .await
+        .expect("usage cleanup");
     sqlx::query("DELETE FROM browserd_event_projection_watermark WHERE tenant_id = $1")
         .bind(tenant.as_uuid())
         .execute(store.pool())
@@ -408,6 +413,139 @@ async fn postgres_notifications_preserve_all_nine_typed_kinds_and_immutable_wire
             .await
             .expect("restored typed state"),
         before
+    );
+    cleanup(&store, &tenant).await;
+}
+
+#[tokio::test]
+async fn expiry_is_logical_before_the_last_cleanup_batch_and_survives_clock_regression() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let last_key = action_terminal(&tenant, &session, 770);
+    for revision in 1..770 {
+        store
+            .append(action_terminal(&tenant, &session, revision), at(0))
+            .await
+            .expect("append");
+    }
+    let last = store.append(last_key.clone(), at(1)).await.expect("last");
+    let later = at(DAY.as_secs() as i64 + 1);
+    let page = store
+        .read_from(&tenant, EventCursor::start(), 10, later)
+        .await
+        .expect("page");
+    assert!(page.cursor_expired() && page.events().is_empty());
+    let (remaining,watermark):(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM browserd_event_outbox WHERE tenant_id=$1),pruned_through FROM browserd_event_outbox_cursor WHERE tenant_id=$1")
+        .bind(tenant.as_uuid()).fetch_one(store.pool()).await.expect("progress");
+    assert_eq!((remaining, watermark), (514, 770));
+    let page = store
+        .read_after_event_id(&tenant, Some(last.event_id()), 10, at(1))
+        .await
+        .expect("opaque retry");
+    assert!(page.cursor_expired() && page.events().is_empty());
+    let fresh = store
+        .append(last_key, later)
+        .await
+        .expect("reuse an expired key");
+    assert_eq!(fresh.cursor().position(), 771);
+    assert_ne!(fresh.event_id(), last.event_id());
+    cleanup(&store, &tenant).await;
+}
+
+#[tokio::test]
+async fn append_after_clock_regression_keeps_its_full_retention_and_original_timestamp() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let day = DAY.as_secs() as i64;
+    let old = store
+        .append(action_terminal(&tenant, &session, 1), at(0))
+        .await
+        .expect("old event");
+    store
+        .read_from(&tenant, EventCursor::start(), 10, at(day + 1))
+        .await
+        .expect("advance the expiry floor");
+    let request = action_terminal(&tenant, &session, 2);
+    let fresh = store.append(request.clone(), at(1)).await.expect("append");
+    assert_eq!(fresh.created_at(), at(1));
+    let replay = store.append(request, at(1)).await.expect("retry");
+    assert_eq!(replay.event_id(), fresh.event_id());
+    let retained = store
+        .read_from(&tenant, old.cursor(), 10, at(2 * day))
+        .await
+        .expect("read before the retention deadline");
+    assert!(!retained.cursor_expired());
+    assert_eq!(retained.events(), &[fresh]);
+    let expired = store
+        .read_from(&tenant, old.cursor(), 10, at(2 * day + 1))
+        .await
+        .expect("read at the retention deadline");
+    assert!(expired.cursor_expired() && expired.events().is_empty());
+    cleanup(&store, &tenant).await;
+}
+
+#[tokio::test]
+async fn usage_is_replayable_after_event_expiry_and_reconnect() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let terminal = action_terminal(&tenant, &session, 1);
+    let event = store
+        .append(terminal.clone(), at(0))
+        .await
+        .expect("terminal");
+    let reopened = setup().await.expect("reopen");
+    reopened
+        .append(terminal, at(DAY.as_secs() as i64 + 1))
+        .await
+        .expect("replay");
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT first_event_id,dimension FROM browserd_usage_event WHERE tenant_id=$1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_all(reopened.pool())
+    .await
+    .expect("usage");
+    assert_eq!(rows, vec![(event.event_id(), "action_terminal".to_owned())]);
+    cleanup(&store, &tenant).await;
+}
+
+#[tokio::test]
+async fn approval_route_survives_reconnect_and_is_tenant_scoped() {
+    let Some(store) = setup().await else { return };
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let approval = browserd_core::ApprovalId::new();
+    let append = OutboxAppend::state_changed(
+        tenant.clone(),
+        browserd_coordination::OutboxAggregate::Action {
+            session_id: session.clone(),
+            action_id: ActionId::new(),
+        },
+        1,
+        OutboxEventKind::ActionApprovalRequired,
+        browserd_coordination::EventStateSummary::ApprovalRequired {
+            approval_id: approval.clone(),
+        },
+    )
+    .expect("required");
+    store.append(append, at(0)).await.expect("publish");
+    let reopened = setup().await.expect("reconnect");
+    assert_eq!(
+        reopened
+            .approval_session(&tenant, &approval)
+            .await
+            .expect("lookup"),
+        Some(session)
+    );
+    assert_eq!(
+        reopened
+            .approval_session(&TenantId::new(), &approval)
+            .await
+            .expect("unrelated"),
+        None
     );
     cleanup(&store, &tenant).await;
 }

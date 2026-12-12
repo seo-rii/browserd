@@ -137,3 +137,70 @@ async fn postgres_registry_delivery_reconnect_lost_replies_and_exact_parallel_cl
         .expect("remove only isolated webhook fixture schema");
     admin.close().await;
 }
+
+#[tokio::test]
+async fn postgres_claim_continues_after_a_broken_tenant_and_keeps_other_leases() {
+    let Ok(url) = std::env::var("BROWSERD_COORDINATION_TEST_DATABASE_URL") else {
+        return;
+    };
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("browserd_webhook_partial_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")).into_sql_str())
+        .execute(&admin)
+        .await
+        .unwrap();
+    let outbox = source(&url, &schema).await;
+    let store = PostgresWebhookStore::new(outbox.clone(), WebhookStoreConfig::default()).unwrap();
+    store.migrate().await.unwrap();
+    let mut tenants = [TenantId::new(), TenantId::new(), TenantId::new()];
+    tenants.sort();
+    let principal = PrincipalId::new();
+    for tenant in &tenants {
+        store
+            .put_endpoint(cases::put(
+                tenant,
+                &principal,
+                "init",
+                None,
+                "https://receiver.example/hook",
+            ))
+            .await
+            .unwrap();
+        cases::event(&outbox, tenant, 1, Utc::now()).await;
+    }
+    sqlx::query("UPDATE browserd_webhook_authority SET state_json='{}' WHERE tenant_id=$1")
+        .bind(tenants[1].as_uuid())
+        .execute(outbox.pool())
+        .await
+        .unwrap();
+    let page = store
+        .claim_due_attempts(
+            WebhookDeliveryCursor::default(),
+            16,
+            4,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.examined(), 3);
+    assert_eq!(page.failed(), 1);
+    assert_eq!(page.attempts().len(), 2);
+    for attempt in page.attempts() {
+        store
+            .finish_attempt(
+                attempt,
+                WebhookAttemptOutcome::Delivered { status_code: 200 },
+            )
+            .await
+            .unwrap();
+    }
+    outbox.pool().close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")).into_sql_str())
+        .execute(&admin)
+        .await
+        .unwrap();
+}

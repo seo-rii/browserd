@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod action_custody;
+mod progress;
+pub use progress::CustodyProgress;
 mod action_custody_catchup;
 mod action_recovery;
 mod action_retention;
@@ -164,6 +166,7 @@ impl Authenticator for GatewayAuthenticator {
 pub struct GatewayReadiness {
     worker_ready: AtomicBool,
     coordination_ready: AtomicBool,
+    progress: progress::Progress,
 }
 
 impl GatewayReadiness {
@@ -172,6 +175,7 @@ impl GatewayReadiness {
         Self {
             worker_ready: AtomicBool::new(false),
             coordination_ready: AtomicBool::new(false),
+            progress: progress::Progress::new(),
         }
     }
 
@@ -185,6 +189,9 @@ impl GatewayReadiness {
 }
 
 impl Readiness for GatewayReadiness {
+    fn progress_metrics(&self) -> String {
+        self.progress.render()
+    }
     fn ready(&self) -> bool {
         self.worker_ready.load(Ordering::Acquire) && self.coordination_ready.load(Ordering::Acquire)
     }
@@ -331,6 +338,7 @@ pub struct GatewayWorkerRuntime<C> {
     /// Optional durable event outbox (BRD-017). When present, each terminal action transition is
     /// recorded here for at-least-once tenant notification; absent, the runtime behaves as before.
     outbox: Option<EventOutboxBlockingClient>,
+    progress: Option<Arc<GatewayReadiness>>,
     event_scan: Mutex<GatewayEventScanCursor>,
     recovery_scan: Mutex<GatewayActionRecoveryCursor>,
     recovery_running: AtomicBool,
@@ -525,6 +533,7 @@ impl<C> GatewayWorkerRuntime<C> {
             durable_sessions: false,
             safety: None,
             outbox: None,
+            progress: None,
             event_scan: Mutex::new(GatewayEventScanCursor::default()),
             recovery_scan: Mutex::new(GatewayActionRecoveryCursor::default()),
             recovery_running: AtomicBool::new(false),
@@ -543,6 +552,12 @@ impl<C> GatewayWorkerRuntime<C> {
             notification_scan: Mutex::new(notifications::NotificationRelayCursor::default()),
             notification_running: AtomicBool::new(false),
         })
+    }
+
+    #[must_use]
+    pub fn with_progress(mut self, health: Arc<GatewayReadiness>) -> Self {
+        self.progress = Some(health);
+        self
     }
 
     /// Attach the sink for the action store's durable pending-event journal. A sink failure
@@ -2297,10 +2312,75 @@ impl<C> GatewayWorkerRuntime<C>
 where
     C: GatewayWorkerClient,
 {
-    fn active_approval_routes(
-        &self,
-        tenant_id: &TenantId,
-    ) -> Result<Vec<GatewaySessionRecord>, ApiError> {
+    fn active_approval_sessions(&self, tenant_id: &TenantId) -> Result<Vec<SessionId>, ApiError> {
+        if self.durable_sessions && self.fleet.is_none() {
+            let mut query = browserd_api::SessionListQuery::default();
+            let mut routes = Vec::new();
+            loop {
+                let page = self.list_durable_sessions(tenant_id, &query)?;
+                for item in page.items() {
+                    if matches!(
+                        item.lifecycle,
+                        SessionLifecycle::Closed | SessionLifecycle::Failed
+                    ) {
+                        continue;
+                    }
+                    if routes.len() >= MAX_APPROVAL_ROUTE_SCAN {
+                        return Err(ApiError::new(
+                            ErrorCode::WorkerUnavailable,
+                            "specify a session for this approval list",
+                        ));
+                    }
+                    routes.push(item.id.clone());
+                }
+                let Some(next) = page.next_page_token() else {
+                    return Ok(routes);
+                };
+                query.page_token = Some(next.to_owned());
+            }
+        }
+        if self.fleet.is_some() {
+            use browserd_coordination::{
+                GatewaySessionAdmissionCursor, GatewaySessionAdmissionState,
+            };
+            let mut cursor = GatewaySessionAdmissionCursor::default();
+            let mut routes = Vec::new();
+            for _ in 0..64 {
+                let page = self
+                    .actions
+                    .scan_session_admissions(cursor, 64)
+                    .map_err(action_coordination_api_error)?;
+                for item in page.admissions() {
+                    if item.request().key().tenant_id() != tenant_id
+                        || !matches!(
+                            item.state(),
+                            GatewaySessionAdmissionState::Active
+                                | GatewaySessionAdmissionState::Closing
+                        )
+                    {
+                        continue;
+                    }
+                    let placement = item.placement().ok_or_else(|| {
+                        ApiError::new(ErrorCode::PlacementMismatch, "approval owner missing")
+                    })?;
+                    if routes.len() >= MAX_APPROVAL_ROUTE_SCAN {
+                        return Err(ApiError::new(
+                            ErrorCode::WorkerUnavailable,
+                            "specify a session for this approval list",
+                        ));
+                    }
+                    routes.push(placement.entry().key().session_id().clone());
+                }
+                if page.is_complete() {
+                    return Ok(routes);
+                }
+                cursor = page.next_cursor().clone();
+            }
+            return Err(ApiError::new(
+                ErrorCode::WorkerUnavailable,
+                "approval directory scan incomplete",
+            ));
+        }
         let sessions = self.sessions.lock().map_err(|_| {
             ApiError::new(ErrorCode::WorkerUnavailable, "session state unavailable")
         })?;
@@ -2318,7 +2398,7 @@ where
                         "approval route scan exceeded the gateway bound",
                     ));
                 }
-                routes.push(record.clone());
+                routes.push(record.resource.id.clone());
             }
         }
         Ok(routes)
@@ -2391,9 +2471,32 @@ where
         ),
         ApiError,
     > {
-        let routes = self.active_approval_routes(tenant_id)?;
+        // A committed approval notification selects the exact durable owner even
+        // after gateway replacement. During projection lag, use the directory.
+        let hint = self
+            .outbox
+            .as_ref()
+            .map(|outbox| outbox.approval_session(tenant_id, approval_id))
+            .transpose()
+            .map_err(|_| ApiError::new(ErrorCode::WorkerUnavailable, "approval route unavailable"))?
+            .flatten();
+        let routes = if let Some(session) = hint {
+            vec![session]
+        } else {
+            self.active_approval_sessions(tenant_id)?
+        };
+        let mut unavailable = None;
         let mut found = None;
-        for route in routes {
+        for session in routes {
+            // Hydration can contact a worker on a cache miss. Keep searching if
+            // another session is offline while the approval index catches up.
+            let route = match self.session_record(tenant_id, &session) {
+                Ok(route) => route,
+                Err(error) => {
+                    unavailable = Some(error);
+                    continue;
+                }
+            };
             let response = match self.request_worker(WorkerRpcRequest::GetApproval {
                 fence: route.fence.clone(),
                 approval_id: approval_id.clone(),
@@ -2405,12 +2508,13 @@ where
                     continue;
                 }
                 Err(error) => {
-                    return Err(worker_api_error_with_codes(
+                    unavailable = Some(worker_api_error_with_codes(
                         error,
                         ErrorCode::OperationNotFound,
                         ErrorCode::ApprovalStale,
                         ErrorCode::GlobalCapacityExceeded,
                     ));
+                    continue;
                 }
             };
             let receipt = match response {
@@ -2421,12 +2525,13 @@ where
                     continue;
                 }
                 WorkerRpcResponse::Failure(failure) => {
-                    return Err(worker_api_error_with_codes(
+                    unavailable = Some(worker_api_error_with_codes(
                         WorkerRpcError::Remote(failure),
                         ErrorCode::OperationNotFound,
                         ErrorCode::ApprovalStale,
                         ErrorCode::GlobalCapacityExceeded,
                     ));
+                    continue;
                 }
                 _ => {
                     return Err(ApiError::new(
@@ -2445,7 +2550,11 @@ where
             }
             found = Some((route, receipt, resource));
         }
-        found.ok_or_else(|| ApiError::new(ErrorCode::OperationNotFound, "approval not found"))
+        found.ok_or_else(|| {
+            unavailable.unwrap_or_else(|| {
+                ApiError::new(ErrorCode::OperationNotFound, "approval not found")
+            })
+        })
     }
 
     fn list_approvals(
@@ -2455,14 +2564,15 @@ where
     ) -> Result<ApiResponse, ApiError> {
         query.validate()?;
         let routes = if let Some(session_id) = &query.session_id {
-            vec![self.session_record(principal.tenant_id(), session_id)?]
+            vec![session_id.clone()]
         } else {
-            self.active_approval_routes(principal.tenant_id())?
+            self.active_approval_sessions(principal.tenant_id())?
         };
         let mut seen = HashSet::new();
         let catalog = ApprovalCatalog::default();
         let mut receipt_count = 0_usize;
-        for route in routes {
+        for session in routes {
+            let route = self.session_record(principal.tenant_id(), &session)?;
             let receipts = match self
                 .request_worker(WorkerRpcRequest::ListApprovals {
                     fence: route.fence.clone(),

@@ -1047,6 +1047,14 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     /// A bounded lease pass runs independently of create scheduling and worker readiness.
     /// Provider cursors move over every examined record, including unavailable or closing rows.
     pub fn maintain_fleet_leases(&self, limit: usize) -> Result<GatewayFleetPass, ApiError> {
+        let result = self.fleet_lease_pass(limit);
+        if let Some(health) = &self.progress {
+            health.record_fleet(result.as_ref().ok().copied());
+        }
+        result
+    }
+
+    fn fleet_lease_pass(&self, limit: usize) -> Result<GatewayFleetPass, ApiError> {
         if !(1..=64).contains(&limit) {
             return Err(ApiError::invalid_request("invalid fleet pass limit"));
         }

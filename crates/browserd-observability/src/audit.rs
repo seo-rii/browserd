@@ -378,6 +378,15 @@ impl AuditWal {
         if !state.pending.contains_key(&sequence) {
             return Ok(AckOutcome::AlreadyAbsent);
         }
+        self.compact(&mut state, |candidate| candidate == sequence)?;
+        Ok(AckOutcome::Acked)
+    }
+
+    fn compact(
+        &self,
+        state: &mut WalState,
+        remove: impl Fn(AuditSequence) -> bool,
+    ) -> Result<(), AuditWalError> {
         let temporary_path = self.path.with_extension("compact.tmp");
         let mut temporary = OpenOptions::new()
             .create(true)
@@ -392,7 +401,7 @@ impl AuditWal {
             .map_err(AuditWalError::io)?;
         let mut compacted_bytes = FILE_HEADER_BYTES as u64;
         for (pending_sequence, pending) in &state.pending {
-            if *pending_sequence == sequence {
+            if remove(*pending_sequence) {
                 continue;
             }
             let frame = self.encode_record(*pending_sequence, pending.event())?;
@@ -403,27 +412,98 @@ impl AuditWal {
         }
         temporary.sync_all().map_err(AuditWalError::io)?;
         std::fs::rename(&temporary_path, &self.path).map_err(AuditWalError::io)?;
-        let mut replacement = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(AuditWalError::io)?;
-        replacement
-            .seek(SeekFrom::End(0))
-            .map_err(AuditWalError::io)?;
-        state.file = replacement;
+        // The new file is already positioned at EOF. A fallible reopen here
+        // could leave later appends writing to the old, unlinked inode.
+        state.file = temporary;
         state.bytes = compacted_bytes;
-        let removed = state
-            .pending
-            .remove(&sequence)
-            .ok_or(AuditWalError::StateUnavailable)?;
-        state.by_event_id.remove(removed.event().id());
+        state.pending.retain(|sequence, _| !remove(*sequence));
+        state.by_event_id.retain(|_, sequence| !remove(*sequence));
         if let Some(parent) = self.path.parent() {
             File::open(parent)
                 .and_then(|directory| directory.sync_all())
                 .map_err(AuditWalError::io)?;
         }
-        Ok(AckOutcome::Acked)
+        Ok(())
+    }
+
+    /// Publish a bounded prefix in sequence order to a dedicated durable directory.
+    /// An interrupted publication is safe to retry. No archive I/O holds the WAL lock.
+    pub fn export_prefix(&self, directory: &Path, limit: usize) -> Result<usize, AuditWalError> {
+        if !(1..=256).contains(&limit) {
+            return Err(AuditWalError::InvalidPolicy);
+        }
+        let batch: Vec<_> = self
+            .lock_state()?
+            .pending
+            .values()
+            .take(limit)
+            .cloned()
+            .collect();
+        let Some(last) = batch.last() else {
+            return Ok(0);
+        };
+        for item in &batch {
+            self.publish(directory, item)?;
+        }
+        File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .map_err(AuditWalError::io)?;
+        let mut state = self.lock_state()?;
+        // Appends always receive higher sequence numbers. A concurrent ACK can
+        // only remove a member of the exported prefix.
+        self.compact(&mut state, |sequence| sequence <= last.sequence)?;
+        Ok(batch.len())
+    }
+
+    fn publish(&self, directory: &Path, item: &PendingAuditEvent) -> Result<(), AuditWalError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+        let serial = item.sequence.get();
+        let mut bytes = FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(&FILE_VERSION.to_be_bytes());
+        bytes.extend_from_slice(&serial.to_be_bytes());
+        bytes.extend_from_slice(&self.encode_record(item.sequence, item.event())?);
+        let target = directory.join(format!("{serial:020}.bdaw"));
+        let temp = directory.join(format!(
+            ".pending-{}-{}-{serial}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp).map_err(AuditWalError::io)?;
+        let result = (|| {
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(AuditWalError::io)?;
+            match std::fs::hard_link(&temp, &target) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&target).map_err(AuditWalError::io)?;
+                    if !meta.is_file()
+                        || meta.len() != bytes.len() as u64
+                        || std::fs::read(&target).map_err(AuditWalError::io)? != bytes
+                    {
+                        return Err(AuditWalError::EventIdConflict);
+                    }
+                    File::open(&target)
+                        .and_then(|file| file.sync_all())
+                        .map_err(AuditWalError::io)
+                }
+                Err(error) => Err(AuditWalError::io(error)),
+            }
+        })();
+        std::fs::remove_file(temp).map_err(AuditWalError::io)?;
+        result
+    }
+
+    pub fn capacity_remaining(&self) -> Result<u64, AuditWalError> {
+        Ok(self
+            .policy
+            .max_bytes
+            .saturating_sub(self.lock_state()?.bytes))
     }
 
     pub fn pending(&self) -> Result<Vec<PendingAuditEvent>, AuditWalError> {

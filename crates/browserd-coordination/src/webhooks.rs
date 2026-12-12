@@ -609,11 +609,17 @@ impl fmt::Debug for WebhookDeliveryCursor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebhookAttemptPage {
     pub(crate) attempts: Vec<WebhookAttemptLease>,
+    pub(crate) deferred: usize,
     pub(crate) next_cursor: WebhookDeliveryCursor,
     pub(crate) complete: bool,
     pub(crate) examined: usize,
+    pub(crate) failed: usize,
 }
 impl WebhookAttemptPage {
+    #[must_use]
+    pub const fn deferred(&self) -> usize {
+        self.deferred
+    }
     #[must_use]
     pub fn attempts(&self) -> &[WebhookAttemptLease] {
         &self.attempts
@@ -627,6 +633,10 @@ impl WebhookAttemptPage {
         self.complete
     }
     #[must_use]
+    pub const fn failed(&self) -> usize {
+        self.failed
+    }
+    #[must_use]
     pub const fn examined(&self) -> usize {
         self.examined
     }
@@ -636,6 +646,7 @@ pub struct WebhookMaintenancePage {
     pub(crate) next_cursor: WebhookDeliveryCursor,
     pub(crate) complete: bool,
     pub(crate) examined: usize,
+    pub(crate) failed: usize,
     pub(crate) reclaimed: usize,
 }
 impl WebhookMaintenancePage {
@@ -646,6 +657,10 @@ impl WebhookMaintenancePage {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.complete
+    }
+    #[must_use]
+    pub const fn failed(&self) -> usize {
+        self.failed
     }
     #[must_use]
     pub const fn examined(&self) -> usize {
@@ -662,6 +677,7 @@ pub struct WebhookStoreConfig {
     pub(crate) max_endpoints: usize,
     pub(crate) max_mutations_per_tenant: usize,
     pub(crate) max_audit_rows_per_tenant: usize,
+    /// Maximum expired receipts reclaimed in a single transaction.
     pub(crate) max_acknowledged_per_tenant: usize,
     pub(crate) max_payload_bytes_per_tenant: usize,
     pub(crate) failures_before_suspend: u32,

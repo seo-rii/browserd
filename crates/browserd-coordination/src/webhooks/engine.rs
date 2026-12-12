@@ -11,7 +11,14 @@ pub(crate) struct TenantState {
     pub(super) pending: Option<Pending>,
     mutations: Vec<MutationReceipt>,
     audits: Vec<Audit>,
-    acknowledged: Vec<Acknowledged>,
+    // The adapter only loads the receipt for a matching finish retry. Account for
+    // every retained body without copying the complete archive into hot state.
+    #[serde(skip)]
+    pub(super) receipt: Option<Acknowledged>,
+    #[serde(skip)]
+    pub(super) archived_bytes: usize,
+    #[serde(skip)]
+    pub(super) reclaimed: usize,
 }
 impl Default for TenantState {
     fn default() -> Self {
@@ -22,7 +29,9 @@ impl Default for TenantState {
             pending: None,
             mutations: Vec::new(),
             audits: Vec::new(),
-            acknowledged: Vec::new(),
+            receipt: None,
+            archived_bytes: 0,
+            reclaimed: 0,
         }
     }
 }
@@ -143,7 +152,6 @@ impl TenantState {
             || self.floor.timestamp_millis() < 0
             || self.mutations.len() > config.max_mutations_per_tenant
             || self.audits.len() + self.reserved() > config.max_audit_rows_per_tenant
-            || self.acknowledged.len() > config.max_acknowledged_per_tenant
             || self.payload_bytes() > config.max_payload_bytes_per_tenant
         {
             return Err(Error::Unavailable);
@@ -186,7 +194,7 @@ impl TenantState {
                 return Err(Error::Unavailable);
             }
         }
-        for record in &self.acknowledged {
+        if let Some(record) = &self.receipt {
             record.result.outcome.validate()?;
             record.result.endpoint.validate()?;
             if record.result.endpoint.endpoint_ref.tenant_id != *tenant
@@ -214,21 +222,23 @@ impl TenantState {
         self.pending
             .as_ref()
             .map_or(0, |p| p.payload.bytes.len() * 3)
-            + self.acknowledged.iter().map(|a| a.body_len).sum::<usize>()
+            .saturating_add(self.archived_bytes)
     }
-    pub(super) fn archives(&self) -> impl Iterator<Item = &Acknowledged> {
-        self.acknowledged.iter()
+    pub(super) fn live(&self) -> bool {
+        self.endpoint
+            .as_ref()
+            .is_some_and(|e| e.status != WebhookEndpointStatus::Deleted)
     }
     pub fn prune(&mut self, now: DateTime<Utc>) -> Result<usize, Error> {
         let retention = Delta::from_std(WEBHOOK_ACK_RETENTION).map_err(|_| Error::Unavailable)?;
         let Some(cutoff) = now.checked_sub_signed(retention) else {
             return Ok(0);
         };
-        let before = self.mutations.len() + self.audits.len() + self.acknowledged.len();
+        let before = self.mutations.len() + self.audits.len();
         self.mutations.retain(|m| m.created_at > cutoff);
         self.audits.retain(|a| a.created_at > cutoff);
-        self.acknowledged.retain(|a| a.result.finished_at > cutoff);
-        Ok(before - self.mutations.len() - self.audits.len() - self.acknowledged.len())
+
+        Ok(before - self.mutations.len() - self.audits.len() + self.reclaimed)
     }
     fn room(&self, config: &WebhookStoreConfig, new_audits: usize) -> Result<(), Error> {
         if self
@@ -492,11 +502,10 @@ impl TenantState {
                 return Err(Error::Unavailable);
             }
             let body = encode_webhook_event(event)?;
-            if self.acknowledged.len() >= config.max_acknowledged_per_tenant
-                || self
-                    .payload_bytes()
-                    .checked_add(body.bytes.len() * 3)
-                    .is_none_or(|v| v > config.max_payload_bytes_per_tenant)
+            if self
+                .payload_bytes()
+                .checked_add(body.bytes.len() * 3)
+                .is_none_or(|v| v > config.max_payload_bytes_per_tenant)
             {
                 return Err(Error::Capacity);
             }
@@ -551,12 +560,11 @@ impl TenantState {
         self.prune(now)?;
         lease.validate()?;
         outcome.validate()?;
-        if let Some(ack) = self
-            .acknowledged
-            .iter()
-            .find(|a| a.attempt_id == lease.attempt_id)
-        {
-            if ack.lease_sha256 == lease_digest(lease)? && ack.result.outcome == outcome {
+        if let Some(ack) = &self.receipt {
+            if ack.attempt_id == lease.attempt_id
+                && ack.lease_sha256 == lease_digest(lease)?
+                && ack.result.outcome == outcome
+            {
                 return Ok(ack.result.clone());
             }
             return Err(Error::LeaseMismatch);
@@ -609,12 +617,15 @@ impl TenantState {
                 .checked_add(1)
                 .ok_or(Error::Capacity)?;
         }
-        self.audit(
-            AuditKind::AttemptFinished,
-            None,
-            Some(lease.attempt_id),
-            now,
-        )?;
+        // The immutable delivery receipt is the successful attempt audit.
+        if !delivered {
+            self.audit(
+                AuditKind::AttemptFinished,
+                None,
+                Some(lease.attempt_id),
+                now,
+            )?;
+        }
         if suspend {
             self.audit(AuditKind::Suspended, None, Some(lease.attempt_id), now)?
         }
@@ -625,10 +636,11 @@ impl TenantState {
             finished_at: now,
         };
         if delivered {
-            if self.acknowledged.len() >= config.max_acknowledged_per_tenant {
-                return Err(Error::Capacity);
-            }
-            self.acknowledged.push(Acknowledged {
+            self.archived_bytes = self
+                .archived_bytes
+                .checked_add(lease.payload.bytes.len())
+                .ok_or(Error::Capacity)?;
+            self.receipt = Some(Acknowledged {
                 attempt_id: lease.attempt_id,
                 lease_sha256: lease_digest(lease)?,
                 body_sha256: lease.payload.sha256,
@@ -644,5 +656,20 @@ impl TenantState {
                 .last_finished = Some((lease.clone(), result.clone()));
         }
         Ok(result)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Put,
+    Read,
+    Change,
+    Claim,
+    Finish(Uuid),
+    Maintain,
+}
+impl Operation {
+    pub fn reclaims(self) -> bool {
+        matches!(self, Self::Claim | Self::Maintain)
     }
 }
