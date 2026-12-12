@@ -421,9 +421,11 @@ impl MemoryGatewayActionStore {
             .fleet
             .operation_owners
             .contains_key(&request.key.operation_id)
-            || millis(request.admission_deadline)? <= now
         {
             return Err(Error::AdmissionConflict);
+        }
+        if millis(request.admission_deadline)? <= now {
+            return Err(Error::AdmissionDeadlineElapsed);
         }
         let sequence = state
             .fleet

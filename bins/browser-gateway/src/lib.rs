@@ -776,6 +776,7 @@ fn action_coordination_api_error(error: GatewayActionCoordinationError) -> ApiEr
         GatewayActionCoordinationError::NotFound => ErrorCode::ActionResolutionInvalid,
         GatewayActionCoordinationError::ResolutionNotAllowed
         | GatewayActionCoordinationError::ResolutionConflict => ErrorCode::ActionResolutionInvalid,
+        GatewayActionCoordinationError::AdmissionDeadlineElapsed => ErrorCode::QueueTimeout,
         GatewayActionCoordinationError::UnsupportedSessionAdmission
         | GatewayActionCoordinationError::UnsupportedSessionDirectory
         | GatewayActionCoordinationError::SessionDirectoryCapacity

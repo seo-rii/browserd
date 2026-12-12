@@ -1321,6 +1321,8 @@ pub enum GatewayActionCoordinationError {
     UnsupportedSessionAdmission,
     #[error("session admission configuration or proof is invalid")]
     InvalidSessionAdmission,
+    #[error("admission deadline elapsed before any session admission was recorded")]
+    AdmissionDeadlineElapsed,
     #[error("session admission capacity is exhausted")]
     AdmissionCapacity,
     #[error("session admission identity or state conflicts")]

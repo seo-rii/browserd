@@ -273,7 +273,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             Err(error)
                 if matches!(
                     error.code(),
-                    ErrorCode::InvalidRequest | ErrorCode::NetworkPolicyDenied
+                    ErrorCode::InvalidRequest
+                        | ErrorCode::NetworkPolicyDenied
+                        | ErrorCode::QueueTimeout
                 ) =>
             {
                 RuntimeCreateResult::ConfirmedFailure(error)

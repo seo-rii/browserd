@@ -429,8 +429,10 @@ impl RedisGatewayActionStore {
                     Err(GatewayActionCoordinationError::AdmissionConflict)
                 };
             }
+            // The row and monotonic Redis clock were read in the same script. An older
+            // writer also has a commit-time deadline guard, so it cannot enqueue later.
             if millis(request.admission_deadline())? <= tx.now {
-                return Err(GatewayActionCoordinationError::AdmissionConflict);
+                return Err(GatewayActionCoordinationError::AdmissionDeadlineElapsed);
             }
             let tenant = tenant_field(request.key().tenant_id());
             tx.read_rows(std::slice::from_ref(&tenant), false).await?;

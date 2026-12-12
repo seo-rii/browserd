@@ -1694,3 +1694,24 @@ fn actor_mutation_timeout_and_client_disconnect_do_not_drop_an_admitted_job() {
     assert_eq!(observed.state(), GatewaySessionAdmissionState::Queued);
     assert_eq!(observed.revision(), 1);
 }
+
+#[tokio::test]
+async fn elapsed_admission_deadline_distinguishes_absent_and_retained_operations() {
+    let f = Fixture::new(2, 1, vec![]);
+    f.observe().await;
+    let reserved = f.reserve(TenantId::new()).await;
+    let armed = f.arm(&reserved).await;
+    let absent = f.request(TenantId::new());
+    f.clock.set(START + 300_001);
+    assert_eq!(
+        f.store.enqueue_session_admission(absent).await.unwrap_err(),
+        GatewayActionCoordinationError::AdmissionDeadlineElapsed
+    );
+    assert_eq!(
+        f.store
+            .enqueue_session_admission(armed.request().clone())
+            .await
+            .unwrap(),
+        armed
+    );
+}
