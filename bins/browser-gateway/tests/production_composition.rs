@@ -137,15 +137,18 @@ fn fleet_readiness_starts_closed_and_uses_its_independent_authenticated_observer
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();
-    assert!(observer.contains("letenabled=fleet_config.is_some()"));
-    assert!(observer.contains("if!enabled{return;}"));
+    assert!(observer.contains("fleet_config.as_ref().map_or(0,|fleet|fleet.peers().len())"));
+    assert!(observer.contains("ifworkers==0{return;}"));
     assert!(
-        observer.contains("runtime.refresh_fleet_workers(32)"),
-        "authenticated inventory observations remain bounded"
+        observer.contains("64usize.saturating_sub(probes.len())")
+            && observer.contains("workers.min(32).min(available)")
+            && observer.contains("runtime.refresh_fleet_workers(1)"),
+        "bound single-peer probes per tick and across outstanding work"
     );
     assert!(
-        observer.contains("set_worker_ready(matches!(result,Ok(Ok(count))ifcount>0))"),
-        "errors and zero ready workers must not open readiness"
+        observer
+            .contains("set_worker_ready(runtime.fleet_ready_workers().is_ok_and(|count|count>0))"),
+        "readiness must reflect fresh inventory across all probe batches"
     );
     assert!(observer.contains("MissedTickBehavior::Skip"));
     assert!(
