@@ -784,3 +784,23 @@ fn lease_pass_reports_unavailable_worker_despite_successful_scan() {
     assert_eq!(report.leases_failed, 1);
     assert_eq!(report.leases_renewed, 0);
 }
+
+#[test]
+fn readiness_aggregates_fresh_peers_across_pages_for_the_largest_inventories() {
+    for count in [128usize, 256] {
+        let peers: Vec<_> = (0..count)
+            .map(|index| Arc::new(Peer::new(&format!("fleet-{index:03}"), 8)))
+            .collect();
+        let config = config(&peers, 1);
+        let f = Fixture::configured(peers, config);
+        let runtime = f.runtime();
+        for page in 1..=count / 32 {
+            assert_eq!(runtime.refresh_fleet_workers(32).unwrap(), page * 32);
+        }
+        for peer in &f.peers[..32] {
+            peer.set_ready(false);
+        }
+        assert_eq!(runtime.refresh_fleet_workers(32).unwrap(), count - 32);
+        assert_eq!(runtime.fleet_ready_workers().unwrap(), count - 32);
+    }
+}

@@ -328,18 +328,31 @@ async fn main() -> anyhow::Result<()> {
         let runtime = Arc::clone(&runtime);
         let shutdown = shutdown_token.clone();
         let readiness = Arc::clone(&readiness);
-        let enabled = fleet_config.is_some();
+        let workers = fleet_config.as_ref().map_or(0, |fleet| fleet.peers().len());
         tokio::spawn(async move {
-            if !enabled {
+            if workers == 0 {
                 return;
             }
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            // At most 32 peers per half second covers the entire 256-worker inventory
+            // in four seconds. Slow probes occupy only their own slot and never overlap.
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut probes = tokio::task::JoinSet::new();
             loop {
-                tokio::select! {biased;()=shutdown.cancelled()=>break,_=ticker.tick()=>{}}
-                let runtime = Arc::clone(&runtime);
-                let pass = tokio::task::spawn_blocking(move || runtime.refresh_fleet_workers(32));
-                tokio::select! {biased;()=shutdown.cancelled()=>break,result=pass=>{readiness.set_worker_ready(matches!(result,Ok(Ok(count)) if count>0));}}
+                tokio::select! {
+                    biased;
+                    ()=shutdown.cancelled()=>break,
+                    _=probes.join_next(), if !probes.is_empty()=>{},
+                    _=ticker.tick()=>{
+                        let available = 64usize.saturating_sub(probes.len());
+                        for _ in 0..workers.min(32).min(available) {
+                            let runtime = Arc::clone(&runtime);
+                            probes.spawn_blocking(move || runtime.refresh_fleet_workers(1));
+                        }
+                    }
+                }
+                readiness
+                    .set_worker_ready(runtime.fleet_ready_workers().is_ok_and(|count| count > 0));
             }
         })
     };

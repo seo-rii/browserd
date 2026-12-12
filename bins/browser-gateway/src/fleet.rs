@@ -63,6 +63,13 @@ impl<C> GatewayFleetInventory<C> {
     }
 }
 
+#[derive(Default)]
+struct FleetObservations {
+    cursor: usize,
+    in_flight: std::collections::BTreeSet<WorkerId>,
+    ready: BTreeMap<WorkerId, std::time::Instant>,
+}
+
 struct RecentRenewal {
     revision: u64,
     started: std::time::Instant,
@@ -73,7 +80,7 @@ pub(super) struct GatewayFleet<C> {
     creates: CoordinationBlockingClient,
     cursor: Mutex<GatewaySessionAdmissionCursor>,
     cleanup_cursor: Mutex<GatewaySessionAdmissionCursor>,
-    worker_cursor: Mutex<usize>,
+    observations: Mutex<FleetObservations>,
     recent_renewals: Mutex<BTreeMap<(TenantId, SessionId), RecentRenewal>>,
     control_cursor: Mutex<usize>,
     running: AtomicBool,
@@ -136,7 +143,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             creates,
             cursor: Mutex::new(GatewaySessionAdmissionCursor::leases()),
             cleanup_cursor: Mutex::new(GatewaySessionAdmissionCursor::cleanup()),
-            worker_cursor: Mutex::new(0),
+            observations: Mutex::default(),
             recent_renewals: Mutex::default(),
             control_cursor: Mutex::new(0),
             running: AtomicBool::new(false),

@@ -1214,23 +1214,49 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         Ok(())
     }
 
+    pub fn fleet_ready_workers(&self) -> Result<usize, ApiError> {
+        let Some(fleet) = &self.fleet else {
+            return Ok(0);
+        };
+        let mut observations = fleet.observations.lock().map_err(|_| unavailable())?;
+        observations
+            .ready
+            .retain(|_, at| at.elapsed() < OBSERVATION_TTL);
+        Ok(observations.ready.len())
+    }
+
     fn observe_fleet_workers(&self, limit: usize) -> Result<usize, ApiError> {
         let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
         let peers: Vec<_> = fleet.inventory.peers.values().collect();
-        let mut cursor = fleet.worker_cursor.lock().map_err(|_| unavailable())?;
-        let mut successes = 0;
-        for offset in 0..limit.min(peers.len()).min(32) {
-            let peer = peers[(*cursor + offset) % peers.len()];
-            if let Ok(receipt) = self.capacity_status(peer)
-                && self.observe_capacity(peer, &receipt).is_ok()
-                && receipt.ready
-                && !receipt.draining
-            {
-                successes += 1;
+        let selected = {
+            let mut observations = fleet.observations.lock().map_err(|_| unavailable())?;
+            let mut selected = Vec::new();
+            for _ in 0..limit.min(peers.len()).min(32) {
+                let peer = peers[observations.cursor];
+                observations.cursor = (observations.cursor + 1) % peers.len();
+                if observations.in_flight.insert(peer.worker_id.clone()) {
+                    selected.push(peer);
+                }
+            }
+            selected
+        };
+        for peer in selected {
+            let started = std::time::Instant::now();
+            let ready = self.capacity_status(peer).is_ok_and(|receipt| {
+                started.elapsed() < OBSERVATION_TTL
+                    && self.observe_capacity(peer, &receipt).is_ok()
+                    && receipt.ready
+                    && !receipt.draining
+            });
+            let mut observations = fleet.observations.lock().map_err(|_| unavailable())?;
+            observations.in_flight.remove(&peer.worker_id);
+            if ready {
+                observations.ready.insert(peer.worker_id.clone(), started);
+            } else {
+                observations.ready.remove(&peer.worker_id);
             }
         }
-        *cursor = (*cursor + limit.min(peers.len()).min(32)) % peers.len();
-        Ok(successes)
+        self.fleet_ready_workers()
     }
 
     /// A bounded lease pass runs independently of create scheduling and worker readiness.
