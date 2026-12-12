@@ -48,6 +48,7 @@ pub(super) struct FleetMemoryState {
     placements: BTreeMap<(TenantId, SessionId), GatewaySessionAdmissionKey>,
     leases: BTreeSet<GatewaySessionAdmissionKey>,
     cleanup: BTreeSet<GatewaySessionAdmissionKey>,
+    retired: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     directory: BTreeMap<TenantId, BTreeMap<SessionId, GatewaySessionAdmissionKey>>,
     expiry: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     counters: Counters,
@@ -324,6 +325,9 @@ impl FleetMemoryState {
         } else {
             self.cleanup.remove(key);
         }
+        if let Some(at) = new.reclaimable_since() {
+            self.retired.insert((at, key.clone()));
+        }
         if let Some(place) = &new.placement {
             self.directory
                 .entry(key.tenant_id.clone())
@@ -347,6 +351,51 @@ impl FleetMemoryState {
         }
         Ok(row.clone())
     }
+    fn reclaim_retired(&mut self, now: u64, retention: Duration) -> Result<(), Error> {
+        let retention =
+            u64::try_from(retention.as_millis()).map_err(|_| Error::RetentionTimestampOverflow)?;
+        for _ in 0..16 {
+            let Some((at, key)) = self.retired.first().cloned() else {
+                break;
+            };
+            if at.saturating_add(retention) > now {
+                break;
+            }
+            let row = self.row(&key)?;
+            if row.reclaimable_since() != Some(at) {
+                return Err(Error::CorruptState);
+            }
+            let tenant = self
+                .tenants
+                .get_mut(&key.tenant_id)
+                .ok_or(Error::CorruptState)?;
+            let local = tenant
+                .counters
+                .records
+                .checked_sub(1)
+                .ok_or(Error::CorruptState)?;
+            let global = self
+                .counters
+                .records
+                .checked_sub(1)
+                .ok_or(Error::CorruptState)?;
+            tenant.counters.records = local;
+            self.counters.records = global;
+            self.retired.remove(&(at, key.clone()));
+            if let Some(place) = row.placement() {
+                let session = place.entry().key().session_id();
+                if let Some(directory) = self.directory.get_mut(&key.tenant_id) {
+                    directory.remove(session);
+                }
+                self.placements
+                    .remove(&(key.tenant_id.clone(), session.clone()));
+            }
+            // Keep operation_owners as a compact guard against resurrection.
+            self.records.remove(&key);
+        }
+        Ok(())
+    }
+
     fn expire_one(
         &mut self,
         config: &GatewayFleetAdmissionConfig,
@@ -433,6 +482,7 @@ impl MemoryGatewayActionStore {
             .lock()
             .map_err(|_| Error::LockUnavailable)?;
         let now = self.fleet_now(&mut state)?;
+        state.fleet.reclaim_retired(now, self.config.retention())?;
         if let Some(old) = state.fleet.records.get(&request.key) {
             if old.request != request {
                 return Err(Error::AdmissionConflict);
@@ -979,6 +1029,9 @@ impl MemoryGatewayActionStore {
             .lock()
             .map_err(|_| Error::LockUnavailable)?;
         let now = self.fleet_now(&mut state)?;
+        if cursor.cleanup {
+            state.fleet.reclaim_retired(now, self.config.retention())?;
+        }
         if let Some((tenant, after, ceiling)) = &cursor.directory {
             let Some(rows) = state.fleet.directory.get(tenant) else {
                 return GatewaySessionAdmissionPage::new(Vec::new(), cursor, true, 0);

@@ -1157,6 +1157,7 @@ impl GatewaySessionCleanupProof {
 
 validated!(GatewaySessionAdmissionSnapshot {request:GatewaySessionAdmissionRequest,revision:u64,queue_sequence:u64,state:GatewaySessionAdmissionState,reservation:Option<GatewaySessionReservation>,placement:Option<GatewaySessionPlacementAuthority>,pending_create_projection:bool,
     generation:u64,dispatch_lease:Option<Uuid>,activation_ttl_millis:Option<u64>,activation_deadline_millis:Option<u64>,ready_proof:Option<Box<GatewaySessionWorkerReadyProof>>,cleanup_proof:Option<Box<GatewaySessionCleanupProof>>,
+    #[serde(default, skip_serializing_if="Option::is_none")] retired_at:Option<u64>,
     #[serde(default, skip_serializing_if="Vec::is_empty")] pending_cleanup: Vec<GatewaySessionReservation>});
 impl GatewaySessionAdmissionSnapshot {
     pub fn validate(&self) -> Result<(), Error> {
@@ -1295,6 +1296,7 @@ impl GatewaySessionAdmissionSnapshot {
             ready_proof: None,
             cleanup_proof: None,
             pending_cleanup: Vec::new(),
+            retired_at: None,
         };
         value.validate()?;
         Ok(value)
@@ -1640,6 +1642,7 @@ impl GatewaySessionAdmissionSnapshot {
         let mut value = self.clone();
         value.revision = next(self.revision)?;
         value.state = GatewaySessionAdmissionState::Expired;
+        value.retired_at = Some(now);
         value.validate()?;
         Ok(value)
     }
@@ -1710,8 +1713,26 @@ impl GatewaySessionAdmissionSnapshot {
                 }
             }
         }
+        if matches!(
+            value.state,
+            GatewaySessionAdmissionState::Released | GatewaySessionAdmissionState::Expired
+        ) {
+            value.retired_at = Some(now);
+        }
         value.validate()?;
         Ok(value)
+    }
+
+    pub(crate) fn reclaimable_since(&self) -> Option<u64> {
+        if !matches!(
+            self.state,
+            GatewaySessionAdmissionState::Released | GatewaySessionAdmissionState::Expired
+        ) || self.pending_create_projection
+            || !self.pending_cleanup.is_empty()
+        {
+            return None;
+        }
+        self.retired_at
     }
     #[must_use]
     pub fn pending_cleanup(&self) -> &[GatewaySessionReservation] {

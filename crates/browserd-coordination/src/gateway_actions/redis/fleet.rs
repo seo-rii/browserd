@@ -272,6 +272,13 @@ fn subtract(value: u64) -> Result<u64, GatewayActionCoordinationError> {
 
 impl FleetTransaction<'_> {
     fn index_placement(&mut self, row: &GatewaySessionAdmissionSnapshot) {
+        if let Some(at) = row.reclaimable_since() {
+            self.index(
+                "retired",
+                format!("{at:020}|{}", admission_member(row.request().key())),
+                true,
+            );
+        }
         self.index(
             "cleanup",
             admission_member(row.request().key()),
@@ -410,6 +417,7 @@ impl FleetTransaction<'_> {
             self.dequeue(row, &mut usage, &mut totals)?;
         }
         *row = row.expire(self.now)?;
+        self.index_placement(row);
         self.put(admission_field(row.request().key()), row)?;
         self.put(tenant, &usage)?;
         self.put("totals".into(), &totals)?;
@@ -459,10 +467,28 @@ impl RedisGatewayActionStore {
             tx.read_rows(&keys.iter().map(admission_field).collect::<Vec<_>>(), false)
                 .await?;
             for key in keys {
-                let row: GatewaySessionAdmissionSnapshot =
+                let mut row: GatewaySessionAdmissionSnapshot =
                     required(tx.row(&admission_field(&key))?)?;
                 if row.request().key() != &key {
                     return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+                }
+                if row.retired_at.is_none()
+                    && matches!(
+                        row.state(),
+                        GatewaySessionAdmissionState::Released
+                            | GatewaySessionAdmissionState::Expired
+                    )
+                {
+                    row.retired_at = Some(tx.now);
+                    if let Some(token) = row
+                        .cleanup_proof
+                        .as_ref()
+                        .map(|proof| proof.reservation())
+                        .filter(|token| token.worker_reservation_nonce().is_some())
+                    {
+                        row.pending_cleanup.push(token.clone());
+                    }
+                    tx.put(admission_field(&key), &row)?;
                 }
                 tx.index_placement(&row);
             }
@@ -478,6 +504,53 @@ impl RedisGatewayActionStore {
         })
     }
 
+    async fn reclaim_retired_admissions(&self) -> Result<(), GatewayActionCoordinationError> {
+        fleet_retry!(self, {
+            let mut tx = FleetTransaction::begin(self).await?;
+            let mut totals: FleetTotals = required(tx.row("totals")?)?;
+            let mut changed = false;
+            for member in tx.range("retired", None, 16).await? {
+                let (at, raw) = required(member.split_once('|'))?;
+                let at: u64 = at
+                    .parse()
+                    .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)?;
+                if u128::from(at) + self.config.store.retention().as_millis() > u128::from(tx.now) {
+                    break;
+                }
+                let key = parse_admission_member(raw)?;
+                let row = required(tx.admission(&key).await?)?;
+                if row.reclaimable_since() != Some(at) {
+                    return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+                }
+                let field = tenant_field(key.tenant_id());
+                tx.read_rows(std::slice::from_ref(&field), false).await?;
+                let mut usage: TenantTotals = required(tx.row(&field)?)?;
+                totals.records = subtract(totals.records)?;
+                usage.records = subtract(usage.records)?;
+                tx.put(field, &usage)?;
+                if let Some(place) = row.placement() {
+                    let directory = place.entry().key();
+                    tx.index(
+                        &format!("sessions:{}", directory.tenant_id()),
+                        directory.session_id().to_string(),
+                        false,
+                    );
+                    tx.remove(authority_field(directory));
+                }
+                tx.remove(admission_field(&key));
+                tx.put(format!("retired:{raw}"), &true)?;
+                tx.index("admissions", raw.to_owned(), false);
+                tx.index("retired", member, false);
+                changed = true;
+            }
+            if changed {
+                tx.put("totals".into(), &totals)?;
+                tx.commit().await?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) async fn fleet_enqueue(
         &self,
         request: GatewaySessionAdmissionRequest,
@@ -485,6 +558,7 @@ impl RedisGatewayActionStore {
         request.validate()?;
         let config = self.fleet_config()?;
         config.profile(&request)?;
+        self.reclaim_retired_admissions().await?;
         fleet_retry!(self, {
             let mut tx = FleetTransaction::begin(self).await?;
             if let Some(existing) = tx.admission(request.key()).await? {
@@ -493,6 +567,11 @@ impl RedisGatewayActionStore {
                 } else {
                     Err(GatewayActionCoordinationError::AdmissionConflict)
                 };
+            }
+            let retired = format!("retired:{}", admission_member(request.key()));
+            tx.read_rows(std::slice::from_ref(&retired), false).await?;
+            if tx.row::<bool>(&retired)?.is_some() {
+                return Err(GatewayActionCoordinationError::AdmissionConflict);
             }
             // The row and monotonic Redis clock were read in the same script. An older
             // writer also has a commit-time deadline guard, so it cannot enqueue later.
@@ -1136,6 +1215,9 @@ return expires>now and 0 or 1
         limit: usize,
     ) -> Result<GatewaySessionAdmissionPage, GatewayActionCoordinationError> {
         cursor.validate()?;
+        if cursor.cleanup {
+            self.reclaim_retired_admissions().await?;
+        }
         if !(1..=64).contains(&limit) {
             return Err(GatewayActionCoordinationError::InvalidSessionAdmission);
         }

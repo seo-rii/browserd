@@ -1783,3 +1783,73 @@ async fn released_cleanup_obligation_survives_restart_until_exact_ack() {
         0
     );
 }
+
+#[tokio::test]
+async fn retired_capacity_returns_only_after_retention_without_resurrecting_keys() {
+    let f = Fixture::new(2, 2, vec![]);
+    let tenant = TenantId::new();
+    let mut raw = serde_json::to_value(&f.config).unwrap();
+    raw["limits"]["namespace_records"] = 2.into();
+    raw["limits"]["namespace_queued"] = 2.into();
+    raw["default_tenant_policy"]["retained_operations"] = 2.into();
+    raw["default_tenant_policy"]["queued_operations"] = 2.into();
+    let config: GatewayFleetAdmissionConfig = serde_json::from_value(raw).unwrap();
+    let store = MemoryGatewayActionStore::default()
+        .with_fleet_admission_clock(f.clock.clone())
+        .with_fleet_admission_config(config)
+        .unwrap();
+    let old = f.request(tenant.clone());
+    store.enqueue_session_admission(old.clone()).await.unwrap();
+    store
+        .enqueue_session_admission(f.request(tenant.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .enqueue_session_admission(f.request(tenant.clone()))
+            .await
+            .unwrap_err(),
+        GatewayActionCoordinationError::AdmissionCapacity
+    );
+    f.clock.set(START + 300_001);
+    let expired = store
+        .scan_session_admissions(Default::default(), 2)
+        .await
+        .unwrap();
+    assert!(
+        expired
+            .admissions()
+            .iter()
+            .all(|row| row.state() == GatewaySessionAdmissionState::Expired)
+    );
+    f.clock.set(START + 300_002 + 86_400_000);
+    store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 2)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_session_admission(old.key())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.enqueue_session_admission(old).await.unwrap_err(),
+        GatewayActionCoordinationError::AdmissionConflict
+    );
+    let now = f.clock.current();
+    let fresh = GatewaySessionAdmissionRequest::new(
+        GatewaySessionAdmissionKey::new(tenant, OperationId::new()),
+        PrincipalId::new(),
+        [7; 32],
+        [1; 32],
+        [2; 32],
+        GatewaySessionIsolation::SharedContext,
+        units(1),
+        now,
+        now + chrono::Duration::seconds(30),
+    )
+    .unwrap();
+    store.enqueue_session_admission(fresh).await.unwrap();
+}
