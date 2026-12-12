@@ -883,15 +883,17 @@ impl ActionJournalPool {
         trusted_now_ms: u64,
     ) -> Result<(), JournalError> {
         let _operation = self.operation()?;
+        // Under the operation lock a sealed manifest cannot accept new
+        // actions. Avoid replaying the WAL or rebuilding terminal receipts.
+        let (mut manifest, _) = self.exact_record(scope)?;
+        if manifest.sealed_at.is_some() {
+            return Ok(());
+        }
         self.with_entries(scope, |entries| {
             let accepted = accepted_ids(entries);
             let receipts = receipts_from_entries(scope, entries)?;
             if accepted.len() != receipts.len() {
                 return Err(err("journal still has nonterminal actions"));
-            }
-            let (mut manifest, _) = self.exact_record(scope)?;
-            if manifest.sealed_at.is_some() {
-                return Ok(());
             }
             manifest.sealed_at = Some(trusted_now_ms);
             self.commit_manifest(manifest)
@@ -942,17 +944,15 @@ impl ActionJournalPool {
             if state.poisoned {
                 return Err(err("journal pool admission is closed"));
             }
-            let mut keys = state
+            use std::ops::Bound::{Excluded, Unbounded};
+            let lower = state.cursor.as_ref().map_or(Unbounded, Excluded);
+            state
                 .records
-                .keys()
-                .filter(|key| state.cursor.as_ref().is_none_or(|cursor| *key > cursor))
-                .take(limit)
-                .cloned()
-                .collect::<Vec<_>>();
-            if keys.is_empty() {
-                keys = state.records.keys().take(limit).cloned().collect();
-            }
-            keys
+                .range((lower, Unbounded))
+                .chain(state.records.iter())
+                .take(limit.min(state.records.len()))
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
         };
         let mut removed = 0;
         for session in candidates {

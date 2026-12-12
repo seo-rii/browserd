@@ -103,7 +103,7 @@ pub use target_manager::{
     TargetManagerIngressError,
 };
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -1944,7 +1944,7 @@ enum CreateOperationResult {
 }
 
 struct WorkerState {
-    sessions: HashMap<SessionId, Arc<SessionExecutor>>,
+    sessions: BTreeMap<SessionId, Arc<SessionExecutor>>,
     create_operations: HashMap<OperationId, CreateOperationResult>,
     creating_sessions: usize,
     create_cleanup_failed: bool,
@@ -2071,7 +2071,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             driver,
             sandbox,
             state: Mutex::new(WorkerState {
-                sessions: HashMap::new(),
+                sessions: BTreeMap::new(),
                 create_operations: HashMap::new(),
                 creating_sessions: 0,
                 create_cleanup_failed: false,
