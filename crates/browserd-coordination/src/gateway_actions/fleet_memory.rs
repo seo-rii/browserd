@@ -46,6 +46,7 @@ pub(super) struct FleetMemoryState {
     queue_tenants: BTreeSet<TenantId>,
     workers: BTreeMap<WorkerId, WorkerState>,
     placements: BTreeMap<(TenantId, SessionId), GatewaySessionAdmissionKey>,
+    leases: BTreeSet<GatewaySessionAdmissionKey>,
     expiry: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     counters: Counters,
     queue_sequence: u64,
@@ -307,6 +308,14 @@ impl FleetMemoryState {
             self.queue_tenants.remove(&key.tenant_id);
         } else {
             self.queue_tenants.insert(key.tenant_id.clone());
+        }
+        if matches!(
+            new.state,
+            GatewaySessionAdmissionState::Active | GatewaySessionAdmissionState::Closing
+        ) {
+            self.leases.insert(key.clone());
+        } else {
+            self.leases.remove(key);
         }
         self.counters = namespace;
         self.records.insert(key.clone(), new);
@@ -945,15 +954,28 @@ impl MemoryGatewayActionStore {
         let now = self.fleet_now(&mut state)?;
         let start = cursor
             .after
+            .clone()
             .map(|(tenant, operation)| GatewaySessionAdmissionKey::new(tenant, operation));
         let bound = start.as_ref().map_or(Unbounded, Excluded);
-        let keys: Vec<_> = state
-            .fleet
-            .records
-            .range((bound, Unbounded))
-            .take(limit)
-            .map(|(key, _)| key.clone())
-            .collect();
+        let mut keys: Vec<_> = if cursor.leases {
+            state
+                .fleet
+                .leases
+                .range((bound, Unbounded))
+                .take(limit + 1)
+                .cloned()
+                .collect()
+        } else {
+            state
+                .fleet
+                .records
+                .range((bound, Unbounded))
+                .take(limit + 1)
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        let complete = keys.len() <= limit;
+        keys.truncate(limit);
         let mut admissions = Vec::new();
         for key in &keys {
             state.fleet.expire_one(config, key, now)?;
@@ -971,12 +993,7 @@ impl MemoryGatewayActionStore {
                 admissions.push(row);
             }
         }
-        let complete = keys.len() < limit;
-        let next = if complete {
-            GatewaySessionAdmissionCursor::default()
-        } else {
-            GatewaySessionAdmissionCursor::after(keys.last().ok_or(Error::CorruptState)?)
-        };
+        let next = cursor.advance(if complete { None } else { keys.last() });
         GatewaySessionAdmissionPage::new(admissions, next, complete, keys.len())
     }
     pub(super) fn memory_ack_session_create_projection(

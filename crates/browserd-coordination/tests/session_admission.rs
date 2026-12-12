@@ -1715,3 +1715,25 @@ async fn elapsed_admission_deadline_distinguishes_absent_and_retained_operations
         armed
     );
 }
+
+#[tokio::test]
+async fn lease_scan_ignores_queued_history_and_ends_on_an_exact_page() {
+    let f = Fixture::new(8, 8, vec![]);
+    f.observe().await;
+    let (active, _) = f.active(TenantId::new()).await;
+    for _ in 0..160 {
+        f.store
+            .enqueue_session_admission(f.request(TenantId::new()))
+            .await
+            .unwrap();
+    }
+    let page = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::leases(), 1)
+        .await
+        .unwrap();
+    assert!(page.is_complete());
+    assert_eq!(page.examined(), 1);
+    assert_eq!(page.admissions(), &[active]);
+    assert_eq!(page.next_cursor(), &GatewaySessionAdmissionCursor::leases());
+}

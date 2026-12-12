@@ -121,7 +121,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         self.fleet = Some(Arc::new(GatewayFleet {
             inventory,
             creates,
-            cursor: Mutex::new(GatewaySessionAdmissionCursor::default()),
+            cursor: Mutex::new(GatewaySessionAdmissionCursor::leases()),
             worker_cursor: Mutex::new(0),
             control_cursor: Mutex::new(0),
             running: AtomicBool::new(false),

@@ -299,7 +299,7 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 tokio::select! {biased;()=shutdown.cancelled()=>break,_=ticker.tick()=>{}}
                 let runtime = Arc::clone(&runtime);
-                let pass = tokio::task::spawn_blocking(move || runtime.maintain_fleet_leases(16));
+                let pass = tokio::task::spawn_blocking(move || runtime.maintain_fleet_leases(64));
                 tokio::select! {biased;()=shutdown.cancelled()=>break,result=pass=>{
                     if !matches!(result,Ok(Ok(_))){eprintln!("browser gateway fleet lease maintenance remains pending");}
                 }}

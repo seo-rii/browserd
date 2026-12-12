@@ -1466,16 +1466,29 @@ impl GatewaySessionAdmissionSnapshot {
 }
 getters!(GatewaySessionAdmissionSnapshot; refs {request:GatewaySessionAdmissionRequest} copies {revision:u64,queue_sequence:u64,state:GatewaySessionAdmissionState,pending_create_projection:bool,generation:u64});
 
-validated!(GatewaySessionAdmissionCursor {schema_version:u8,after:Option<(TenantId,OperationId)>});
+validated!(GatewaySessionAdmissionCursor {
+    schema_version:u8,
+    after:Option<(TenantId,OperationId)>,
+    #[serde(default)] leases:bool,
+});
 impl Default for GatewaySessionAdmissionCursor {
     fn default() -> Self {
         Self {
             schema_version: 1,
             after: None,
+            leases: false,
         }
     }
 }
 impl GatewaySessionAdmissionCursor {
+    /// Only active and closing placements consume the lease maintenance budget.
+    #[must_use]
+    pub fn leases() -> Self {
+        Self {
+            leases: true,
+            ..Self::default()
+        }
+    }
     pub fn validate(&self) -> Result<(), Error> {
         if self.schema_version != 1 {
             Err(Error::InvalidSessionAdmission)
@@ -1483,11 +1496,9 @@ impl GatewaySessionAdmissionCursor {
             Ok(())
         }
     }
-    pub(crate) fn after(key: &GatewaySessionAdmissionKey) -> Self {
-        Self {
-            schema_version: 1,
-            after: Some((key.tenant_id.clone(), key.operation_id.clone())),
-        }
+    pub(crate) fn advance(mut self, key: Option<&GatewaySessionAdmissionKey>) -> Self {
+        self.after = key.map(|key| (key.tenant_id.clone(), key.operation_id.clone()));
+        self
     }
 }
 validated!(GatewaySessionAdmissionPage {admissions:Vec<GatewaySessionAdmissionSnapshot>,next_cursor:GatewaySessionAdmissionCursor,complete:bool,examined:usize});

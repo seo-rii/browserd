@@ -1072,7 +1072,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let mut cursor = fleet.cursor.lock().map_err(|_| unavailable())?;
         let page = self
             .actions
-            .scan_session_admissions(cursor.clone(), limit.min(16))
+            .scan_session_admissions(cursor.clone(), limit)
             .map_err(action_coordination_api_error)?;
         let mut report = GatewayFleetPass {
             admissions_examined: page.examined(),
@@ -1119,11 +1119,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 }
             }
         }
-        *cursor = if page.is_complete() {
-            GatewaySessionAdmissionCursor::default()
-        } else {
-            page.next_cursor().clone()
-        };
+        *cursor = page.next_cursor().clone();
         Ok(report)
     }
 

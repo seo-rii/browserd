@@ -114,7 +114,11 @@ return 'ok'
 "#).key(marker).key(state).arg(digest).arg(config_raw).arg(totals).invoke_async(&mut connection).await
         }).await?;
         match response.as_str() {
-            "ok" => Ok(()),
+            "ok" => {
+                // Upgrade existing namespaces in restartable, revision-checked pages.
+                while !self.backfill_placement_indexes().await? {}
+                Ok(())
+            }
             "conflict" => Err(GatewayActionCoordinationError::AdmissionConflict),
             _ => Err(GatewayActionCoordinationError::InvalidRedisResponse),
         }
@@ -267,6 +271,26 @@ fn subtract(value: u64) -> Result<u64, GatewayActionCoordinationError> {
 }
 
 impl FleetTransaction<'_> {
+    fn index_placement(&mut self, row: &GatewaySessionAdmissionSnapshot) {
+        let Some(place) = row.placement() else {
+            return;
+        };
+        let key = place.entry().key();
+        self.index(
+            "leases",
+            admission_member(row.request().key()),
+            matches!(
+                row.state(),
+                GatewaySessionAdmissionState::Active | GatewaySessionAdmissionState::Closing
+            ),
+        );
+        self.index(
+            &format!("sessions:{}", key.tenant_id()),
+            key.session_id().to_string(),
+            true,
+        );
+    }
+
     async fn admission(
         &mut self,
         key: &GatewaySessionAdmissionKey,
@@ -413,6 +437,42 @@ impl FleetTransaction<'_> {
 }
 
 impl RedisGatewayActionStore {
+    async fn backfill_placement_indexes(&self) -> Result<bool, GatewayActionCoordinationError> {
+        fleet_retry!(self, {
+            let mut tx = FleetTransaction::begin(self).await?;
+            let field = "placement-index-v1";
+            tx.read_rows(&[field.to_owned()], false).await?;
+            let after: Option<String> = tx.row(field)?;
+            if after.as_deref() == Some("") {
+                return Ok(true);
+            }
+            let members = tx.range("admissions", after.as_deref(), 64).await?;
+            let keys = members
+                .iter()
+                .map(|member| parse_admission_member(member))
+                .collect::<Result<Vec<_>, _>>()?;
+            tx.read_rows(&keys.iter().map(admission_field).collect::<Vec<_>>(), false)
+                .await?;
+            for key in keys {
+                let row: GatewaySessionAdmissionSnapshot =
+                    required(tx.row(&admission_field(&key))?)?;
+                if row.request().key() != &key {
+                    return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+                }
+                tx.index_placement(&row);
+            }
+            let completed = members.len() < 64;
+            let marker = if completed {
+                String::new()
+            } else {
+                required(members.last().cloned())?
+            };
+            tx.put(field.to_owned(), &marker)?;
+            tx.commit().await?;
+            Ok(completed)
+        })
+    }
+
     pub(super) async fn fleet_enqueue(
         &self,
         request: GatewaySessionAdmissionRequest,
@@ -848,6 +908,7 @@ impl RedisGatewayActionStore {
             )?;
             tx.put("totals".into(), &totals)?;
             tx.put(admission_field(next.request().key()), &next)?;
+            tx.index_placement(&next);
             tx.index("projection", admission_member(next.request().key()), true);
             tx.deadline = Some(authority.expires_at_millis());
             tx.commit().await?;
@@ -1040,6 +1101,7 @@ return expires>now and 0 or 1
                 )?;
             }
             row.validate()?;
+            tx.index_placement(&row);
             tx.put("totals".into(), &totals)?;
             tx.put(field, &tenant)?;
             tx.put(admission_field(row.request().key()), &row)?;
@@ -1062,8 +1124,14 @@ return expires>now and 0 or 1
                 .after
                 .as_ref()
                 .map(|(tenant, op)| format!("{tenant}|{op}"));
-            let members = tx.range("admissions", after.as_deref(), limit).await?;
-            let complete = members.len() < limit;
+            let index = if cursor.leases {
+                "leases"
+            } else {
+                "admissions"
+            };
+            let mut members = tx.range(index, after.as_deref(), limit + 1).await?;
+            let complete = members.len() <= limit;
+            members.truncate(limit);
             let examined = members.len();
             let keys = members
                 .iter()
@@ -1093,11 +1161,9 @@ return expires>now and 0 or 1
                     rows.push(row);
                 }
             }
-            let next = if complete {
-                GatewaySessionAdmissionCursor::default()
-            } else {
-                GatewaySessionAdmissionCursor::after(required(keys.last())?)
-            };
+            let next = cursor
+                .clone()
+                .advance(if complete { None } else { keys.last() });
             if expired {
                 tx.commit().await?;
             }
