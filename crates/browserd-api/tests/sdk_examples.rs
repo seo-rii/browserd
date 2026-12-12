@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 //! Parse the documented object literals after substituting live-session values.
 use browserd_api::ActionSubmitRequest;
 use browserd_core::{ArtifactId, PageId};

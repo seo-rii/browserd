@@ -38,7 +38,8 @@ export interface ApiEnvelope<T> { data: T; trace_id: string }
 export type Isolation = "shared_context" | "tenant_dedicated_shard" | "dedicated_process" | "dedicated_worker";
 export type SessionState = "creating" | "ready" | "closing" | "closed" | "failed";
 export type SessionBackend = "chromium" | "kitesurf";
-export type SessionCreateBody = JsonObject & { backend?: SessionBackend; requires_file_transfer?: boolean };
+export type SessionFeature = "navigate" | "screenshot" | "multiple_pages" | "file_transfer" | "fill_secret" | "checkpoint" | "viewer";
+export type SessionCreateBody = JsonObject & { backend?: SessionBackend; requires_file_transfer?: boolean; required_features?: SessionFeature[] };
 export interface SessionResource extends JsonObject { id: string; backend?: SessionBackend; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
 export interface SessionListPage extends JsonObject { sessions: SessionResource[]; next_page_token: string | null; trace_id?: string }
 export interface PageResource extends JsonObject { id: string; session_id: string; active: boolean; target_incarnation: number; document_epoch: number; url_revision: number; trace_id?: string }

@@ -1320,3 +1320,60 @@ fn file_transfer_requirement_pins_chromium_and_survives_a_router_restart()
     assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn workflow_features_match_the_catalog_and_survive_replay() -> Result<(), Box<dyn Error>> {
+    use browserd_api::SessionFeature;
+    use browserd_core::SessionBackend::{Chromium, Kitesurf};
+    let catalog: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/backend-capabilities.v1.json"))?;
+    assert_eq!(catalog["version"], 1);
+    let database = MemoryCoordinationDatabase::default();
+    let runtime = Arc::new(RecordingRuntime::new());
+    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
+    let submit = |body: SessionCreateRequest, key: &str| {
+        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
+        router
+            .execute(&principal, create_request(body, key.to_owned()))
+            .map(create_response)
+    };
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.locale = "ko-KR".into();
+    for feature in catalog["backends"]["chromium"]
+        .as_array()
+        .expect("catalog or admission")
+    {
+        let required: SessionFeature = serde_json::from_value(feature.clone())?;
+        body.required_features = [required].into_iter().collect();
+        let kitesurf = catalog["backends"]["kitesurf"]
+            .as_array()
+            .expect("catalog or admission")
+            .contains(feature);
+        let expected = if kitesurf { Kitesurf } else { Chromium };
+        let key = Uuid::new_v4().to_string();
+        let first = submit(body.clone(), &key)?;
+        assert_eq!(first.session().expect("session").backend, expected);
+        let saved = actor(database.clone())
+            .get(principal.tenant_id(), first.id())?
+            .expect("catalog or admission");
+        let recovered = SessionCreateRequest::from_admitted_intent(saved.intent())?;
+        assert_eq!(recovered.required_features, body.required_features);
+        assert_eq!(submit(body.clone(), &key)?.id(), first.id());
+        let mut changed = body.clone();
+        changed.required_features.clear();
+        assert_eq!(
+            submit(changed, &key).expect_err("identity conflict").code(),
+            browserd_core::ErrorCode::IdempotencyConflict
+        );
+        if !kitesurf {
+            let mut explicit = body.clone();
+            explicit.backend = Some(Kitesurf);
+            let rejected = submit(explicit, &Uuid::new_v4().to_string())?;
+            assert_eq!(
+                rejected.failure().expect("catalog or admission").code,
+                "invalid_request"
+            );
+        }
+    }
+    Ok(())
+}

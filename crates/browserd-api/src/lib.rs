@@ -16,7 +16,7 @@ pub use browserd_features::{
     CaptureDelivery, PdfOptions, ScrapeOptions, ScreenshotClip, ScreenshotFormat, ScreenshotOptions,
 };
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -173,6 +173,35 @@ impl From<IsolationRequest> for IsolationProfile {
     }
 }
 
+/// Admission-time workflow requirements listed in docs/backend-capabilities.v1.json.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionFeature {
+    Navigate,
+    Screenshot,
+    MultiplePages,
+    FileTransfer,
+    FillSecret,
+    Checkpoint,
+    Viewer,
+}
+
+impl SessionFeature {
+    #[must_use]
+    pub const fn supported_by(self, backend: browserd_core::SessionBackend) -> bool {
+        match self {
+            Self::Navigate | Self::Screenshot => true,
+            Self::MultiplePages
+            | Self::FileTransfer
+            | Self::FillSecret
+            | Self::Checkpoint
+            | Self::Viewer => {
+                matches!(backend, browserd_core::SessionBackend::Chromium)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateRequest {
@@ -186,6 +215,8 @@ pub struct SessionCreateRequest {
     /// The workflow needs browser file inputs or browser-initiated downloads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_file_transfer: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_features: BTreeSet<SessionFeature>,
     pub workload_class_hint: String,
     pub viewport: ViewportRequest,
     pub locale: String,
@@ -291,7 +322,11 @@ impl SessionCreateRequest {
         }
         .supported()
             && self.isolation != IsolationRequest::DedicatedWorker
-            && !self.requires_file_transfer;
+            && !self.requires_file_transfer
+            && self
+                .required_features
+                .iter()
+                .all(|feature| feature.supported_by(Kitesurf));
         match self.backend {
             Some(Kitesurf) if !supports_options => None,
             Some(backend) => Some(backend),
@@ -312,6 +347,11 @@ impl SessionCreateRequest {
                 )
             })?;
         }
+        if let Some(features) = intent.policy_context().get("required_features") {
+            body.required_features = serde_json::from_value(features.clone()).map_err(|_| {
+                ApiError::new(ErrorCode::Internal, "invalid stored session requirements")
+            })?;
+        }
         // Records written before backend selection always refer to Chromium. A stored explicit
         // selection requires a matching admission result, including after a gateway restart.
         let selected_backend: browserd_core::SessionBackend =
@@ -319,7 +359,10 @@ impl SessionCreateRequest {
                 Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
                     ApiError::new(ErrorCode::Internal, "invalid stored session backend")
                 })?,
-                None if body.backend.is_none() && !body.requires_file_transfer => {
+                None if body.backend.is_none()
+                    && !body.requires_file_transfer
+                    && body.required_features.is_empty() =>
+                {
                     browserd_core::SessionBackend::Chromium
                 }
                 None => {
@@ -332,6 +375,10 @@ impl SessionCreateRequest {
         if body
             .backend
             .is_some_and(|requested| requested != selected_backend)
+            || body
+                .required_features
+                .iter()
+                .any(|feature| !feature.supported_by(selected_backend))
             || (body.requires_file_transfer
                 && selected_backend != browserd_core::SessionBackend::Chromium)
         {
@@ -2813,13 +2860,15 @@ where
         } else {
             serde_json::json!({"backend_admitted": false})
         };
-        // The hash above binds the client's full request. Store this admission-only field
-        // alongside the election so older readers can still deserialize the dispatch body.
-        if let Some(requirement) = request_json
-            .as_object_mut()
-            .and_then(|fields| fields.remove("requires_file_transfer"))
-        {
-            policy_context["requires_file_transfer"] = requirement;
+        // Bind admission requirements to the request hash but keep the dispatch body
+        // readable by older gateways. Replays use the persisted election.
+        for field in ["requires_file_transfer", "required_features"] {
+            if let Some(requirement) = request_json
+                .as_object_mut()
+                .and_then(|fields| fields.remove(field))
+            {
+                policy_context[field] = requirement;
+            }
         }
         let intent = RecoverableCreateIntent::new(
             &operation_id,

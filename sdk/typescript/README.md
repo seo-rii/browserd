@@ -154,3 +154,12 @@ idempotency key, keep the request body unchanged. [Session backend selection](..
 ## Webhook management
 
 Use `getWebhookEndpoint`, `putWebhookEndpoint`, `resumeWebhookEndpoint` and `deleteWebhookEndpoint` to manage the tenant webhook. Supply `expected_revision` when replacing, resuming or deleting an endpoint. Each mutation generates an idempotency key unless you pass one. Reuse the original key and body when recovering an uncertain write. Only PUT returns `signing_secret`. Store it privately and keep it out of logs.
+
+## Session requirements
+
+Include `"required_features": ["viewer", "checkpoint"]` in the session creation
+body to require an engine that supports both features. An explicit incompatible
+`backend` fails admission. The [versioned capability list](../../docs/backend-capabilities.v1.json)
+describes engine support for workflow requirements. Local installation, policy,
+access grants and individual action options can impose additional limits.
+Retries must retain the same requirements and idempotency key.
