@@ -2312,10 +2312,7 @@ impl<C> GatewayWorkerRuntime<C>
 where
     C: GatewayWorkerClient,
 {
-    fn active_approval_routes(
-        &self,
-        tenant_id: &TenantId,
-    ) -> Result<Vec<GatewaySessionRecord>, ApiError> {
+    fn active_approval_sessions(&self, tenant_id: &TenantId) -> Result<Vec<SessionId>, ApiError> {
         if self.durable_sessions && self.fleet.is_none() {
             let mut query = browserd_api::SessionListQuery::default();
             let mut routes = Vec::new();
@@ -2334,7 +2331,7 @@ where
                             "specify a session for this approval list",
                         ));
                     }
-                    routes.push(self.session_record(tenant_id, &item.id)?);
+                    routes.push(item.id.clone());
                 }
                 let Some(next) = page.next_page_token() else {
                     return Ok(routes);
@@ -2372,9 +2369,7 @@ where
                             "specify a session for this approval list",
                         ));
                     }
-                    routes.push(
-                        self.session_record(tenant_id, placement.entry().key().session_id())?,
-                    );
+                    routes.push(placement.entry().key().session_id().clone());
                 }
                 if page.is_complete() {
                     return Ok(routes);
@@ -2403,7 +2398,7 @@ where
                         "approval route scan exceeded the gateway bound",
                     ));
                 }
-                routes.push(record.clone());
+                routes.push(record.resource.id.clone());
             }
         }
         Ok(routes)
@@ -2486,13 +2481,22 @@ where
             .map_err(|_| ApiError::new(ErrorCode::WorkerUnavailable, "approval route unavailable"))?
             .flatten();
         let routes = if let Some(session) = hint {
-            vec![self.session_record(tenant_id, &session)?]
+            vec![session]
         } else {
-            self.active_approval_routes(tenant_id)?
+            self.active_approval_sessions(tenant_id)?
         };
         let mut unavailable = None;
         let mut found = None;
-        for route in routes {
+        for session in routes {
+            // Hydration can contact a worker on a cache miss. Keep searching if
+            // another session is offline while the approval index catches up.
+            let route = match self.session_record(tenant_id, &session) {
+                Ok(route) => route,
+                Err(error) => {
+                    unavailable = Some(error);
+                    continue;
+                }
+            };
             let response = match self.request_worker(WorkerRpcRequest::GetApproval {
                 fence: route.fence.clone(),
                 approval_id: approval_id.clone(),
@@ -2560,14 +2564,15 @@ where
     ) -> Result<ApiResponse, ApiError> {
         query.validate()?;
         let routes = if let Some(session_id) = &query.session_id {
-            vec![self.session_record(principal.tenant_id(), session_id)?]
+            vec![session_id.clone()]
         } else {
-            self.active_approval_routes(principal.tenant_id())?
+            self.active_approval_sessions(principal.tenant_id())?
         };
         let mut seen = HashSet::new();
         let catalog = ApprovalCatalog::default();
         let mut receipt_count = 0_usize;
-        for route in routes {
+        for session in routes {
+            let route = self.session_record(principal.tenant_id(), &session)?;
             let receipts = match self
                 .request_worker(WorkerRpcRequest::ListApprovals {
                     fence: route.fence.clone(),
