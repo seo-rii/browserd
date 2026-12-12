@@ -1176,3 +1176,35 @@ fn cancelling_download_open_releases_the_worker_stream() {
         assert_eq!(closed, stream_id);
     });
 }
+
+#[test]
+fn download_must_return_to_the_issuing_gateway_even_on_the_same_worker() {
+    let f = Fixture::new();
+    let peer = GatewayWorkerRuntime::new(
+        f.client.clone(),
+        GatewayWorkerPlacement::new(f.scope.worker_id.clone(), 5, 99, 99).unwrap(),
+    )
+    .unwrap();
+    let id = f.artifacts[0].0.key().artifact_id();
+    let token = f.download_token(id);
+    f.runtime.block_on(async {
+        assert!(
+            peer.consume(&f.principal, &f.scope.session_id, id, &token)
+                .await
+                .is_err()
+        );
+        let mut body = f
+            .gateway
+            .consume(&f.principal, &f.scope.session_id, id, &token)
+            .await
+            .unwrap();
+        while body.stream.next_chunk().await.unwrap().is_some() {}
+        assert!(
+            f.gateway
+                .consume(&f.principal, &f.scope.session_id, id, &token)
+                .await
+                .is_err()
+        );
+    });
+    f.assert_browser_unused();
+}

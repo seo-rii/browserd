@@ -519,6 +519,16 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(sum(command.argv.count(target) for command in package_commands), 1)
         self.assertNotIn("--workspace", commands)
 
+    def test_fast_covers_host_workloads_and_deployment_tests(self):
+        root = SCRIPT.parents[1]
+        plan = {command.name: command.argv for command in validation.build_plan("fast", root)}
+        host_tests = sorted(str(path.relative_to(root)) for path in root.glob("services/kitesurf-host/test/*.test.mjs"))
+        self.assertTrue(host_tests)
+        self.assertEqual(plan["kitesurf-host-tests"], ("node", "--test", *host_tests))
+        for name, path in (("deployment-tests", "deploy/tests"), ("kitesurf-tools-tests", "scripts/kitesurf")):
+            self.assertEqual(plan[name][1:], ("-m", "unittest", "discover", "-s", path))
+            self.assertTrue(list((root / path).glob("test*.py")))
+
     def test_fast_includes_viewer_and_kernel_owns_ignored_namespace_probe(self):
         root = SCRIPT.parent.parent
         fast = {command.name for command in validation.build_plan("fast", root)}

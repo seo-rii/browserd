@@ -5,7 +5,8 @@ No services are started or installed. --build runs locked offline Cargo and SDK 
 otherwise supply --binary-dir and --python-wheel. Supplied binaries are explicitly
 unqualified. --dev-dirty permits review bundles, never a deployment-qualified release.
 --require-qualified refuses to package unless all five current clean-source gate reports
-match the Chromium artifact and kernel/machine, and binaries were built by this invocation.
+match the Chromium artifact and kernel/machine, the Kitesurf bundle has a passing smoke
+report and binaries were built by this invocation.
 Host PostgreSQL, Redis, bubblewrap, system libraries, seccomp filter and a delegated cgroup
 remain operator-provided prerequisites; the archive never claims to provision them.
 """
@@ -167,6 +168,16 @@ def kitesurf_entries(root: Path, pin: dict) -> dict:
     return entries
 
 
+KITESURF_CASE = "dedicated_kitesurf_session_navigates_reads_and_reaps"
+KITESURF_CHECKS = ("create", "navigate", "snapshot", "input", "screenshot", "close")
+
+
+def kitesurf_digest(entries: dict) -> str:
+    inventory = [(name, mode, hashlib.sha256(data).hexdigest())
+                 for name, (data, mode) in sorted(entries.items())]
+    return hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()
+
+
 def public_gate_report(report: dict) -> dict:
     if not isinstance(report, dict) or not isinstance(report.get("commands", []), list):
         raise PackageError("gate report has an invalid structure")
@@ -176,12 +187,12 @@ def public_gate_report(report: dict) -> dict:
     ) if key in report}
     public["commands"] = [{key: command[key] for key in ("name", "exit_code", "duration_seconds") if key in command}
                           for command in report.get("commands", [])]
-    public["probes"] = [name for name in (*validation.KERNEL_PROBES, *validation.SOAK_PROBES)
+    public["probes"] = [name for name in (*validation.KERNEL_PROBES, *validation.SOAK_PROBES, *KITESURF_CHECKS)
                         if name in report.get("probes", [])]
     return public
 
 
-def qualification(reports: list[dict], source: dict, artifact_digest: str, built_here: bool) -> dict:
+def qualification(reports: list[dict], source: dict, artifact_digest: str, built_here: bool, kitesurf_sha256: str) -> dict:
     reasons = []
     if source.get("dirty"):
         reasons.append("source is dirty")
@@ -190,11 +201,11 @@ def qualification(reports: list[dict], source: dict, artifact_digest: str, built
     by_tier = {}
     for report in reports:
         tier = report.get("tier")
-        if tier not in TIERS or tier in by_tier:
+        if (tier not in TIERS and tier != "kitesurf") or tier in by_tier:
             reasons.append("gate reports contain an unknown or duplicate tier")
             continue
         by_tier[tier] = report
-    for tier in TIERS:
+    for tier in (*TIERS, "kitesurf"):
         report = by_tier.get(tier, {})
         if (report.get("status") != "passed" or not report.get("commands")
                 or any(command.get("exit_code") != 0 for command in report.get("commands", []))
@@ -215,7 +226,14 @@ def qualification(reports: list[dict], source: dict, artifact_digest: str, built
     if (not kernel.get("kernel_release") or not kernel.get("machine")
             or any(kernel.get(key) != soak.get(key) for key in ("kernel_release", "machine"))):
         reasons.append("kernel and soak must qualify the same kernel release and machine")
+    smoke = by_tier.get("kitesurf", {})
+    if (smoke.get("manifest_sha256") != kitesurf_sha256
+            or not set(KITESURF_CHECKS).issubset(smoke.get("probes", ()))
+            or [item.get("name") for item in smoke.get("commands", [])] != [KITESURF_CASE]
+            or any(smoke.get(key) != kernel.get(key) for key in ("kernel_release", "machine"))):
+        reasons.append("missing Kitesurf smoke evidence for this bundle and target")
     return {"qualified": not reasons, "reasons": reasons,
+            "kitesurf_sha256": kitesurf_sha256,
             "kernel_release": kernel.get("kernel_release"), "machine": kernel.get("machine"),
             "scope": "single-host, one worker, dedicated_process; qualification is specific to this kernel/artifact"}
 
@@ -378,13 +396,14 @@ def main(argv: list[str] | None = None) -> int:
         artifact_digest = validation.verify_artifact(args.chromium_artifact_root)
         kitesurf_pin = json.loads(read_input(ROOT / "scripts/kitesurf/runtime.json"))
         kitesurf = kitesurf_entries(args.kitesurf_runtime, kitesurf_pin)
+        bundle_digest = kitesurf_digest(kitesurf)
         reports = []
         for path in args.gate_report:
             raw = read_input(path)
             report = public_gate_report(json.loads(raw))
             report["original_report_sha256"] = hashlib.sha256(raw).hexdigest()
             reports.append(report)
-        preflight = qualification(reports, source, artifact_digest, args.build)
+        preflight = qualification(reports, source, artifact_digest, args.build, bundle_digest)
         if args.require_qualified and (args.dev_dirty or not preflight["qualified"]):
             raise PackageError("deployment qualification is incomplete before build: " + "; ".join(preflight["reasons"] or ["development mode is unqualified"]))
         with tempfile.TemporaryDirectory(prefix="browserd-release-inputs-") as temporary:
@@ -411,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise PackageError("--python-wheel is required with supplied binaries")
             entries, artifact_digest = collect_payload(binary_dir, wheel, args.chromium_artifact_root, epoch)
             entries.update(kitesurf)
-            state = qualification(reports, source, artifact_digest, args.build)
+            state = qualification(reports, source, artifact_digest, args.build, bundle_digest)
             if args.dev_dirty:
                 state["qualified"] = False
                 state["reasons"].append("--dev-dirty explicitly requests an unqualified review bundle")

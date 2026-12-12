@@ -234,6 +234,9 @@ def build_plan(tier: str, root: Path) -> list[Command]:
             Command("typescript-check", ("npm", "run", "typecheck"), root / "sdk/typescript"),
             Command("typescript-test", ("npm", "test"), root / "sdk/typescript"),
             Command("typescript-build", ("npm", "run", "build"), root / "sdk/typescript"),
+            Command("kitesurf-host-tests", ("node", "--test", *sorted(str(path.relative_to(root)) for path in (root / "services/kitesurf-host/test").glob("*.test.mjs"))), root),
+            Command("kitesurf-tools-tests", (sys.executable, "-m", "unittest", "discover", "-s", "scripts/kitesurf"), root),
+            Command("deployment-tests", (sys.executable, "-m", "unittest", "discover", "-s", "deploy/tests"), root),
             Command("viewer-test", ("npm", "test"), root / "viewer-web"),
             Command("viewer-check", ("npm", "run", "check"), root / "viewer-web"),
         ])

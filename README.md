@@ -553,10 +553,28 @@ runtime assets outside the prohibited home paths, plus an approved seccomp input
 
 ## Initial release scope and packaging
 
-The initial distribution runs on one Linux host with one worker and
-`dedicated_process` sessions. Fleet scheduling and multi-worker routing remain
-future work; the broader architecture in SPEC does not imply those capabilities
-are present in this release.
+The packaged deployment targets one Linux host with one worker and
+`dedicated_process` sessions. Use the following limits when interpreting a
+release manifest.
+
+| Mode | Implementation and deployment | Evidence needed |
+| --- | --- | --- |
+| Dedicated Kitesurf | Default engine on the single host | Bundle-specific smoke fixture |
+| Dedicated Chromium | Available for explicit engine selection | Pinned artifact, kernel and soak reports |
+| Shared Chromium contexts | Opt-in experimental pool | Local fixtures only |
+| Multiple workers | Opt-in fleet inventory, routing and leases | Requires separate deployment qualification |
+| Multiple gateways | Requires affinity for ephemeral grants | Test routing, failover and fresh issuance in the target topology |
+
+### Gateway affinity and replacement
+
+Route download-token issuance and consumption to the same gateway process.
+Keep viewer-ticket issuance, cookie exchange and WebSocket upgrade on that
+process too. Use a routing cookie or an equivalent load-balancer rule established
+before issuance. A matching worker, shared Redis and shared PostgreSQL do not
+transfer a one-time grant. When a gateway restarts or loses affinity, obtain a
+fresh grant through the authenticated issuance route. A failed attempt on a
+different gateway leaves the original grant usable at its issuer until expiry
+or consumption. Never replay a consumed grant.
 
 `scripts/package_release.py` produces a deterministic gzip/tar archive containing
 the service binaries and offline action migration tool, built TypeScript SDK, Python wheel, viewer assets, deployment
@@ -569,9 +587,21 @@ archive, as do Python bytecode caches. Packaging refuses any other `deploy/` fil
 until it is classified. A deployment-qualified package requires
 clean committed source, a build performed by the packager and passed reports for
 all five tiers. Kernel and soak reports must match the bundled Chromium artifact
-and the same target kernel and machine.
+and the same target kernel and machine. A separate smoke report must match the
+Kitesurf bundle, kernel, machine and clean revision. It covers dedicated session
+creation, navigation, a snapshot, input, a clipped PNG and process cleanup.
+
+Run the smoke fixture against an isolated native broker and controlled origin
+before packaging. Supply the worker ID, test epoch, policy digest, broker address,
+token file and test URL/title used by `run_dedicated_kitesurf_session` in
+`bins/browser-worker/tests/production_shard_factory.rs`. Keep the runtime and
+evidence outside the checkout. The runner sets the executable and configuration
+from the bundle, checks its identity on both sides of the test and refuses to
+overwrite evidence. Repeat the smoke run after replacing any bundled asset.
 
 ```sh
+python3 scripts/qualify_kitesurf.py --runtime /build/kitesurf-runtime \
+  --output /evidence/kitesurf.json
 python3 scripts/package_release.py --build \
   --chromium-artifact-root /approved/chromium \
   --kitesurf-runtime /build/kitesurf-runtime \
@@ -579,6 +609,7 @@ python3 scripts/package_release.py --build \
   --gate-report /evidence/adapter/report.json \
   --gate-report /evidence/process/report.json \
   --gate-report /evidence/kernel/report.json \
+  --gate-report /evidence/kitesurf.json \
   --gate-report /evidence/soak/report.json \
   --require-qualified --output /releases/browserd.tar.gz
 ```
@@ -641,6 +672,23 @@ viewer hosting and an existing delegated cgroup v2 subtree are prerequisites.
 6. Roll back only after checking schema compatibility and completing shutdown.
    Restore the prior immutable release/configuration, recompute epochs and qualify
    the kernel/artifact combination again. Archive creation performs no deployment.
+
+### Retaining gateway access during a worker outage
+
+The standard gateway unit stops with its worker. Sites needing access during
+an outage can install only `deploy/systemd/browser-gateway-independent.service`
+as their gateway unit. It starts after the worker, allows an already running
+gateway to survive a worker stop and retains the manual epoch restart policy.
+The worker must answer the initial metadata probe. A cold start without a
+worker still fails. Both gateway units use the same listener and conflict.
+
+While the worker is offline, remove the gateway from browser traffic. Use a
+separate operator route for liveness and authenticated durable event reads
+while PostgreSQL is available. Readiness follows the dependency probes with
+hysteresis. Live actions, downloads and viewer connections need a responding
+worker. Keep outstanding obligations for recovery. Before changing epochs,
+stop this gateway too and follow steps 3 through 5 above. Verify readiness and
+pending recovery before restoring browser traffic.
 
 ## HTTP action waiting
 
