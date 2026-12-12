@@ -826,6 +826,7 @@ fn terminal_reserve_frame_bytes(
         TerminalDetail::FailedKnown(KnownFailureReason::ApprovalTimedOut),
         TerminalDetail::FailedKnown(KnownFailureReason::ExecutionTimedOut),
         TerminalDetail::FailedKnown(KnownFailureReason::SnapshotTooLarge),
+        TerminalDetail::FailedKnown(KnownFailureReason::ResultTooLarge),
         TerminalDetail::FailedKnown(KnownFailureReason::DocumentChanged),
         TerminalDetail::CancelledBeforeDispatch,
         TerminalDetail::CancelledConfirmed,

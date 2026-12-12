@@ -103,7 +103,7 @@ pub use target_manager::{
     TargetManagerIngressError,
 };
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -568,6 +568,14 @@ pub trait BrowserDriver: Send + Sync + 'static {
     }
     fn supports_requested_isolation(&self, requested: WorkerIsolationProfile) -> bool {
         requested.satisfied_by(self.effective_isolation())
+    }
+    /// A failed independent engine lease has already fenced new calls.
+    fn context_retirement_requested(&self, _id: &SessionId, _fence: &OwnershipFence) -> bool {
+        false
+    }
+    /// A positively observed pending receipt keeps capacity charged until close succeeds.
+    fn context_reclamation_pending(&self, _id: &SessionId, _fence: &OwnershipFence) -> bool {
+        false
     }
     fn shard_managed_contexts(&self) -> bool {
         false
@@ -1936,7 +1944,7 @@ enum CreateOperationResult {
 }
 
 struct WorkerState {
-    sessions: HashMap<SessionId, Arc<SessionExecutor>>,
+    sessions: BTreeMap<SessionId, Arc<SessionExecutor>>,
     create_operations: HashMap<OperationId, CreateOperationResult>,
     creating_sessions: usize,
     create_cleanup_failed: bool,
@@ -2063,7 +2071,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             driver,
             sandbox,
             state: Mutex::new(WorkerState {
-                sessions: HashMap::new(),
+                sessions: BTreeMap::new(),
                 create_operations: HashMap::new(),
                 creating_sessions: 0,
                 create_cleanup_failed: false,
@@ -2973,6 +2981,16 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         fence: &OwnershipFence,
         now: SessionTime,
     ) -> Result<SessionSnapshot, WorkerError> {
+        self.close_session_with_time(peer, session_id, fence, |_| now)
+    }
+
+    fn close_session_with_time(
+        &self,
+        peer: &AuthenticatedPeer,
+        session_id: &SessionId,
+        fence: &OwnershipFence,
+        close_time: impl FnOnce(&SessionMachine) -> SessionTime,
+    ) -> Result<SessionSnapshot, WorkerError> {
         self.authorize(peer)?;
         let executor = self.session(session_id)?;
         {
@@ -3002,6 +3020,9 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                 phase => break (session, phase),
             }
         };
+        // A maintenance timestamp can predate work observed while waiting for
+        // cleanup ownership. Resolve it under the final state lock.
+        let now = close_time(&session.machine);
         let stopped_dispatch_terminalization =
             if approved_dispatch_phase == APPROVED_DISPATCH_STOPPED {
                 terminalize_stopped_approved_dispatch(
@@ -3045,8 +3066,8 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         if cleanup_result.is_ok() {
             session.occupies_capacity = false;
         }
-        cleanup_result.map_err(|_| WorkerError::CleanupFailed)?;
         terminalization?;
+        cleanup_result.map_err(|_| WorkerError::CleanupFailed)?;
         let snapshot = session.machine.snapshot();
         drop(session);
         let _ = self.seal_idle_action_journal(&executor);
@@ -4530,6 +4551,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         if let ActionExecutionResult::FailedKnown(reason) = &outcome {
             known_failure_reason = match reason.as_str() {
                 "snapshot_too_large" => Some(KnownFailureReason::SnapshotTooLarge),
+                "result_too_large" => Some(KnownFailureReason::ResultTooLarge),
                 "document_changed" => Some(KnownFailureReason::DocumentChanged),
                 _ => known_failure_reason,
             };
@@ -5660,6 +5682,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         if worker.stopped {
             return Err(WorkerError::Stopped);
         }
+        let mut retire = Vec::new();
         for executor in worker.sessions.values() {
             let mut session = executor
                 .state
@@ -5668,6 +5691,13 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             let fence = session.machine.snapshot().owner_fence;
             if session.machine.lifecycle() == SessionLifecycle::Ready {
                 let renewal_now = now.max(session.machine.last_observed_at());
+                if self
+                    .driver
+                    .context_retirement_requested(session.machine.session_id(), &fence)
+                {
+                    retire.push((session.machine.session_id().clone(), fence, renewal_now));
+                    continue;
+                }
                 match session.machine.renew_lease(&fence, renewal_now) {
                     Ok(_) | Err(SessionError::SessionDeadlineElapsed { .. }) => {}
                     Err(error) => return Err(map_session_error(error)),
@@ -5675,7 +5705,32 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             }
         }
         refresh_heartbeat_deadline(&mut worker)?;
+        drop(worker);
+        // Renew every healthy session before waiting for any independent cleanup.
+        for (id, fence, observed) in retire {
+            self.maintain_retirement(peer, &id, &fence, observed)?;
+        }
         Ok(())
+    }
+
+    fn maintain_retirement(
+        &self,
+        peer: &AuthenticatedPeer,
+        id: &SessionId,
+        fence: &OwnershipFence,
+        now: SessionTime,
+    ) -> Result<bool, WorkerError> {
+        match self.close_session_with_time(peer, id, fence, |machine| {
+            now.max(machine.last_observed_at())
+        }) {
+            Ok(_) => Ok(true),
+            Err(WorkerError::CleanupFailed)
+                if self.driver.context_reclamation_pending(id, fence) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn expire_due(
@@ -5699,6 +5754,17 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                     .state
                     .lock()
                     .map_err(|_| WorkerError::StateUnavailable)?;
+                if session.machine.lifecycle() == SessionLifecycle::Closing {
+                    let id = session.machine.session_id().clone();
+                    let fence = session.machine.snapshot().owner_fence;
+                    drop(session);
+                    if self.driver.context_reclamation_pending(&id, &fence)
+                        && self.maintain_retirement(peer, &id, &fence, now)?
+                    {
+                        expired = expired.saturating_add(1);
+                    }
+                    continue;
+                }
                 if !matches!(
                     session.machine.lifecycle(),
                     SessionLifecycle::Creating | SessionLifecycle::Ready
@@ -5824,7 +5890,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
                     if cleanup_result.is_ok() {
                         session.occupies_capacity = false;
                         expired = expired.saturating_add(1);
-                    } else {
+                    } else if !self.driver.context_reclamation_pending(&session_id, &fence) {
                         cleanup_failed = true;
                     }
                 }

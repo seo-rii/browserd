@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browserd_cdp::{CdpClient, CdpCommandError, CdpIncoming};
@@ -42,6 +42,8 @@ mod frames;
 #[path = "../tests/common/live_chromium.rs"]
 mod live_chromium;
 mod secrets;
+mod snapshot;
+use browserd_core::input::resolve_key_stroke;
 mod uploads;
 mod worker_admission;
 pub use downloads::{BrowserDownloadCompletion, BrowserDownloadFile};
@@ -63,7 +65,8 @@ const MAX_RETIRED_TARGETS: usize = 4_096;
 const MAX_NETWORK_REQUESTS: usize = 4_096;
 /// Lifecycle waits answer this far ahead of the action deadline so the reply reaches the
 /// mailbox before its own deadline expires; a mailbox timeout fails the whole owner closed.
-const LIFECYCLE_DEADLINE_RESPONSE_MARGIN: Duration = Duration::from_millis(50);
+const LIFECYCLE_DEADLINE_RESPONSE_MARGIN: Duration =
+    Duration::from_millis(browserd_core::input::WAIT_RESPONSE_MARGIN_MS);
 /// Capacity and lifetime of the per-owner opaque node-handle store.
 const NODE_STORE_CAPACITY: usize = 4096;
 const NODE_STORE_TTL: Duration = Duration::from_secs(300);
@@ -74,7 +77,19 @@ const MAX_SNAPSHOT_NODE_STRING_BYTES: usize = 4_096;
 /// Upper bound on the matches a single `query_all` mints, to bound resolution work.
 const MAX_QUERY_ALL_MATCHES: usize = 256;
 /// Extracts a bounded, rendered-text view of a resolved node for `get_text`.
-const NODE_TEXT_FUNCTION: &str = "function () { const value = this.innerText != null ? this.innerText : (this.textContent || ''); return String(value).slice(0, 60000); }";
+const NODE_TEXT_FUNCTION: &str = r#"function () {
+    const text = this.innerText != null ? this.innerText : this.textContent;
+    const value = String(text || '');
+    if (value.length <= 65536) return {text: value};
+    let end = 65536;
+    if (value.codePointAt(end - 1) > 0xffff) end--;
+    let bytes = 0;
+    for (const char of value) {
+      const cp = char.codePointAt(0);
+      bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    }
+    return {text: value.slice(0, end), original_bytes: bytes};
+}"#;
 /// Collects a curated set of scalar element properties for `get_properties`.
 const NODE_PROPERTIES_FUNCTION: &str = "function () { const el = this; const out = {}; for (const key of ['tagName','id','className','name','type','value','checked','disabled','selected','readOnly','multiple','href','src','alt','title','placeholder','ariaLabel','role']) { const v = el[key]; if (v !== undefined && v !== null && typeof v !== 'object' && typeof v !== 'function') out[key] = v; } return out; }";
 /// Serializes the full computed style of a resolved node for `get_computed_style`.
@@ -85,47 +100,11 @@ const NODE_TABLE_FUNCTION: &str = "function () { const rows = this.rows ? Array.
 const NODE_FOCUS_FUNCTION: &str = "function () { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis || typeof el.focus !== 'function' || el.matches(':disabled')) { return false; } el.focus(); return el.matches(':focus'); }";
 /// Blurs a resolved node for `blur`.
 const NODE_BLUR_FUNCTION: &str = "function () { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } el.blur(); return true; }";
-/// Sets a checkbox/radio input's checked state for `check`/`uncheck`, firing input/change only on
-/// a real change. Applies only to an enabled checkbox or radio input; any other element (or a
-/// disabled one) makes no DOM change and returns `false`, which the caller turns into a rejection
-/// so a `checked` property is never fabricated on an arbitrary node (BRD-013).
-const NODE_SET_CHECKED_FUNCTION: &str = "function (desired) { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } const type = (el.type || '').toLowerCase(); if ((el.tagName || '').toUpperCase() !== 'INPUT' || (type !== 'checkbox' && type !== 'radio')) { return false; } if (el.disabled || el.matches(':disabled')) { return false; } if (!!el.checked !== desired) { const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked'); if (desc && desc.set) { desc.set.call(el, desired); } else { el.checked = desired; } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return true; }";
-/// Fills a resolved node's value for `fill`. A text-bearing `<input>` or `<textarea>` is set
-/// through the native value setter so controlled (React-style) inputs observe the change; a
-/// `contenteditable` host has its text replaced. A disabled/readonly target or any other element
-/// (e.g. a plain `<div>`) makes no DOM change and returns `false`, so a mis-targeted fill never
-/// clobbers unrelated content (BRD-013). The value is never echoed back in the result.
-const NODE_FILL_FUNCTION: &str = r#"function (value) {
-  const el = this, doc = el.ownerDocument;
-  const live = () => el.isConnected && doc === document && doc.defaultView === globalThis;
-  if (!live()) return false;
-  const tag = (el.tagName || '').toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA') {
-    const blocked = ['checkbox','radio','button','submit','reset','image','file','range','color','hidden'];
-    const writable = () => !el.disabled && !el.matches(':disabled') && !el.readOnly &&
-      (tag !== 'INPUT' || !blocked.includes((el.type || '').toLowerCase()));
-    if (!writable()) return false;
-    el.focus();
-    if (!live() || !writable()) return false;
-    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(el, value); else el.value = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  }
-  if (el.isContentEditable) {
-    el.focus();
-    if (!live() || !el.isContentEditable) return false;
-    el.textContent = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    return true;
-  }
-  return false;
-}"#;
-/// Selects the requested option values in a resolved `<select>` for `select_option`. Applies only
-/// to an enabled `<select>`; any other element makes no DOM change and returns `false` (BRD-013).
-const NODE_SELECT_FUNCTION: &str = "function (values) { const el = this; const doc = el.ownerDocument; if (!el.isConnected || doc !== document || !doc || !doc.defaultView || doc.defaultView !== globalThis) { return false; } if ((el.tagName || '').toUpperCase() !== 'SELECT') { return false; } if (el.disabled || el.matches(':disabled')) { return false; } const wanted = new Set(values); for (const option of Array.from(el.options || [])) { option.selected = wanted.has(option.value); } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
+// Form helpers reject invalid targets with false before writing. A null result means
+// the control was replaced or the value was changed by an event listener after dispatch.
+const NODE_SET_CHECKED_FUNCTION: &str = include_str!("chromium_owner/form/check.js");
+const NODE_FILL_FUNCTION: &str = include_str!("chromium_owner/form/fill.js");
+const NODE_SELECT_FUNCTION: &str = include_str!("chromium_owner/form/select.js");
 /// Scrolls a connected frame-document node and requires stable geometry across three animation
 /// frames, within a 250 ms ceiling (also bounded by the action deadline). The final viewport
 /// point must hit the enabled element or its descendant. The owner maps frame-local coordinates through validated ancestor content quads before input.
@@ -2086,6 +2065,9 @@ impl TargetRouteEntry {
 /// response returned, so a navigate action only completes on its own document.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct DocumentLoadState {
+    // History traversal requires a main-frame event. The route revision
+    // separately fences approvals that can include same-process subframes.
+    root_url_revision: u64,
     loader_id: Option<String>,
     dom_content_loaded: bool,
     loaded: bool,
@@ -2226,7 +2208,7 @@ struct ChromiumOwnerActor<D> {
     next_target_incarnation: u64,
     next_snapshot_id: u64,
     node_engine: Arc<browserd_core::EngineInstance>,
-    node_store: NodeHandleStore,
+    node_stores: BTreeMap<SessionId, NodeHandleStore>,
     frames: frames::FrameRegistry,
     active_frame_guard: Option<frames::FrameGuard>,
     active_approval: Option<approvals::ActiveApproval>,
@@ -2308,7 +2290,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             active_frame_guard: None,
             active_approval: None,
             frame_action_active: false,
-            node_store: NodeHandleStore::new(NODE_STORE_CAPACITY, NODE_STORE_TTL),
+            node_stores: BTreeMap::new(),
             viewer: viewer::ViewerState::default(),
         }
     }
@@ -4030,6 +4012,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         self.context_egress.disposed(&snapshot.ownership)?;
         self.worker_disposals.remove(&context_id);
         self.contexts.remove(&context_id);
+        self.node_stores.remove(session_id);
         self.context_by_session.remove(session_id);
         Ok(snapshot
             .targets
@@ -5158,6 +5141,22 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         }
     }
 
+    // Only routes of admitted sessions can allocate a store. The context
+    // quota thus bounds total storage, while LRU eviction stays session-local.
+    fn node_store(&mut self, target_id: &str) -> Result<&mut NodeHandleStore, OwnerActorError> {
+        let session = self
+            .routes
+            .get(target_id)
+            .ok_or(OwnerActorError::Rejected)?
+            .route
+            .owner_session_id
+            .clone();
+        Ok(self
+            .node_stores
+            .entry(session)
+            .or_insert_with(|| NodeHandleStore::new(NODE_STORE_CAPACITY, NODE_STORE_TTL)))
+    }
+
     /// Resolves the document state a node handle binds to, read from the owned route.
     fn node_document_state(&self, target_id: &str) -> Result<NodeDocumentState, OwnerActorError> {
         let entry = self
@@ -5165,6 +5164,11 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             .get(target_id)
             .ok_or(OwnerActorError::OutcomeUncertain)?;
         Ok(NodeDocumentState {
+            device_scale_factor: self
+                .contexts
+                .get(&entry.route.browser_context_id)
+                .and_then(|context| context.options.as_ref())
+                .map_or(1, |options| options.viewport.device_scale_factor),
             session_incarnation: SessionIncarnation::new(
                 entry.route.ownership_fence.session_incarnation(),
             ),
@@ -5172,142 +5176,6 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             frame_document_epoch: DocumentEpoch::new(entry.frame_document_epoch),
             url_revision: entry.url_revision,
         })
-    }
-
-    /// Captures a normalized snapshot: accessibility semantics joined with layout bounds, each
-    /// node addressed by an opaque handle bound to the current document (SPEC §16). Raw CDP
-    /// identifiers never reach the response — only the opaque `node_ref` does. Screenshot capture
-    /// and device-pixel-ratio are deferred to the artifact work (BRD-006).
-    async fn capture_snapshot(
-        &mut self,
-        page_id: &PageId,
-        target_id: &str,
-        cdp_session_id: String,
-        guarded: Option<GuardedPageExecution>,
-        deadline: Option<Instant>,
-    ) -> Result<Value, OwnerActorError> {
-        let main_frame = self.main_frame_guard(target_id)?;
-        self.active_frame_guard = Some(main_frame.clone());
-        let before = self.node_document_state(target_id)?;
-        let mut ax_tree = self
-            .command_event_first(
-                "Accessibility.getFullAXTree",
-                json!({"frameId": main_frame.scope.frame_id.as_str()}),
-                Some(cdp_session_id.clone()),
-                None,
-                guarded.clone(),
-                deadline,
-            )
-            .await?;
-        let dom_snapshot = self
-            .command_event_first(
-                "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": [] }),
-                Some(cdp_session_id.clone()),
-                None,
-                guarded.clone(),
-                deadline,
-            )
-            .await?;
-        let layout_metrics = self
-            .command_event_first(
-                "Page.getLayoutMetrics",
-                json!({}),
-                Some(cdp_session_id),
-                None,
-                guarded,
-                deadline,
-            )
-            .await?;
-        // Each guarded command aborts on a document change, so reaching here means the three
-        // captures observed one document; compare its state before and after to label consistency.
-        let after = self.node_document_state(target_id)?;
-        let consistency = if before.frame_document_epoch == after.frame_document_epoch
-            && before.url_revision == after.url_revision
-        {
-            "near_consistent"
-        } else {
-            "changed_during_capture"
-        };
-
-        self.validate_frame_guard(&main_frame)?;
-        let strings = dom_snapshot
-            .get("strings")
-            .and_then(Value::as_array)
-            .ok_or(OwnerActorError::OutcomeUncertain)?;
-        let documents = dom_snapshot
-            .get("documents")
-            .and_then(Value::as_array)
-            .ok_or(OwnerActorError::OutcomeUncertain)?;
-        let mut main_backends = BTreeSet::new();
-        for document in documents {
-            let frame_id = document
-                .get("frameId")
-                .and_then(Value::as_u64)
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| strings.get(index))
-                .and_then(Value::as_str);
-            if frame_id == Some(main_frame.scope.frame_id.as_str()) {
-                for backend in document
-                    .pointer("/nodes/backendNodeId")
-                    .and_then(Value::as_array)
-                    .ok_or(OwnerActorError::OutcomeUncertain)?
-                {
-                    main_backends
-                        .insert(backend.as_u64().ok_or(OwnerActorError::OutcomeUncertain)?);
-                }
-            }
-        }
-        if let Some(nodes) = ax_tree.get_mut("nodes").and_then(Value::as_array_mut) {
-            nodes.retain(|node| {
-                node.get("backendDOMNodeId")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|backend| main_backends.contains(&backend))
-            });
-        }
-        let bounds_by_id = snapshot_bounds_by_backend_id(&dom_snapshot);
-        let (snapshot_nodes, total_nodes) = normalize_snapshot_nodes(&ax_tree, &bounds_by_id);
-
-        let snapshot_counter = self.next_snapshot_id;
-        self.next_snapshot_id = self
-            .next_snapshot_id
-            .checked_add(1)
-            .ok_or(OwnerActorError::StateOverflow)?;
-        let snapshot_id = SnapshotId::new(snapshot_counter);
-
-        let now = node_store_now();
-        let mut nodes = Vec::with_capacity(snapshot_nodes.len());
-        for node in &snapshot_nodes {
-            let binding = NodeBinding {
-                frame_scope: main_frame.scope.clone(),
-                session_incarnation: after.session_incarnation,
-                target_incarnation: after.target_incarnation,
-                frame_document_epoch: DocumentEpoch::new(main_frame.epoch),
-                backend_node_id: BackendNodeId::new(node.backend_node_id),
-                snapshot_id,
-                url_revision: UrlRevision::new(after.url_revision),
-            };
-            let handle = self.node_store.insert(binding, now);
-            nodes.push(snapshot_node_value(node, handle.as_token()));
-        }
-        let returned_nodes = nodes.len();
-
-        // Truncation is surfaced explicitly rather than silently returning a partial tree (§16.5).
-        Ok(json!({
-            "snapshot_id": format!("snap_{snapshot_counter}"),
-            "page_id": page_id,
-            "session_incarnation": after.session_incarnation.get(),
-            "target_incarnation": after.target_incarnation.get(),
-            "document_epoch": main_frame.epoch,
-            "url_revision": after.url_revision,
-            "consistency": consistency,
-            "viewport": snapshot_viewport(&layout_metrics),
-            "node_limit": MAX_SNAPSHOT_NODES,
-            "total_nodes": total_nodes,
-            "returned_nodes": returned_nodes,
-            "truncated": total_nodes > returned_nodes,
-            "nodes": nodes,
-        }))
     }
 
     /// Resolves a caller-presented node handle to its stable backend node id.
@@ -5340,10 +5208,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         let applied = self
             .call_function_on_node(target_id, cdp_session_id, guarded, node_ref, call, deadline)
             .await?;
-        if applied == Value::Bool(true) {
-            Ok(json!({ "ok": true }))
-        } else {
-            Err(OwnerActorError::Rejected)
+        match applied {
+            Value::Bool(true) => Ok(json!({ "ok": true })),
+            Value::Bool(false) => Err(OwnerActorError::Rejected),
+            _ => Err(OwnerActorError::OutcomeUncertain),
         }
     }
 
@@ -5609,7 +5477,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 deadline,
             )
             .await?;
-        Ok(json!({ "text": text }))
+        browserd_cdp::node_text_result(&text).ok_or(OwnerActorError::Rejected)
     }
 
     /// Reads the `outerHTML` of a resolved node, or the whole document when no node is given.
@@ -5718,7 +5586,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 .routes
                 .get(target_id)
                 .ok_or(OwnerActorError::OutcomeUncertain)?;
-            (route.document.loader_id.clone(), route.url_revision)
+            (
+                route.document.loader_id.clone(),
+                route.document.root_url_revision,
+            )
         };
         let result = self
             .command_event_first(
@@ -5745,7 +5616,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
     ///
     /// Like reload, the traversal returns no `loaderId`. A cross-document entry commits a
     /// fresh loader and is awaited through the shared lifecycle wait; a same-document entry
-    /// fires `Page.navigatedWithinDocument`, which advances `url_revision` without a new
+    /// fires `Page.navigatedWithinDocument`, which advances `root_url_revision` without a new
     /// document and completes with no lifecycle to observe. The browser itself signals which
     /// occurred, so no URL heuristic is needed.
     async fn await_history_lifecycle(
@@ -5773,7 +5644,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         .await_document_lifecycle(target_id, &fresh, wait_until, deadline)
                         .await;
                 }
-                _ if route.url_revision != prior_url_revision => return Ok(()),
+                _ if route.document.root_url_revision != prior_url_revision => return Ok(()),
                 _ => {}
             }
             tokio::select! {
@@ -5830,6 +5701,11 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     deadline,
                 )
                 .await?;
+            if response.get("exceptionDetails").is_some() {
+                // Invalid CSS selectors throw synchronously and cannot become
+                // satisfied by polling the same expression again.
+                return Err(OwnerActorError::Rejected);
+            }
             let satisfied = response
                 .get("result")
                 .and_then(|result| result.get("value"))
@@ -5838,11 +5714,21 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             if satisfied {
                 return Ok(json!({ "ok": true }));
             }
-            if Instant::now() + poll_interval >= expires_at {
+            let now = Instant::now();
+            if now >= expires_at {
                 return Err(self.context_wait_timeout());
             }
-            self.control_interval((Instant::now() + poll_interval).min(expires_at))
-                .await?;
+            // Reserve a final poll in short windows without polling in a tight loop.
+            let left = expires_at.saturating_duration_since(now);
+            let delay = if left <= poll_interval {
+                (left / 2).max(Duration::from_millis(20))
+            } else {
+                poll_interval
+            };
+            self.control_interval((now + delay).min(expires_at)).await?;
+            if Instant::now() >= expires_at {
+                return Err(self.context_wait_timeout());
+            }
         }
     }
 
@@ -5883,11 +5769,22 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 return Err(OwnerActorError::OutcomeUncertain);
             }
             let now = Instant::now();
-            if route.network.quiet_for(quiet, now, started) {
-                return Ok(json!({ "ok": true }));
-            }
             if now >= expires_at {
                 return Err(self.context_wait_timeout());
+            }
+            if route.network.quiet_for(quiet, now, started) {
+                // Use the empty read as the observation point. The timer and
+                // a new request can become ready on the same scheduler tick.
+                match self.events.try_recv() {
+                    Ok(event) => {
+                        self.handle_incoming(event, None)?;
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        return Err(OwnerActorError::OutcomeUncertain);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => return Ok(json!({ "ok": true })),
+                }
             }
             // Wake when the quiet window would elapse (if currently idle) or at the deadline,
             // whichever is sooner; an incoming event wakes us earlier to re-evaluate the ledger.
@@ -5905,7 +5802,6 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     self.finish_control(completed.ok_or(OwnerActorError::OutcomeUncertain)?)?;
                 }
                 () = tokio::time::sleep(downloads::DOWNLOAD_TICK), if self.downloads.enabled() => {}
-                () = tokio::time::sleep_until(wake.into()) => {}
                 bootstrap = self.bootstrap_requests.recv(), if !self.bootstrap_in_progress => {
                     let bootstrap = bootstrap.ok_or(OwnerActorError::OutcomeUncertain)?;
                     self.handle_bootstrap_request(bootstrap, Some(expires_at)).await?;
@@ -5914,6 +5810,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     let incoming = incoming.ok_or(OwnerActorError::OutcomeUncertain)?;
                     self.handle_incoming(incoming, None)?;
                 }
+                () = tokio::time::sleep_until(wake.into()) => {}
             }
         }
     }
@@ -6610,6 +6507,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         Instant::now(),
                     );
                     route.document = DocumentLoadState {
+                        root_url_revision: route.url_revision,
                         loader_id,
                         dom_content_loaded: false,
                         loaded: false,
@@ -6642,15 +6540,23 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     .as_deref()
                     .filter(|session_id| valid_identifier(session_id))
                     .ok_or(OwnerActorError::OutcomeUncertain)?;
-                let route = self
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_identifier(id))
+                    .ok_or(OwnerActorError::OutcomeUncertain)?;
+                let (target, route) = self
                     .routes
-                    .values_mut()
-                    .find(|route| route.route.session_id == session_id)
+                    .iter_mut()
+                    .find(|(_, route)| route.route.session_id == session_id)
                     .ok_or(OwnerActorError::UnknownOwnership)?;
                 route.url_revision = route
                     .url_revision
                     .checked_add(1)
                     .ok_or(OwnerActorError::StateOverflow)?;
+                if self.frames.is_root(target, frame_id) {
+                    route.document.root_url_revision = route.url_revision;
+                }
             }
             "Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed" => {
                 // Maintain the per-target in-flight request ledger that `wait_for(network_quiet)`
@@ -6720,276 +6626,18 @@ impl NodeFunctionCall<'_> {
 
 /// The document identity a node handle is bound to and resolved against.
 struct NodeDocumentState {
+    device_scale_factor: u32,
     session_incarnation: SessionIncarnation,
     target_incarnation: TargetIncarnation,
     frame_document_epoch: DocumentEpoch,
     url_revision: u64,
 }
 
-/// The content-box bounds of a snapshot node, in CSS pixels (SPEC §16.3).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SnapshotBounds {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-/// A normalized snapshot node before an opaque handle is minted for it.
-#[derive(Clone, Debug, PartialEq)]
-struct SnapshotNode {
-    backend_node_id: u64,
-    role: String,
-    name: String,
-    states: Vec<String>,
-    bounds: Option<SnapshotBounds>,
-}
-
-/// Bounds a snapshot string to the per-node byte cap (SPEC §16.5), truncating at a char boundary.
-fn truncate_snapshot_string(value: &str) -> String {
-    if value.len() <= MAX_SNAPSHOT_NODE_STRING_BYTES {
-        return value.to_owned();
-    }
-    let mut end = MAX_SNAPSHOT_NODE_STRING_BYTES;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
-}
-
-/// Enabled AX properties. CDP encodes active tristates such as `checked` as the string "true".
-fn ax_node_states(ax_node: &Value) -> Vec<String> {
-    let Some(properties) = ax_node.get("properties").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    properties
-        .iter()
-        .filter_map(|property| {
-            let name = property.get("name").and_then(Value::as_str)?;
-            let ax_value = property.get("value")?;
-            let value = ax_value.get("value")?;
-            let active = value.as_bool() == Some(true)
-                || (ax_value["type"] == "tristate" && value.as_str() == Some("true"));
-            active.then(|| name.to_owned())
-        })
-        .collect()
-}
-
-/// Builds a `backendNodeId -> content-box bounds` map from a `DOMSnapshot.captureSnapshot`
-/// response. Each layout object's `nodeIndex` points into the document's parallel node arrays,
-/// whose `backendNodeId` keys the map; `bounds` is `[x, y, width, height]` in CSS pixels. Missing
-/// or malformed entries are skipped rather than failing the capture, and the first bounds seen for
-/// a backend node wins (its primary layout box).
-fn snapshot_bounds_by_backend_id(dom_snapshot: &Value) -> BTreeMap<u64, SnapshotBounds> {
-    let mut bounds_by_id = BTreeMap::new();
-    let Some(documents) = dom_snapshot.get("documents").and_then(Value::as_array) else {
-        return bounds_by_id;
-    };
-    for document in documents {
-        let backend_ids = document
-            .get("nodes")
-            .and_then(|nodes| nodes.get("backendNodeId"))
-            .and_then(Value::as_array);
-        let layout = document.get("layout");
-        let node_index = layout
-            .and_then(|layout| layout.get("nodeIndex"))
-            .and_then(Value::as_array);
-        let bounds = layout
-            .and_then(|layout| layout.get("bounds"))
-            .and_then(Value::as_array);
-        let (Some(backend_ids), Some(node_index), Some(bounds)) = (backend_ids, node_index, bounds)
-        else {
-            continue;
-        };
-        for (position, index) in node_index.iter().enumerate() {
-            let Some(index) = index.as_u64().and_then(|index| usize::try_from(index).ok()) else {
-                continue;
-            };
-            let Some(rect) = bounds.get(position).and_then(Value::as_array) else {
-                continue;
-            };
-            let (Some(x), Some(y), Some(width), Some(height)) = (
-                rect.first().and_then(Value::as_f64),
-                rect.get(1).and_then(Value::as_f64),
-                rect.get(2).and_then(Value::as_f64),
-                rect.get(3).and_then(Value::as_f64),
-            ) else {
-                continue;
-            };
-            let Some(backend_node_id) = backend_ids.get(index).and_then(Value::as_u64) else {
-                continue;
-            };
-            bounds_by_id
-                .entry(backend_node_id)
-                .or_insert(SnapshotBounds {
-                    x,
-                    y,
-                    width,
-                    height,
-                });
-        }
-    }
-    bounds_by_id
-}
-
-/// Normalizes a raw `Accessibility.getFullAXTree` response into curated semantic nodes paired with
-/// their content-box bounds (SPEC §16.1). Ignored nodes, nodes without a backing DOM node, and
-/// nodes with no role are dropped. Returns the retained nodes (capped at `MAX_SNAPSHOT_NODES`) and
-/// the total number of semantic nodes seen, so the caller can report truncation (SPEC §16.5).
-fn normalize_snapshot_nodes(
-    ax_tree: &Value,
-    bounds_by_id: &BTreeMap<u64, SnapshotBounds>,
-) -> (Vec<SnapshotNode>, usize) {
-    let mut nodes = Vec::new();
-    let mut total = 0usize;
-    let Some(ax_nodes) = ax_tree.get("nodes").and_then(Value::as_array) else {
-        return (nodes, total);
-    };
-    for ax_node in ax_nodes {
-        if ax_node.get("ignored").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let Some(backend_node_id) = ax_node.get("backendDOMNodeId").and_then(Value::as_u64) else {
-            continue;
-        };
-        let role = ax_node
-            .get("role")
-            .and_then(|role| role.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if role.is_empty() {
-            continue;
-        }
-        total = total.saturating_add(1);
-        // Keep counting past the cap so the caller can report the true total, but stop collecting.
-        if nodes.len() >= MAX_SNAPSHOT_NODES {
-            continue;
-        }
-        let name = ax_node
-            .get("name")
-            .and_then(|name| name.get("value"))
-            .and_then(Value::as_str)
-            .map(truncate_snapshot_string)
-            .unwrap_or_default();
-        nodes.push(SnapshotNode {
-            backend_node_id,
-            role: truncate_snapshot_string(role),
-            name,
-            states: ax_node_states(ax_node),
-            bounds: bounds_by_id.get(&backend_node_id).copied(),
-        });
-    }
-    (nodes, total)
-}
-
-/// Extracts the CSS layout viewport from a `Page.getLayoutMetrics` response, defaulting defensively
-/// when a field is absent (SPEC §16.1/§16.3). Device scale factor is reported as 1 until explicit
-/// device-pixel-ratio plumbing lands alongside the screenshot capture (BRD-006).
-fn snapshot_viewport(layout_metrics: &Value) -> Value {
-    let css_viewport = layout_metrics.get("cssLayoutViewport");
-    let width = css_viewport
-        .and_then(|viewport| viewport.get("clientWidth"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let height = css_viewport
-        .and_then(|viewport| viewport.get("clientHeight"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    json!({
-        "width": width,
-        "height": height,
-        "device_scale_factor": 1,
-    })
-}
-
-/// Serializes a normalized snapshot node to the public schema, attaching the opaque handle minted
-/// for it. Raw CDP identifiers (the backend node id) never appear; only the opaque `node_ref` does.
-fn snapshot_node_value(node: &SnapshotNode, node_ref: &str) -> Value {
-    let mut value = json!({
-        "node_ref": node_ref,
-        "role": node.role,
-        "name": node.name,
-        "states": node.states,
-    });
-    if let Some(bounds) = node.bounds {
-        value["bounds"] = json!({
-            "x": bounds.x,
-            "y": bounds.y,
-            "width": bounds.width,
-            "height": bounds.height,
-        });
-    }
-    value
-}
-
-/// Wall-clock milliseconds for the node-handle store's coarse TTL and LRU accounting.
+/// Session references are process-local. Their expiry must ignore wall-clock adjustments.
 fn node_store_now() -> TargetTime {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    TargetTime::new(millis)
-}
-
-/// A resolved keyboard key ready for `Input.dispatchKeyEvent`.
-struct KeyStroke {
-    key: String,
-    code: String,
-    virtual_key_code: i64,
-    text: Option<String>,
-}
-
-/// Resolves a `press_key` key name into the CDP fields a key event needs.
-///
-/// Named keys (Enter, Tab, arrows, editing and navigation keys) carry the virtual key code
-/// Chromium requires to trigger their default action; a single printable character is sent
-/// as inserted text with a best-effort code. Anything else is unresolvable and rejected.
-fn resolve_key_stroke(key: &str) -> Option<KeyStroke> {
-    let named = |code: &str, virtual_key_code: i64, text: Option<&str>| KeyStroke {
-        key: key.to_owned(),
-        code: code.to_owned(),
-        virtual_key_code,
-        text: text.map(str::to_owned),
-    };
-    let stroke = match key {
-        "Enter" => named("Enter", 13, Some("\r")),
-        "Tab" => named("Tab", 9, Some("\t")),
-        "Backspace" => named("Backspace", 8, None),
-        "Delete" => named("Delete", 46, None),
-        "Escape" => named("Escape", 27, None),
-        "ArrowUp" => named("ArrowUp", 38, None),
-        "ArrowDown" => named("ArrowDown", 40, None),
-        "ArrowLeft" => named("ArrowLeft", 37, None),
-        "ArrowRight" => named("ArrowRight", 39, None),
-        "Home" => named("Home", 36, None),
-        "End" => named("End", 35, None),
-        "PageUp" => named("PageUp", 33, None),
-        "PageDown" => named("PageDown", 34, None),
-        " " => named("Space", 32, Some(" ")),
-        other => {
-            let mut chars = other.chars();
-            match (chars.next(), chars.next()) {
-                (Some(character), None) => {
-                    let (code, virtual_key_code) = if character.is_ascii_alphabetic() {
-                        let upper = character.to_ascii_uppercase();
-                        (format!("Key{upper}"), i64::from(u32::from(upper)))
-                    } else if character.is_ascii_digit() {
-                        (format!("Digit{character}"), i64::from(u32::from(character)))
-                    } else {
-                        (String::new(), 0)
-                    };
-                    KeyStroke {
-                        key: other.to_owned(),
-                        code,
-                        virtual_key_code,
-                        text: Some(other.to_owned()),
-                    }
-                }
-                _ => return None,
-            }
-        }
-    };
-    Some(stroke)
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    TargetTime::new(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Resolves the history entry `delta` positions from the current one into its CDP entry id.
@@ -7484,149 +7132,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_includes_only_active_tristate_ax_properties() {
-        for (name, value, active) in [
-            ("checked", "true", true),
-            ("checked", "false", false),
-            ("pressed", "true", true),
-            ("pressed", "mixed", false),
-        ] {
-            let node = json!({"properties": [
-                {"name": "focusable", "value": {"type": "booleanOrUndefined", "value": true}},
-                {"name": name, "value": {"type": "tristate", "value": value}},
-                {"name": "autocomplete", "value": {"type": "token", "value": "true"}}
-            ]});
-            let mut expected = vec!["focusable"];
-            if active {
-                expected.push(name);
-            }
-            assert_eq!(ax_node_states(&node), expected);
-        }
-    }
-
-    #[test]
-    fn snapshot_normalization_curates_semantic_nodes_joined_with_bounds() {
-        let dom_snapshot = json!({
-            "documents": [{
-                "nodes": { "backendNodeId": [100, 200, 300] },
-                "layout": {
-                    "nodeIndex": [0, 1, 2],
-                    "bounds": [[10.0, 20.0, 30.0, 40.0], [50.0, 60.0, 70.0, 80.0], [1.0, 2.0, 3.0, 4.0]]
-                }
-            }],
-            "strings": []
-        });
-        let bounds = snapshot_bounds_by_backend_id(&dom_snapshot);
-        assert_eq!(
-            bounds.get(&100).copied(),
-            Some(SnapshotBounds {
-                x: 10.0,
-                y: 20.0,
-                width: 30.0,
-                height: 40.0
-            })
-        );
-
-        let ax_tree = json!({
-            "nodes": [
-                {
-                    "ignored": false,
-                    "backendDOMNodeId": 100,
-                    "role": {"value": "button"},
-                    "name": {"value": "Login"},
-                    "properties": [
-                        {"name": "focusable", "value": {"value": true}},
-                        {"name": "disabled", "value": {"value": false}}
-                    ]
-                },
-                {"ignored": true, "backendDOMNodeId": 200, "role": {"value": "generic"}},
-                {"ignored": false, "role": {"value": "link"}},
-                {"ignored": false, "backendDOMNodeId": 300, "role": {"value": ""}},
-                {
-                    "ignored": false,
-                    "backendDOMNodeId": 300,
-                    "role": {"value": "textbox"},
-                    "name": {"value": "Search"},
-                    "properties": [{"name": "focusable", "value": {"value": true}}]
-                }
-            ]
-        });
-        let (nodes, total) = normalize_snapshot_nodes(&ax_tree, &bounds);
-        // The ignored node, the node with no backing DOM node, and the empty-role node are dropped.
-        assert_eq!(total, 2);
-        assert_eq!(
-            nodes,
-            vec![
-                SnapshotNode {
-                    backend_node_id: 100,
-                    role: "button".to_owned(),
-                    name: "Login".to_owned(),
-                    states: vec!["focusable".to_owned()],
-                    bounds: Some(SnapshotBounds {
-                        x: 10.0,
-                        y: 20.0,
-                        width: 30.0,
-                        height: 40.0
-                    }),
-                },
-                SnapshotNode {
-                    backend_node_id: 300,
-                    role: "textbox".to_owned(),
-                    name: "Search".to_owned(),
-                    states: vec!["focusable".to_owned()],
-                    bounds: Some(SnapshotBounds {
-                        x: 1.0,
-                        y: 2.0,
-                        width: 3.0,
-                        height: 4.0
-                    }),
-                },
-            ]
-        );
-
-        // The public node value exposes the opaque handle and never the raw backend node id.
-        let value = snapshot_node_value(&nodes[0], "node_opaque");
-        assert_eq!(value["node_ref"], "node_opaque");
-        assert_eq!(value["bounds"]["width"], 30.0);
-        assert!(value.get("backend_node_id").is_none());
-        assert!(value.get("backendDOMNodeId").is_none());
-    }
-
-    #[test]
-    fn snapshot_normalization_caps_nodes_and_reports_the_true_total() {
-        let ax_nodes: Vec<Value> = (0..MAX_SNAPSHOT_NODES + 5)
-            .map(|index| {
-                json!({
-                    "ignored": false,
-                    "backendDOMNodeId": index + 1,
-                    "role": {"value": "listitem"}
-                })
-            })
-            .collect();
-        let ax_tree = json!({ "nodes": ax_nodes });
-        let (nodes, total) = normalize_snapshot_nodes(&ax_tree, &BTreeMap::new());
-        assert_eq!(nodes.len(), MAX_SNAPSHOT_NODES);
-        assert_eq!(total, MAX_SNAPSHOT_NODES + 5);
-        assert!(
-            total > nodes.len(),
-            "the cap must be reported as truncation"
-        );
-    }
-
-    #[test]
-    fn snapshot_strings_are_bounded_at_a_char_boundary() {
-        let short = "a short label";
-        assert_eq!(truncate_snapshot_string(short), short);
-
-        let oversized = "x".repeat(MAX_SNAPSHOT_NODE_STRING_BYTES - 1) + "\u{20AC}";
-        let truncated = truncate_snapshot_string(&oversized);
-        assert!(truncated.len() <= MAX_SNAPSHOT_NODE_STRING_BYTES);
-        // The 3-byte euro sign would straddle the cap, so it is dropped whole rather than split.
-        assert_eq!(truncated.len(), MAX_SNAPSHOT_NODE_STRING_BYTES - 1);
-        assert!(!truncated.contains('\u{20AC}'));
-    }
-
-    #[test]
     fn node_mutation_helpers_gate_on_element_semantics() {
         // `fill` must gate on element kind and editability rather than blindly writing a value or
         // overwriting `textContent` on an arbitrary node (BRD-013).
@@ -7662,21 +7167,5 @@ mod tests {
         assert!(NODE_ACTIONABLE_POINT_FUNCTION.contains("contains"));
         // A non-actionable element yields no point.
         assert!(NODE_ACTIONABLE_POINT_FUNCTION.contains("ok: false"));
-    }
-
-    #[test]
-    fn snapshot_viewport_reads_the_css_layout_viewport() {
-        let metrics = json!({
-            "cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 720}
-        });
-        assert_eq!(
-            snapshot_viewport(&metrics),
-            json!({"width": 1280, "height": 720, "device_scale_factor": 1})
-        );
-        // A missing viewport degrades to zeros rather than failing the capture.
-        assert_eq!(
-            snapshot_viewport(&json!({})),
-            json!({"width": 0, "height": 0, "device_scale_factor": 1})
-        );
     }
 }

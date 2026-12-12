@@ -1303,7 +1303,7 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
                 connection_generation: std::num::NonZeroU64::new(generation)
                     .expect("nonzero generation"),
             },
-            false,
+            generation == 1,
         )
     };
     let remote_first = remote(1);
@@ -1323,14 +1323,13 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
     let Some(router) = router else {
         return;
     };
+    let mut routes = Vec::new();
     for placement in 1..=6 {
+        let id = SessionId::new();
+        routes.push((id.clone(), fence(&worker, placement)));
         assert!(
             router
-                .create_context_owned(
-                    &TenantId::new(),
-                    &SessionId::new(),
-                    &fence(&worker, placement)
-                )
+                .create_context_owned(&TenantId::new(), &id, &fence(&worker, placement))
                 .is_ok()
         );
     }
@@ -1350,6 +1349,12 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
         "a different launch generation is not hidden by deduplication or another failure"
     );
     assert_eq!(remote_first.calls.load(Ordering::SeqCst), 1);
+    for (index, (id, owner)) in routes.iter().enumerate() {
+        assert_eq!(
+            router.context_retirement_requested(id, owner),
+            matches!(index, 3 | 4)
+        );
+    }
     assert_eq!(remote_next.calls.load(Ordering::SeqCst), 1);
     for lifecycle in [first, next, remote_first, remote_next] {
         assert_eq!(lifecycle.qualifications.load(Ordering::SeqCst), 1);
@@ -1545,6 +1550,9 @@ mod kitesurf_reclamation {
             Ok(())
         }
         fn heartbeat(&self) -> Result<(), DependencyError> {
+            if self.admitted.lease_id == "lost" {
+                return Err(DependencyError::Unavailable);
+            }
             Ok(())
         }
         fn terminate(&self, _: &OwnershipFence) -> Result<(), DependencyError> {
@@ -1596,6 +1604,36 @@ mod kitesurf_reclamation {
         });
         let router = router(factory, Arc::new(RejectArtifacts), 1).expect("router");
         (lease, Arc::new(router))
+    }
+
+    #[test]
+    fn lost_lease_fences_its_route_without_failing_daemon_renewal() {
+        let (lease, router) = fixture("lost", Ok(()), None);
+        let scope = &lease.admitted;
+        router
+            .create_context_owned(&scope.tenant_id, &scope.session_id, &scope.fence)
+            .expect("create");
+        SandboxClient::heartbeat(
+            &*router,
+            scope.fence.worker_id(),
+            scope.fence.worker_epoch(),
+        )
+        .expect("daemon renewed");
+        assert!(router.context_retirement_requested(&scope.session_id, &scope.fence));
+        assert_eq!(
+            router.create_page(&scope.session_id),
+            Err(DependencyError::Rejected)
+        );
+        assert_eq!(
+            router.close_context_fenced(&scope.session_id, &scope.fence),
+            Err(DependencyError::OutcomeUncertain)
+        );
+        assert!(router.context_reclamation_pending(&scope.session_id, &scope.fence));
+        *lease.receipt.lock().expect("receipt") = Some(scope.clone());
+        router
+            .close_context_fenced(&scope.session_id, &scope.fence)
+            .expect("retired");
+        assert_eq!(lease.closes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

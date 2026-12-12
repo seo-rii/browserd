@@ -9,7 +9,9 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 
+mod node_text;
 mod transport;
+pub use node_text::node_text_result;
 
 pub use transport::{
     CdpClient, CdpCommandError, CdpDriver, CdpTransport, CdpTransportConfig, CdpTransportError,
@@ -116,6 +118,9 @@ impl CdpIncoming {
 
 #[derive(Clone, Debug)]
 pub struct CdpFrameCodec {
+    // FramedRead appends to the incomplete prefix until the delimiter arrives.
+    // An allocation change or a non-growing buffer starts a fresh search.
+    scanned: Option<(usize, usize)>,
     max_frame_bytes: usize,
     desynchronized: bool,
 }
@@ -124,6 +129,7 @@ impl CdpFrameCodec {
     pub const fn new(max_frame_bytes: usize) -> Self {
         Self {
             max_frame_bytes,
+            scanned: None,
             desynchronized: false,
         }
     }
@@ -142,7 +148,18 @@ impl Decoder for CdpFrameCodec {
             return Err(CdpError::TransportDesynchronized);
         }
 
-        let delimiter = source.iter().position(|byte| *byte == 0);
+        // Scanning from zero after every 8 KiB read made a 6 MiB response
+        // inspect more than two GiB before the size check could run.
+        let allocation = source.as_ptr().addr();
+        let start = self
+            .scanned
+            .take()
+            .filter(|(previous, len)| *previous == allocation && *len < source.len())
+            .map_or(0, |(_, len)| len);
+        let delimiter = source[start..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|index| start + index);
         let Some(delimiter) = delimiter else {
             if source.len() > self.max_frame_bytes {
                 let observed = source.len();
@@ -153,6 +170,7 @@ impl Decoder for CdpFrameCodec {
                     observed,
                 });
             }
+            self.scanned = Some((allocation, source.len()));
             return Ok(None);
         };
 

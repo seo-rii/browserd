@@ -1,6 +1,6 @@
 import { ENGINE_REVISION, SESSION_PROFILE, validGeneration } from "./hooks.mjs";
 import { documentCommand, documentMethods } from "./session-dom.mjs";
-import { documentHtml } from "./read-fixture.mjs";
+import { documentHtml } from "./document.mjs";
 
 // A dedicated workerd inherits the session environment before any isolate is created.
 const { locale, timeZone } = new Intl.DateTimeFormat().resolvedOptions();
@@ -26,6 +26,7 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       "Kitesurf.navigateBrowserdPage", "Kitesurf.reloadBrowserdPage"].includes(req.method)) {
       return { handled: false };
     }
+    const started = Date.now();
     const scope = lease();
     if (!scope || !validGeneration(scope.generation) || typeof scope.instanceId !== "string" ||
         typeof scope.leaseId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(scope.leaseId) ||
@@ -63,7 +64,16 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
         const state = await page.call.getPageState({});
         if (!valid(pin) || state.href !== pin.url) throw new Error("browserd document changed");
         // A concurrent inspection of this document may have minted its token.
-        if (!valid(observed)) observed = pin;
+        if (!valid(observed)) {
+          // Reissue the request token on pushState/hash changes but keep the
+          // live document's node registry. A new loader always starts empty.
+          if (observed?.target === target && observed.sessionId === pin.sessionId &&
+              observed.loader === pin.loader && observed.epoch === pin.epoch && observed.page.isLive()) {
+            pin.rootId = observed.rootId;
+            pin.issued = observed.issued;
+          }
+          observed = pin;
+        }
         owner ??= { target, sessionId: req.sessionId };
       }
       const bound = observed;
@@ -90,15 +100,21 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       if (!valid(pin) || state.href !== pin.url) throw new Error("browserd document changed");
       const value = field === "html" ? await documentHtml(pin.page) : field === "url" ? state.href : state.title;
       await requireActive();
-      if (!valid(pin) || observed !== pin || typeof value !== "string" || value.length > 65536) {
+      if (valid(pin) && observed === pin && (field === "html" && value === null ||
+          typeof value === "string" && value.length > 65536)) {
+        return { handled: true, result: { tooLarge: true } };
+      }
+      if (!valid(pin) || observed !== pin || typeof value !== "string") {
         throw new Error("invalid browserd read result");
       }
       return { handled: true, result: { [field]: value } };
     }
 
     const navigate = req.method === "Kitesurf.navigateBrowserdPage";
-    const { url, waitUntil = "load" } = req.params;
-    if ((navigate && !allowedPage(url)) || !["load", "domcontentloaded"].includes(waitUntil)) {
+    const { url, waitUntil = "load", timeoutMs = 10_000 } = req.params;
+    const deadline = started + timeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000 || Date.now() >= deadline ||
+        (navigate && !allowedPage(url)) || !["load", "domcontentloaded"].includes(waitUntil)) {
       throw new Error("invalid browserd navigation");
     }
     // Consume once before dispatch. Never retry a navigation after an unknown reply.
@@ -111,16 +127,16 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
           target.frameId !== response.frameId) throw new Error("browserd navigation failed");
       const currentFrame = () => connected() && target.loaderId === response.loaderId &&
         target.frameId === response.frameId ? target.frames.get(response.frameId) : undefined;
-      const deadline = Date.now() + 10_000;
       for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("browserd navigation incomplete");
         const frame = currentFrame();
         if (frame?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
         if (frame.lifecycle === "load" || waitUntil === "domcontentloaded" && frame.lifecycle === "dcl") break;
-        if (Date.now() >= deadline) throw new Error("browserd navigation incomplete");
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 20)));
       }
       await requireActive();
-      if (currentFrame()?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
+      if (Date.now() >= deadline || currentFrame()?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
       return { handled: true, result: { ok: true } };
     } finally { dispatching = false; }
   };

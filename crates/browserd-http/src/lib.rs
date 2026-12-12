@@ -2245,6 +2245,7 @@ pub fn render_api_response(response: ApiResponse, method: Method, path: &str) ->
                         browserd_actions::KnownFailureReason::SnapshotTooLarge => {
                             "snapshot_too_large"
                         }
+                        browserd_actions::KnownFailureReason::ResultTooLarge => "result_too_large",
                         browserd_actions::KnownFailureReason::DocumentChanged => "document_changed",
                     };
                     data.insert("reason".to_owned(), json!(reason));

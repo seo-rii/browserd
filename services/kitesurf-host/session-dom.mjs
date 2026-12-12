@@ -1,4 +1,4 @@
-import { documentHtml } from "./read-fixture.mjs";
+import { documentHtml } from "./document.mjs";
 
 export const documentMethods = new Set(["Kitesurf.snapshotBrowserdPage", "Kitesurf.inspectBrowserdNode",
   "Kitesurf.resolveBrowserdNode", "Kitesurf.readBrowserdNode", "Kitesurf.actBrowserdPage"]);
@@ -52,17 +52,28 @@ async function snapshot(pin, live, buildTree) {
     if (resultBytes > 4 * 1024 * 1024) return { tooLarge: true };
     nodes.push({ nodeId: id, ...fields });
   }
-  // Rects use the same live renderer geometry as public DOM.getBoxModel.
-  for (let start = 0; start < nodes.length; start += 16) {
-    await Promise.all(nodes.slice(start, start + 16).map(async node => {
-      const result = await pin.page.tryCall.getRect({ nodeId: node.nodeId });
-      const r = result?.rect;
-      if (r && [r.x, r.y, r.width, r.height].every(Number.isFinite) && r.width >= 0 && r.height >= 0) {
-        node.bounds = { x: r.x, y: r.y, width: r.width, height: r.height };
+  // Keep at most 16 renderer calls outstanding. A slow rectangle no
+  // longer stalls the next 16 nodes. Assign results in accessibility order.
+  let next = 0;
+  let failed = false;
+  const readBounds = async () => {
+    try {
+      while (!failed && next < nodes.length) {
+        requireLive(live);
+        const node = nodes[next++];
+        const result = await pin.page.tryCall.getRect({ nodeId: node.nodeId });
+        const r = result?.rect;
+        if (r && [r.x, r.y, r.width, r.height].every(Number.isFinite) && r.width >= 0 && r.height >= 0) {
+          node.bounds = { x: r.x, y: r.y, width: r.width, height: r.height };
+        }
       }
-    }));
-    requireLive(live);
-  }
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, nodes.length) }, readBounds));
+  requireLive(live);
   pin.rootId = tree.root.nodeId;
   pin.issued ??= new Map();
   for (const node of nodes) {
@@ -124,7 +135,10 @@ export async function documentCommand(ctx, req, pin, live, buildTree, handleInpu
     }
     return { objectId: object.objectId };
   }
-  if (field === "html") return { html: await documentHtml(pin.page, nodeId) };
+  if (field === "html") {
+    const html = await documentHtml(pin.page, nodeId);
+    return html === null ? { tooLarge: true } : { html };
+  }
   if (field === "attribute" && typeof name === "string" && name.length > 0 && name.length <= 1024) {
     return { value: attribute(node, name) };
   }

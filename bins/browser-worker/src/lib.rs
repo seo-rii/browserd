@@ -35,6 +35,7 @@ pub use session_shard_router::{
 };
 mod artifact_store;
 mod kitesurf_factory;
+mod kitesurf_page;
 mod kitesurf_read_fixture;
 mod kitesurf_runtime;
 pub use artifact_scanner::{

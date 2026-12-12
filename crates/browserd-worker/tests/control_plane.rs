@@ -56,6 +56,9 @@ type EvaluateBoundaryHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct FakeDriver {
+    retire: Mutex<Vec<browserd_core::SessionId>>,
+    first_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    reclaiming: AtomicBool,
     action_effects: AtomicUsize,
     evaluate_callbacks: AtomicUsize,
     approved_callbacks: AtomicUsize,
@@ -208,7 +211,38 @@ impl ChromiumDriver for FakeDriver {
         self.create_context(session_id)
     }
 
-    fn close_context(&self, _session_id: &browserd_core::SessionId) -> Result<(), DependencyError> {
+    fn context_retirement_requested(
+        &self,
+        id: &browserd_core::SessionId,
+        _: &OwnershipFence,
+    ) -> bool {
+        self.retire.lock().is_ok_and(|retire| retire.contains(id))
+    }
+    fn context_reclamation_pending(
+        &self,
+        _: &browserd_core::SessionId,
+        _: &OwnershipFence,
+    ) -> bool {
+        self.reclaiming.load(Ordering::SeqCst)
+    }
+    fn close_context(&self, session_id: &browserd_core::SessionId) -> Result<(), DependencyError> {
+        let hook = self
+            .first_close
+            .lock()
+            .map_err(|_| DependencyError::Unavailable)?
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self.reclaiming.load(Ordering::SeqCst)
+            && self.retire.lock().is_ok_and(|mut retire| {
+                let pending = retire.contains(session_id);
+                retire.retain(|id| id != session_id);
+                pending
+            })
+        {
+            return Err(DependencyError::OutcomeUncertain);
+        }
         let _gate = self
             .approved_effect_gate
             .lock()
@@ -1853,6 +1887,101 @@ fn unauthenticated_peer_and_drain_are_rejected() {
         ),
         Err(WorkerError::Draining)
     );
+}
+
+#[test]
+fn failed_context_retires_independently_and_retries_its_pending_receipt() -> Result<(), WorkerError>
+{
+    let (worker, peer, driver, _) = ready_worker(2).ok_or(WorkerError::InvalidConfiguration)?;
+    let create = |key, placement| {
+        worker.create_session(
+            &peer,
+            create_command(TenantId::new(), key, placement),
+            SessionTime::new(0),
+        )
+    };
+    let (lost, healthy) = (create("lost", 1)?, create("healthy", 2)?);
+    *driver
+        .retire
+        .lock()
+        .map_err(|_| WorkerError::StateUnavailable)? = vec![lost.session_id.clone()];
+    driver.reclaiming.store(true, Ordering::SeqCst);
+    worker.heartbeat(&peer, SessionTime::new(80))?;
+    let state = || {
+        worker
+            .get_session(&peer, &lost.session_id, &lost.fence)
+            .map(|snapshot| snapshot.lifecycle)
+    };
+    assert_eq!(state()?, SessionLifecycle::Closing);
+    assert!(
+        worker
+            .create_page(
+                &peer,
+                &healthy.session_id,
+                &healthy.fence,
+                SessionTime::new(90)
+            )
+            .is_ok()
+    );
+    assert_eq!(worker.expire_due(&peer, SessionTime::new(100)), Ok(1));
+    assert_eq!(state()?, SessionLifecycle::Closed);
+    worker.close_session(
+        &peer,
+        &healthy.session_id,
+        &healthy.fence,
+        SessionTime::new(101),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn retirement_rechecks_time_after_an_overlapping_expiration_pass() -> Result<(), WorkerError> {
+    let (worker, peer, driver, _) = ready_worker(3).ok_or(WorkerError::InvalidConfiguration)?;
+    let worker = Arc::new(worker);
+    let create =
+        |key| create_ready_session(&worker, &peer, key).ok_or(WorkerError::InvalidConfiguration);
+    let lost = [create("lost-a")?, create("lost-b")?];
+    let healthy = create("healthy")?;
+    *driver
+        .retire
+        .lock()
+        .map_err(|_| WorkerError::StateUnavailable)? = lost
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+
+    // After heartbeat chooses both routes at t=80, expiration observes the
+    // second one at t=90 while the first is still inside driver cleanup.
+    let expire = {
+        let worker = worker.clone();
+        let peer = peer.clone();
+        move || assert_eq!(worker.expire_due(&peer, SessionTime::new(90)), Ok(0))
+    };
+    *driver
+        .first_close
+        .lock()
+        .map_err(|_| WorkerError::StateUnavailable)? = Some(Box::new(expire));
+    worker.heartbeat(&peer, SessionTime::new(80))?;
+    for session in lost {
+        assert_eq!(
+            worker
+                .get_session(&peer, &session.session_id, &session.fence)?
+                .lifecycle,
+            SessionLifecycle::Closed
+        );
+    }
+    // Explicit requests must still reject a caller's backwards clock.
+    let close = |time| {
+        worker.close_session(
+            &peer,
+            &healthy.session_id,
+            &healthy.fence,
+            SessionTime::new(time),
+        )
+    };
+    assert_eq!(close(80), Err(WorkerError::InvalidActionTransition));
+    assert_eq!(close(90)?.lifecycle, SessionLifecycle::Closed);
+    Ok(())
 }
 
 #[test]

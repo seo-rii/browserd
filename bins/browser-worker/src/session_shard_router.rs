@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -311,12 +312,17 @@ pub struct SessionShardRouter<F: ?Sized, A> {
 }
 
 struct RouterState {
+    // Retain close receipts for replay without scanning them on every renewal.
     entries: HashMap<SessionId, Arc<SessionEntry>>,
+    live: HashMap<SessionId, Arc<SessionEntry>>,
     occupied: usize,
     max_sessions: usize,
 }
 
 struct SessionEntry {
+    renewal_failed: AtomicBool,
+    awaiting_receipt: AtomicBool,
+    session_id: SessionId,
     tenant_id: TenantId,
     fence: OwnershipFence,
     options: Option<WorkerSessionOptionsV1>,
@@ -406,6 +412,7 @@ where
             heartbeat_round: Mutex::new(()),
             state: Mutex::new(RouterState {
                 entries: HashMap::new(),
+                live: HashMap::new(),
                 occupied: 0,
                 max_sessions,
             }),
@@ -433,12 +440,12 @@ where
             .ok_or(DependencyError::Rejected)
     }
 
-    fn entries(&self) -> Result<Vec<Arc<SessionEntry>>, DependencyError> {
+    fn live_entries(&self) -> Result<Vec<Arc<SessionEntry>>, DependencyError> {
         Ok(self
             .state
             .lock()
             .map_err(|_| DependencyError::Unavailable)?
-            .entries
+            .live
             .values()
             .cloned()
             .collect())
@@ -452,6 +459,9 @@ where
                 .state
                 .lock()
                 .map_err(|_| DependencyError::Unavailable)?;
+            if entry.renewal_failed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             match &mut *state {
                 EntryState::Active { shard, in_flight } => {
                     *in_flight = in_flight
@@ -485,7 +495,7 @@ where
     fn qualify_all(&self) -> Result<(), DependencyError> {
         self.factory.qualify_daemon()?;
         let mut shards = HashSet::new();
-        for entry in self.entries()? {
+        for entry in self.live_entries()? {
             let Some((shard, _active)) = Self::pin_active(entry)? else {
                 continue;
             };
@@ -593,9 +603,13 @@ where
             .map_err(|_| DependencyError::Unavailable)?;
         self.factory
             .heartbeat_daemon(&self.worker_id, self.worker_epoch)?;
-        let entries = self.entries()?;
+        let entries = self.live_entries()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
         let worker_count = entries.len().min(MAX_PARALLEL_SHARD_RENEWALS);
-        let pending = Mutex::new(entries.into_iter());
+        let pending = Mutex::new(entries.iter().cloned());
+        let failed = Mutex::new(HashSet::new());
         let shards = Mutex::new(HashSet::new());
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(worker_count);
@@ -625,21 +639,32 @@ where
                                 let _ = self.observe_reclamation(&entry, observation);
                                 return Ok(());
                             }
-                            let Some((shard, _active)) = Self::pin_active(entry)? else {
+                            let Some((shard, active)) = Self::pin_active(entry)? else {
                                 return Ok(());
                             };
-                            let first_for_shard = match shard.engine_instance {
-                                Some(instance) => shards
+                            if let Some(instance) = &shard.engine_instance
+                                && !shards
                                     .lock()
                                     .map_err(|_| DependencyError::Unavailable)?
-                                    .insert(instance),
-                                None => true,
-                            };
-                            if first_for_shard {
-                                shard.lifecycle.heartbeat()
-                            } else {
-                                Ok(())
+                                    .insert(instance.clone())
+                            {
+                                return Ok(());
                             }
+                            let result = shard.lifecycle.heartbeat();
+                            if result.is_err()
+                                && let Some(instance @ EngineInstance::Kitesurf { .. }) =
+                                    shard.engine_instance
+                            {
+                                // The daemon check covers the shared broker. Quarantine
+                                // every route using this exact physical generation.
+                                active.entry.renewal_failed.store(true, Ordering::Release);
+                                failed
+                                    .lock()
+                                    .map_err(|_| DependencyError::Unavailable)?
+                                    .insert(instance);
+                                return Ok(());
+                            }
+                            result
                         }))
                         .unwrap_or(Err(DependencyError::OutcomeUncertain));
                         if let Err(error) = renewal {
@@ -666,6 +691,23 @@ where
                     .unwrap_or(Err(DependencyError::OutcomeUncertain));
                 if let Err(error) = result {
                     let _ = first_error.get_or_insert(error);
+                }
+            }
+            let failed = failed.lock().map_err(|_| DependencyError::Unavailable)?;
+            if !failed.is_empty() {
+                for entry in &entries {
+                    let state = entry
+                        .state
+                        .lock()
+                        .map_err(|_| DependencyError::Unavailable)?;
+                    if let EntryState::Active { shard, .. } = &*state
+                        && shard
+                            .engine_instance
+                            .as_ref()
+                            .is_some_and(|instance| failed.contains(instance))
+                    {
+                        entry.renewal_failed.store(true, Ordering::Release);
+                    }
                 }
             }
             first_error.map_or(Ok(()), Err)
@@ -727,14 +769,6 @@ where
         entry: &Arc<SessionEntry>,
         error: DependencyError,
     ) {
-        if error == DependencyError::OutcomeUncertain {
-            if let Ok(mut state) = entry.state.lock() {
-                *state = EntryState::CreateFailed(error);
-                entry.changed.notify_all();
-            }
-            return;
-        }
-
         let Ok(mut router) = self.state.lock() else {
             if let Ok(mut state) = entry.state.lock() {
                 *state = EntryState::CreateFailed(DependencyError::OutcomeUncertain);
@@ -751,8 +785,11 @@ where
             .get(session_id)
             .is_some_and(|stored| Arc::ptr_eq(stored, entry))
         {
-            router.entries.remove(session_id);
-            router.occupied = router.occupied.saturating_sub(1);
+            router.live.remove(session_id);
+            if error != DependencyError::OutcomeUncertain {
+                router.entries.remove(session_id);
+                router.occupied = router.occupied.saturating_sub(1);
+            }
         }
         entry.changed.notify_all();
     }
@@ -778,6 +815,9 @@ where
                     return Err(DependencyError::Unavailable);
                 }
                 let entry = Arc::new(SessionEntry {
+                    renewal_failed: AtomicBool::new(false),
+                    awaiting_receipt: AtomicBool::new(false),
+                    session_id: session_id.clone(),
                     tenant_id: tenant_id.clone(),
                     fence: fence.clone(),
                     options: options.cloned(),
@@ -786,6 +826,7 @@ where
                     changed: Condvar::new(),
                 });
                 state.entries.insert(session_id.clone(), Arc::clone(&entry));
+                state.live.insert(session_id.clone(), Arc::clone(&entry));
                 state.occupied += 1;
                 (entry, true)
             }
@@ -973,6 +1014,9 @@ where
         let observation = catch_unwind(AssertUnwindSafe(|| {
             pending.lifecycle.observe_kitesurf_reclamation()
         }));
+        // Only an authenticated "not yet" permits a maintenance retry.
+        // A foreign receipt, panic or failed observer cannot grant that status.
+        let waiting = matches!(observation, Ok(Ok(None)));
         if matches!(observation, Ok(Ok(Some(receipt))) if receipt == pending.expected) {
             return self.publish_tombstone(entry);
         }
@@ -983,6 +1027,9 @@ where
         if !matches!(*state, EntryState::Closing) {
             return Err(DependencyError::OutcomeUncertain);
         }
+        // Keep the bit through a successful background observation until the
+        // worker replays close against the exact tombstone to clear its charge.
+        entry.awaiting_receipt.store(waiting, Ordering::Release);
         *state = EntryState::AwaitingReclamation(pending);
         entry.changed.notify_all();
         Err(DependencyError::OutcomeUncertain)
@@ -1004,6 +1051,7 @@ where
             .occupied
             .checked_sub(1)
             .ok_or(DependencyError::OutcomeUncertain)?;
+        router.live.remove(&entry.session_id);
         *state = EntryState::Tombstone;
         entry.changed.notify_all();
         Ok(())
@@ -1327,6 +1375,17 @@ where
         requested: WorkerIsolationProfile,
     ) -> Result<CreatedSessionContext, DependencyError> {
         self.create_owned(tenant, session, fence, options, Some(requested))
+    }
+
+    fn context_retirement_requested(&self, id: &SessionId, fence: &OwnershipFence) -> bool {
+        self.entry(id).is_ok_and(|entry| {
+            entry.fence == *fence && entry.renewal_failed.load(Ordering::Acquire)
+        })
+    }
+    fn context_reclamation_pending(&self, id: &SessionId, fence: &OwnershipFence) -> bool {
+        self.entry(id).is_ok_and(|entry| {
+            entry.fence == *fence && entry.awaiting_receipt.load(Ordering::Acquire)
+        })
     }
 
     fn shard_managed_contexts(&self) -> bool {
@@ -1856,6 +1915,22 @@ mod disposal_tests {
             termination_error: None,
             gate: None,
         })
+    }
+
+    #[test]
+    fn maintenance_visits_only_live_routes_and_preserves_close_replay() {
+        let (router, tenant, active, fence) = open(lifecycle(None));
+        for _ in 0..10_000 {
+            let id = SessionId::new();
+            router
+                .create_context_owned(&tenant, &id, &fence)
+                .expect("create");
+            router.close_context_fenced(&id, &fence).expect("close");
+            router.close_context_fenced(&id, &fence).expect("replay");
+        }
+        let entries = router.live_entries().expect("live index");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, active);
     }
 
     #[test]

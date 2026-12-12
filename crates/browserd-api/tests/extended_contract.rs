@@ -1465,3 +1465,37 @@ fn typed_approval_summary_exposes_review_metadata_without_action_contents()
     }
     Ok(())
 }
+
+#[test]
+fn wait_conditions_leave_response_time_and_unknown_keys_are_rejected() {
+    let valid = |execution_timeout_ms, action| {
+        ActionSubmitRequest {
+            page_id: PageId::new(),
+            if_session_incarnation: 1,
+            execution_timeout_ms,
+            action,
+        }
+        .validate()
+        .is_ok()
+    };
+    let quiet = |quiet_ms| ActionPayload::WaitFor {
+        condition: WaitCondition::NetworkQuiet { quiet_ms },
+    };
+    assert!(!valid(50, quiet(1)));
+    assert!(!valid(100, quiet(50)));
+    assert!(valid(101, quiet(50)));
+    for key in ["F1", "Space", "Control", "한"] {
+        assert!(valid(
+            1000,
+            ActionPayload::PressKey {
+                key: key.to_owned()
+            }
+        ));
+    }
+    assert!(!valid(
+        1000,
+        ActionPayload::PressKey {
+            key: "NotAKey".to_owned()
+        }
+    ));
+}

@@ -122,6 +122,9 @@ impl KitesurfRuntime {
             .name("kitesurf-launch".into())
             .spawn(move || {
                 for request in requests {
+                    if !request.can_start(Instant::now()) {
+                        continue;
+                    }
                     let result = EngineProcess::spawn(
                         &executable,
                         &config,
@@ -130,6 +133,8 @@ impl KitesurfRuntime {
                         request.group,
                         request.korean,
                     );
+                    // A timed-out receiver has dropped its half. In that case
+                    // the returned EngineProcess drops here and stops the child.
                     let _ = request.reply.send(result);
                 }
             })?;
@@ -267,9 +272,11 @@ impl KitesurfRuntime {
         let relay = runtime
             .block_on(start_relay(&directory, self.broker))
             .map_err(|_| DependencyError::Unavailable)?;
-        let (reply, result) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (reply, result) = tokio::sync::oneshot::channel();
         self.launcher
             .try_send(Launch {
+                deadline,
                 korean: options.locale == "ko-KR",
                 directory,
                 relay,
@@ -281,14 +288,14 @@ impl KitesurfRuntime {
             .process
             .get_mut()
             .map_err(|_| DependencyError::Unavailable)? = Some(
-            result
-                .recv()
+            runtime
+                .block_on(async { tokio::time::timeout_at(deadline.into(), result).await })
+                .map_err(|_| DependencyError::Unavailable)?
                 .map_err(|_| DependencyError::Unavailable)?
                 .map_err(|_| DependencyError::Unavailable)?,
         );
         let lease = Arc::new(lease);
         runtime.block_on(async {
-            let deadline = Instant::now() + Duration::from_secs(10);
             while !socket.exists() {
                 if !lease.running()? || Instant::now() >= deadline {
                     return Err(DependencyError::Unavailable);
@@ -321,7 +328,7 @@ impl KitesurfRuntime {
             {
                 return Err(DependencyError::Rejected);
             }
-            crate::kitesurf_read_fixture::page_driver(
+            crate::kitesurf_page::page_driver(
                 tenant.clone(),
                 session.clone(),
                 fence.clone(),
@@ -391,11 +398,18 @@ async fn start_relay(directory: &tempfile::TempDir, broker: SocketAddr) -> io::R
 }
 
 struct Launch {
+    deadline: Instant,
     korean: bool,
     group: Option<Group>,
     directory: tempfile::TempDir,
     relay: BrokerRelay,
-    reply: mpsc::SyncSender<io::Result<EngineProcess>>,
+    reply: tokio::sync::oneshot::Sender<io::Result<EngineProcess>>,
+}
+
+impl Launch {
+    fn can_start(&self, now: Instant) -> bool {
+        now < self.deadline && !self.reply.is_closed()
+    }
 }
 
 struct EngineProcess {
@@ -740,6 +754,27 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn queued_launch_expires_or_cancels_before_spawn() -> io::Result<()> {
+        let (reply, waiter) = tokio::sync::oneshot::channel();
+        let directory = tempfile::tempdir()?;
+        let relay = start_relay(&directory, SocketAddr::from(([127, 0, 0, 1], 9))).await?;
+        let now = Instant::now();
+        let job = Launch {
+            deadline: now + Duration::from_secs(10),
+            korean: false,
+            group: None,
+            directory,
+            relay,
+            reply,
+        };
+        assert!(job.can_start(now));
+        assert!(!job.can_start(job.deadline));
+        drop(waiter);
+        assert!(!job.can_start(now));
+        Ok(())
+    }
 
     fn test_lease(
         runtime: &tokio::runtime::Runtime,

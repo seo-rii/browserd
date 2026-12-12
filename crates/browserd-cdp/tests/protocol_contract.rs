@@ -197,3 +197,51 @@ fn decoder_accepts_multiple_complete_frames_without_overreading() {
     assert!(matches!(second, CdpIncoming::Event { method, .. } if method == "B"));
     assert_eq!(source, Bytes::new());
 }
+
+#[test]
+fn fragmented_search_restarts_after_consumption_and_buffer_replacement() {
+    let mut codec = CdpFrameCodec::new(4096);
+    let mut partial = BytesMut::from(&b"{\"id\":1,\"result\":{\"name\":\"unfinished"[..]);
+    assert_eq!(codec.decode(&mut partial), Ok(None));
+    let mut replacement = BytesMut::with_capacity(4096);
+    replacement.extend_from_slice(b"{\"id\":2,\"result\":{}}\0{\"id\":3,\"result\":{\"name\":\"");
+    assert!(matches!(
+        codec.decode(&mut replacement),
+        Ok(Some(CdpIncoming::Response { id: 2, .. }))
+    ));
+    for _ in 0..256 {
+        assert_eq!(codec.decode(&mut replacement), Ok(None));
+        replacement.extend_from_slice(b"chunk");
+    }
+    replacement.extend_from_slice(b"\"}}\0{\"id\":4,\"result\":{}}\0");
+    for wanted in [3, 4] {
+        assert!(
+            matches!(codec.decode(&mut replacement),Ok(Some(CdpIncoming::Response { id,.. })) if id==wanted)
+        );
+    }
+    assert!(replacement.is_empty());
+    assert_eq!(codec.decode(&mut partial), Ok(None));
+    partial.clear();
+    partial.extend_from_slice(b"{\"id\":5,\"result\":{}}\0");
+    assert!(matches!(
+        codec.decode(&mut partial),
+        Ok(Some(CdpIncoming::Response { id: 5, .. }))
+    ));
+}
+
+#[test]
+fn the_complete_fragmented_length_is_charged_to_the_frame_limit() {
+    let mut codec = CdpFrameCodec::new(16);
+    let mut partial = BytesMut::with_capacity(32);
+    partial.extend_from_slice(&[b'x'; 16]);
+    assert_eq!(codec.decode(&mut partial), Ok(None));
+    partial.extend_from_slice(b"x\0");
+    assert!(matches!(
+        codec.decode(&mut partial),
+        Err(CdpError::FrameTooLarge {
+            limit: 16,
+            observed: 17
+        })
+    ));
+    assert!(codec.is_desynchronized());
+}

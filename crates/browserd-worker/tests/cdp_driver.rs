@@ -3673,13 +3673,26 @@ async fn go_back_to_a_same_document_entry_completes_without_a_load() {
     assert_eq!(traverse["params"]["entryId"], 10);
     respond(&mut page.writer, &traverse, json!({})).await;
 
+    // A child URL change shares the flattened session but cannot complete top-level history.
+    write_message(
+        &mut page.writer,
+        json!({
+            "method": "Page.navigatedWithinDocument",
+            "sessionId": "flat-primary",
+            "params": {"frameId": "child", "url": "https://example.test/a#child"}
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!go_back.is_finished());
+
     // A same-document entry fires navigatedWithinDocument and commits no new loader.
     write_message(
         &mut page.writer,
         json!({
             "method": "Page.navigatedWithinDocument",
             "sessionId": "flat-primary",
-            "params": {"frameId": "frame", "url": "https://example.test/a"}
+            "params": {"frameId": "frame-flat-primary", "url": "https://example.test/a"}
         }),
     )
     .await;
@@ -3723,7 +3736,7 @@ async fn press_key_with_an_unresolvable_name_is_rejected_before_dispatch() {
     let press = spawn_action(&page, br#"{"type":"press_key","key":"NotAKey"}"#, None);
     assert_eq!(
         press.await.unwrap(),
-        ActionExecutionResult::FailedKnown("browser_operation_rejected".to_owned())
+        ActionExecutionResult::FailedKnown("invalid_action_arguments".to_owned())
     );
     assert!(
         has_no_command_bytes(&mut page.reader, false).await,
@@ -4455,14 +4468,38 @@ async fn wait_for_polls_until_the_condition_holds() {
 }
 
 #[tokio::test]
-async fn wait_for_times_out_when_the_condition_never_holds() {
+async fn invalid_selector_rejects_without_polling_until_timeout() {
     let mut page = owned_page().await;
     let wait = spawn_action(
+        &page,
+        br#"{"type":"wait_for","condition":{"type":"selector_attached","selector":"["}}"#,
+        None,
+    );
+    let poll = read_command(&mut page.reader).await;
+    respond(
+        &mut page.writer,
+        &poll,
+        json!({"exceptionDetails":{"text":"SyntaxError"}}),
+    )
+    .await;
+    assert_eq!(
+        wait.await.unwrap(),
+        ActionExecutionResult::FailedKnown("browser_operation_rejected".to_owned())
+    );
+    assert!(!page.manager.is_tainted());
+}
+
+#[tokio::test]
+async fn wait_for_times_out_when_the_condition_never_holds() {
+    let mut page = owned_page().await;
+    let mut wait = spawn_action(
         &page,
         br#"{"type":"wait_for","condition":{"type":"load_state","state":"load"}}"#,
         Some(Instant::now() + Duration::from_millis(150)),
     );
-    let poll = read_command(&mut page.reader).await;
+    let result=tokio::time::timeout(Duration::from_secs(1),async {
+    loop {
+    let poll = tokio::select!{ result=&mut wait => break result.unwrap(), poll=read_command(&mut page.reader)=>poll };
     assert_eq!(poll["method"], "Runtime.evaluate");
     respond(
         &mut page.writer,
@@ -4471,11 +4508,10 @@ async fn wait_for_times_out_when_the_condition_never_holds() {
     )
     .await;
 
+    }
+    }).await.expect("the action deadline must end the wait");
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .expect("the action deadline must end the wait")
-            .unwrap(),
+        result,
         ActionExecutionResult::FailedKnown("navigation_timeout".to_owned())
     );
     assert!(!page.drain.0.load(Ordering::SeqCst));

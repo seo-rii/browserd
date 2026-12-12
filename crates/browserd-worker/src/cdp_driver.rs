@@ -126,10 +126,7 @@ impl CdpChromiumDriver {
                             .get("result")
                             .and_then(|result| result.get("value"))
                             .and_then(serde_json::Value::as_str)
-                            .filter(|value| {
-                                value.len() <= MAX_ACTION_RESULT_BYTES
-                                    && !value.chars().any(char::is_control)
-                            })
+                            .filter(|value| !value.chars().any(char::is_control))
                         else {
                             return ActionExecutionResult::OutcomeUnknown;
                         };
@@ -141,7 +138,9 @@ impl CdpChromiumDriver {
                     }
                     // The command already produced its caller-facing result; the size cap below
                     // is the only gate.
-                    ActionResultShape::Json | ActionResultShape::Snapshot => result,
+                    ActionResultShape::Json
+                    | ActionResultShape::Read
+                    | ActionResultShape::Snapshot => result,
                 };
                 let max_result_bytes = if matches!(result_shape, ActionResultShape::Snapshot) {
                     browserd_actions::MAX_SNAPSHOT_RESULT_CONTENT_BYTES
@@ -154,6 +153,16 @@ impl CdpChromiumDriver {
                     }
                     Ok(_) if matches!(result_shape, ActionResultShape::Snapshot) => {
                         ActionExecutionResult::FailedKnown("snapshot_too_large".to_owned())
+                    }
+                    Ok(_)
+                        if matches!(
+                            result_shape,
+                            ActionResultShape::Read
+                                | ActionResultShape::Title
+                                | ActionResultShape::Url
+                        ) =>
+                    {
+                        ActionExecutionResult::FailedKnown("result_too_large".to_owned())
                     }
                     _ => ActionExecutionResult::OutcomeUnknown,
                 }
@@ -1434,6 +1443,8 @@ enum ActionResultShape {
     Title,
     /// The command already produced its final, caller-facing JSON result.
     Json,
+    /// A completed observation has no ambiguous browser effect on overflow.
+    Read,
     /// A validated read-only snapshot has the SPEC 4 MiB result allowance.
     Snapshot,
 }
@@ -1579,29 +1590,29 @@ fn parse_action_payload(payload: &[u8]) -> Result<(PageCommand, ActionResultShap
                 selector,
                 frame_path,
             },
-            ActionResultShape::Json,
+            ActionResultShape::Read,
         )),
         WorkerActionCommand::GetText { node_ref } => {
-            Ok((PageCommand::GetText { node_ref }, ActionResultShape::Json))
+            Ok((PageCommand::GetText { node_ref }, ActionResultShape::Read))
         }
         WorkerActionCommand::GetHtml { node_ref } => {
-            Ok((PageCommand::GetHtml { node_ref }, ActionResultShape::Json))
+            Ok((PageCommand::GetHtml { node_ref }, ActionResultShape::Read))
         }
         WorkerActionCommand::GetAttribute { node_ref, name } => Ok((
             PageCommand::GetAttribute { node_ref, name },
-            ActionResultShape::Json,
+            ActionResultShape::Read,
         )),
         WorkerActionCommand::GetProperties { node_ref } => Ok((
             PageCommand::GetProperties { node_ref },
-            ActionResultShape::Json,
+            ActionResultShape::Read,
         )),
         WorkerActionCommand::GetComputedStyle { node_ref } => Ok((
             PageCommand::GetComputedStyle { node_ref },
-            ActionResultShape::Json,
+            ActionResultShape::Read,
         )),
         WorkerActionCommand::ExtractTable { node_ref } => Ok((
             PageCommand::ExtractTable { node_ref },
-            ActionResultShape::Json,
+            ActionResultShape::Read,
         )),
         WorkerActionCommand::GetUrl => Ok((PageCommand::ReadUrl, ActionResultShape::Url)),
         WorkerActionCommand::GetTitle => Ok((PageCommand::ReadTitle, ActionResultShape::Title)),
@@ -1672,5 +1683,30 @@ fn map_approval_error(error: OwnerActorError) -> ApprovedActionError {
         }
         OwnerActorError::Unavailable => ApprovedActionError::Unavailable,
         _ => ApprovedActionError::OutcomeUncertain,
+    }
+}
+
+#[cfg(test)]
+mod read_budget {
+    use super::*;
+    #[test]
+    fn json_framing_and_escaped_text_count_towards_the_inline_read_limit() {
+        let read = |html: &str| {
+            CdpChromiumDriver::format_action_execution(
+                Ok(json!({"html":html})),
+                ActionResultShape::Read,
+            )
+        };
+        for html in ["x".repeat(65_530), "한".repeat(21_842), "\"".repeat(32_763)] {
+            assert_eq!(
+                read(&html),
+                ActionExecutionResult::FailedKnown("result_too_large".to_owned())
+            );
+            assert!(matches!(read("next"), ActionExecutionResult::Succeeded(_)));
+        }
+        assert!(matches!(
+            read(&"x".repeat(65_525)),
+            ActionExecutionResult::Succeeded(_)
+        ));
     }
 }

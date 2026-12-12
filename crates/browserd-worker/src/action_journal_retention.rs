@@ -132,6 +132,20 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         let Some(pool) = &self.action_journal_pool else {
             return Ok(true);
         };
+        // Admission must never see QueueFull just because maintenance
+        // visited a live session. Recheck eligibility under the action owner.
+        {
+            let session = match executor.state.try_lock() {
+                Ok(session) => session,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(WorkerError::StateUnavailable);
+                }
+            };
+            if !can_seal(&session) {
+                return Ok(false);
+            }
+        }
         let Ok(_owner) = ActionOwner::claim(&executor.action_owner) else {
             return Ok(false);
         };
@@ -139,18 +153,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             .state
             .lock()
             .map_err(|_| WorkerError::StateUnavailable)?;
-        if !matches!(
-            session.machine.lifecycle(),
-            SessionLifecycle::Closed | SessionLifecycle::Failed
-        ) || session.occupies_capacity
-            || !session.pending_download_rollbacks.is_empty()
-            || session.actions.values().any(|action| {
-                matches!(
-                    action.snapshot.status,
-                    ActionStatus::PendingApproval | ActionStatus::Queued | ActionStatus::Running
-                )
-            })
-        {
+        if !can_seal(&session) {
             return Ok(false);
         }
         let fence = session.machine.snapshot().owner_fence;
@@ -182,42 +185,74 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         let Some(pool) = &self.action_journal_pool else {
             return Ok(0);
         };
-        let candidates = {
+        // Keep the cursor at the last visited entry, even on a short deadline.
+        // expire_due already owns session and create-idempotency reclamation;
+        // invoking it here would add an unbounded second pass to every page.
+        {
             let mut cursor = self
                 .journal_seal_cursor
                 .lock()
                 .map_err(|_| WorkerError::StateUnavailable)?;
-            let worker = self.lock_worker()?;
-            let mut ids = worker.sessions.keys().cloned().collect::<Vec<_>>();
-            ids.sort();
-            let start = cursor
-                .as_ref()
-                .map_or(0, |after| ids.partition_point(|id| id <= after));
-            let selected = ids
-                .iter()
-                .cycle()
-                .skip(start)
-                .take(limit.min(ids.len()))
-                .cloned()
-                .collect::<Vec<_>>();
-            *cursor = selected.last().cloned();
-            selected
-                .iter()
-                .filter_map(|id| worker.sessions.get(id).cloned())
-                .collect::<Vec<_>>()
-        };
-        for executor in candidates {
-            if Instant::now() >= deadline {
-                return Ok(0);
+            let candidates = {
+                let worker = self.lock_worker()?;
+                journal_page(&worker.sessions, cursor.as_ref(), limit)
+            };
+            for (id, executor) in candidates {
+                if Instant::now() >= deadline {
+                    return Ok(0);
+                }
+                let _ = self.seal_idle_action_journal(&executor);
+                *cursor = Some(id);
             }
-            // A failed seal is conservative: the pool will keep that WAL charged and retained.
-            let _ = self.seal_idle_action_journal(&executor);
         }
-        self.reclaim_retired(self.clock.now()?);
         if Instant::now() >= deadline {
             return Ok(0);
         }
         pool.maintain(self.clock.now()?.get(), limit, deadline)
             .map_err(|_| WorkerError::DurabilityUnavailable)
+    }
+}
+
+fn can_seal(session: &SessionState) -> bool {
+    matches!(
+        session.machine.lifecycle(),
+        SessionLifecycle::Closed | SessionLifecycle::Failed
+    ) && !session.occupies_capacity
+        && session.pending_download_rollbacks.is_empty()
+        && !session.actions.values().any(|action| {
+            matches!(
+                action.snapshot.status,
+                ActionStatus::PendingApproval | ActionStatus::Queued | ActionStatus::Running
+            )
+        })
+}
+
+fn journal_page<K: Ord + Clone, V: Clone>(
+    sessions: &BTreeMap<K, V>,
+    after: Option<&K>,
+    limit: usize,
+) -> Vec<(K, V)> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let lower = after.map_or(Unbounded, Excluded);
+    sessions
+        .range((lower, Unbounded))
+        .chain(sessions.iter())
+        .take(limit.min(sessions.len()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_single_candidate_page_never_clones_the_other_retained_entries() {
+        let marker = Arc::new(());
+        let sessions: BTreeMap<_, _> = (0..1000).map(|id| (id, Arc::clone(&marker))).collect();
+        let page = journal_page(&sessions, Some(&998), 1);
+        assert_eq!(page[0].0, 999);
+        assert_eq!(Arc::strong_count(&marker), 1002);
+        let wrapped = journal_page(&sessions, Some(&999), 2);
+        assert_eq!((wrapped[0].0, wrapped[1].0), (0, 1));
     }
 }

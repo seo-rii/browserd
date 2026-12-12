@@ -569,3 +569,19 @@ fn lookup_cannot_extend_ttl_and_rejects_unknown_tokens_and_backward_clock() {
         );
     }
 }
+
+#[test]
+fn rejected_snapshot_does_not_publish_or_evict_handles() {
+    let mut store = NodeHandleStore::new(2, Duration::from_secs(60));
+    let now = TargetTime::new(10);
+    let retained = store.insert(binding(7), now);
+    let rejected = store
+        .try_insert_batch(vec![binding(8), binding(9)], now, |handles| {
+            Err::<(), _>(handles.to_vec())
+        })
+        .expect_err("response was too large");
+    for handle in rejected {
+        assert!(store.lookup_binding(&handle, now).is_err());
+    }
+    assert_eq!(store.lookup_binding(&retained, now), Ok(binding(7)));
+}
