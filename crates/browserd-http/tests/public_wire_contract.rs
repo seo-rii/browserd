@@ -306,3 +306,21 @@ async fn actual_unknown_action_and_event_page_use_the_shared_wire_fixture()
     assert_eq!(value, fixture()["responses"]["event_page"]);
     Ok(())
 }
+
+#[test]
+fn session_delete_only_uses_accepted_while_closure_is_pending() {
+    for (lifecycle, expected) in [
+        (SessionLifecycle::Closed, 200),
+        (SessionLifecycle::Failed, 200),
+        (SessionLifecycle::Closing, 202),
+    ] {
+        let mut resource = session();
+        resource.lifecycle = lifecycle;
+        let response = render_api_response(
+            ApiResponse::SessionClosed(ApiEnvelope::new(resource)),
+            Method::DELETE,
+            "/v1/sessions/id",
+        );
+        assert_eq!(response.status(), expected);
+    }
+}

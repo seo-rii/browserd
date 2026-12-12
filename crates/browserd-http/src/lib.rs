@@ -2161,12 +2161,15 @@ pub fn render_api_response(response: ApiResponse, method: Method, path: &str) ->
         ),
         ApiResponse::Session(envelope) | ApiResponse::SessionClosed(envelope) => {
             let session = envelope.data();
-            let status =
-                if method == Method::DELETE && session.lifecycle != SessionLifecycle::Closed {
-                    StatusCode::ACCEPTED
-                } else {
-                    StatusCode::OK
-                };
+            let status = if method == Method::DELETE
+                && !matches!(
+                    session.lifecycle,
+                    SessionLifecycle::Closed | SessionLifecycle::Failed
+                ) {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
             (
                 status,
                 envelope.trace_id(),
