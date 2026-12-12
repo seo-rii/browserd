@@ -7,9 +7,15 @@ function performNodeAction(action, expectedUrl, value) {
   if (action === 'text') {
     const text = el.innerText != null ? el.innerText : el.textContent;
     const value = String(text || '');
-    let end = Math.min(value.length, 60000);
-    if (end === 60000 && value.codePointAt(end - 1) > 0xffff) end--;
-    return {text: value.slice(0, end)};
+    if (value.length <= 65536) return {text: value};
+    let end = 65536;
+    if (value.codePointAt(end - 1) > 0xffff) end--;
+    let bytes = 0;
+    for (const char of value) {
+      const cp = char.codePointAt(0);
+      bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    }
+    return {text: value.slice(0, end), original_bytes: bytes};
   }
   const enabled = () => !el.disabled && !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true';
   if (!enabled()) return null;

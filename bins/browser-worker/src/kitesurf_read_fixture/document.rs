@@ -240,7 +240,19 @@ impl DocumentOperation {
             "value" if result.is_null() => true,
             _ => result.is_string(),
         };
-        if !valid || value.as_object().is_none_or(|object| object.len() != 1) {
+        let field_count = if self.result_key == "text"
+            && value["truncated"] == true
+            && value["original_bytes"].is_u64()
+        {
+            3
+        } else {
+            1
+        };
+        if !valid
+            || value
+                .as_object()
+                .is_none_or(|object| object.len() != field_count)
+        {
             return Err(ObservationError::InvalidResult);
         }
         Ok(value)

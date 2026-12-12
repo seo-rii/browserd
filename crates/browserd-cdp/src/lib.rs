@@ -9,7 +9,9 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 
+mod node_text;
 mod transport;
+pub use node_text::node_text_result;
 
 pub use transport::{
     CdpClient, CdpCommandError, CdpDriver, CdpTransport, CdpTransportConfig, CdpTransportError,

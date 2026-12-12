@@ -77,7 +77,19 @@ const MAX_SNAPSHOT_NODE_STRING_BYTES: usize = 4_096;
 /// Upper bound on the matches a single `query_all` mints, to bound resolution work.
 const MAX_QUERY_ALL_MATCHES: usize = 256;
 /// Extracts a bounded, rendered-text view of a resolved node for `get_text`.
-const NODE_TEXT_FUNCTION: &str = "function () { const value = this.innerText != null ? this.innerText : (this.textContent || ''); return String(value).slice(0, 60000); }";
+const NODE_TEXT_FUNCTION: &str = r#"function () {
+    const text = this.innerText != null ? this.innerText : this.textContent;
+    const value = String(text || '');
+    if (value.length <= 65536) return {text: value};
+    let end = 65536;
+    if (value.codePointAt(end - 1) > 0xffff) end--;
+    let bytes = 0;
+    for (const char of value) {
+      const cp = char.codePointAt(0);
+      bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    }
+    return {text: value.slice(0, end), original_bytes: bytes};
+}"#;
 /// Collects a curated set of scalar element properties for `get_properties`.
 const NODE_PROPERTIES_FUNCTION: &str = "function () { const el = this; const out = {}; for (const key of ['tagName','id','className','name','type','value','checked','disabled','selected','readOnly','multiple','href','src','alt','title','placeholder','ariaLabel','role']) { const v = el[key]; if (v !== undefined && v !== null && typeof v !== 'object' && typeof v !== 'function') out[key] = v; } return out; }";
 /// Serializes the full computed style of a resolved node for `get_computed_style`.
@@ -5465,7 +5477,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 deadline,
             )
             .await?;
-        Ok(json!({ "text": text }))
+        browserd_cdp::node_text_result(&text).ok_or(OwnerActorError::Rejected)
     }
 
     /// Reads the `outerHTML` of a resolved node, or the whole document when no node is given.
