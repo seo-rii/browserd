@@ -1721,9 +1721,10 @@ async fn lease_scan_ignores_queued_history_and_ends_on_an_exact_page() {
     let f = Fixture::new(8, 8, vec![]);
     f.observe().await;
     let (active, _) = f.active(TenantId::new()).await;
+    let queued_tenant = TenantId::new();
     for _ in 0..160 {
         f.store
-            .enqueue_session_admission(f.request(TenantId::new()))
+            .enqueue_session_admission(f.request(queued_tenant.clone()))
             .await
             .unwrap();
     }
@@ -1852,4 +1853,41 @@ async fn retired_capacity_returns_only_after_retention_without_resurrecting_keys
     )
     .unwrap();
     store.enqueue_session_admission(fresh).await.unwrap();
+}
+
+#[tokio::test]
+async fn lease_cursor_prioritizes_earliest_expiry_across_pages() {
+    let f = Fixture::new(8, 8, vec![]);
+    f.observe().await;
+    let (first, _) = f.active(TenantId::new()).await;
+    f.clock.set(START + 1_000);
+    let reserved = f.reserve(TenantId::new()).await;
+    let recorded = f
+        .store
+        .record_session_reservation(&reserved, f.reservation_proof(&reserved, 2))
+        .await
+        .unwrap();
+    let armed = f
+        .store
+        .arm_session_create(&recorded, &DispatchLeaseToken::new(), TTL)
+        .await
+        .unwrap();
+    f.store
+        .commit_session_placement(&armed, f.ready_proof(&armed))
+        .await
+        .unwrap();
+    let page = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::leases(), 1)
+        .await
+        .unwrap();
+    assert!(!page.is_complete());
+    assert_eq!(page.admissions(), &[first]);
+    let next = f
+        .store
+        .scan_session_admissions(page.next_cursor().clone(), 1)
+        .await
+        .unwrap();
+    assert!(next.is_complete());
+    assert_eq!(next.admissions()[0].request().key(), armed.request().key());
 }

@@ -290,7 +290,11 @@ impl FleetTransaction<'_> {
         let key = place.entry().key();
         self.index(
             "leases",
-            admission_member(row.request().key()),
+            format!(
+                "{:020}|{}",
+                place.expires_at_millis(),
+                admission_member(row.request().key())
+            ),
             matches!(
                 row.state(),
                 GatewaySessionAdmissionState::Active | GatewaySessionAdmissionState::Closing
@@ -1093,6 +1097,15 @@ return expires>now and 0 or 1
             let mut admission = required(tx.admission(&stored.admission).await?)?;
             admission.placement = Some(result.clone());
             tx.authority(&result, false)?;
+            tx.index(
+                "leases",
+                format!(
+                    "{previous_expiry:020}|{}",
+                    admission_member(admission.request().key())
+                ),
+                false,
+            );
+            tx.index_placement(&admission);
             tx.deadline = Some(previous_expiry.min(intent.anchored_expires_at_millis()));
             tx.put(admission_field(&stored.admission), &admission)?;
             tx.put(authority_field(intent.authority().key()), &stored)?;
@@ -1279,7 +1292,10 @@ return expires>now and 0 or 1
             let after = cursor
                 .after
                 .as_ref()
-                .map(|(tenant, op)| format!("{tenant}|{op}"));
+                .map(|(tenant, op)| match cursor.lease_window {
+                    Some((at, _)) => format!("{at:020}|{tenant}|{op}"),
+                    None => format!("{tenant}|{op}"),
+                });
             let index = if cursor.cleanup {
                 "cleanup"
             } else if cursor.leases {
@@ -1288,6 +1304,28 @@ return expires>now and 0 or 1
                 "admissions"
             };
             let mut members = tx.range(index, after.as_deref(), limit + 1).await?;
+            let mut window = None;
+            if cursor.leases {
+                let end = match cursor.lease_window {
+                    Some((_, end)) => end,
+                    None => tx.last_lease_expiry().await?,
+                };
+                let mut keys = Vec::new();
+                for member in members {
+                    let (expires, key) = required(member.split_once('|'))?;
+                    let expires: u64 = expires
+                        .parse()
+                        .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)?;
+                    if expires > end {
+                        break;
+                    }
+                    keys.push(key.to_owned());
+                    if keys.len() == limit {
+                        window = Some((expires, end));
+                    }
+                }
+                members = keys;
+            }
             let complete = members.len() <= limit;
             members.truncate(limit);
             let examined = members.len();
@@ -1320,9 +1358,10 @@ return expires>now and 0 or 1
                     rows.push(row);
                 }
             }
-            let next = cursor
-                .clone()
-                .advance(if complete { None } else { keys.last() });
+            let next = cursor.clone().advance(
+                if complete { None } else { keys.last() },
+                if complete { None } else { window },
+            );
             if expired {
                 tx.commit().await?;
             }

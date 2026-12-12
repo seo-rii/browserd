@@ -46,7 +46,7 @@ pub(super) struct FleetMemoryState {
     queue_tenants: BTreeSet<TenantId>,
     workers: BTreeMap<WorkerId, WorkerState>,
     placements: BTreeMap<(TenantId, SessionId), GatewaySessionAdmissionKey>,
-    leases: BTreeSet<GatewaySessionAdmissionKey>,
+    leases: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     cleanup: BTreeSet<GatewaySessionAdmissionKey>,
     retired: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     directory: BTreeMap<TenantId, BTreeMap<SessionId, GatewaySessionAdmissionKey>>,
@@ -312,13 +312,16 @@ impl FleetMemoryState {
         } else {
             self.queue_tenants.insert(key.tenant_id.clone());
         }
+        if let Some(place) = old.and_then(|old| old.placement()) {
+            self.leases
+                .remove(&(place.expires_at_millis(), key.clone()));
+        }
         if matches!(
             new.state,
             GatewaySessionAdmissionState::Active | GatewaySessionAdmissionState::Closing
-        ) {
-            self.leases.insert(key.clone());
-        } else {
-            self.leases.remove(key);
+        ) && let Some(place) = new.placement()
+        {
+            self.leases.insert((place.expires_at_millis(), key.clone()));
         }
         if !new.pending_cleanup().is_empty() || new.pending_create_projection() {
             self.cleanup.insert(key.clone());
@@ -1062,6 +1065,7 @@ impl MemoryGatewayActionStore {
             .clone()
             .map(|(tenant, operation)| GatewaySessionAdmissionKey::new(tenant, operation));
         let bound = start.as_ref().map_or(Unbounded, Excluded);
+        let mut window = None;
         let mut keys: Vec<_> = if cursor.cleanup {
             state
                 .fleet
@@ -1071,13 +1075,26 @@ impl MemoryGatewayActionStore {
                 .cloned()
                 .collect()
         } else if cursor.leases {
-            state
-                .fleet
-                .leases
-                .range((bound, Unbounded))
+            let entries = &state.fleet.leases;
+            // Freeze the top of the page walk so renewals cannot keep moving it forward.
+            let end = cursor
+                .lease_window
+                .map(|(_, end)| end)
+                .or_else(|| entries.last().map(|(at, _)| *at))
+                .unwrap_or_default();
+            let lower = cursor
+                .lease_window
+                .zip(start.clone())
+                .map(|((at, _), key)| (at, key));
+            let keys: Vec<_> = entries
+                .range((lower.as_ref().map_or(Unbounded, Excluded), Unbounded))
+                .take_while(|(at, _)| *at <= end)
                 .take(limit + 1)
-                .cloned()
-                .collect()
+                .collect();
+            if keys.len() > limit {
+                window = Some((keys[limit - 1].0, end));
+            }
+            keys.into_iter().map(|(_, key)| key.clone()).collect()
         } else {
             state
                 .fleet
@@ -1107,7 +1124,7 @@ impl MemoryGatewayActionStore {
                 admissions.push(row);
             }
         }
-        let next = cursor.advance(if complete { None } else { keys.last() });
+        let next = cursor.advance(if complete { None } else { keys.last() }, window);
         GatewaySessionAdmissionPage::new(admissions, next, complete, keys.len())
     }
     pub(super) fn memory_ack_session_create_projection(

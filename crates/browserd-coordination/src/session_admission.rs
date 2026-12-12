@@ -1507,6 +1507,7 @@ validated!(GatewaySessionAdmissionCursor {
     schema_version:u8,
     after:Option<(TenantId,OperationId)>,
     #[serde(default)] leases:bool,
+    #[serde(default)] lease_window:Option<(u64,u64)>,
     #[serde(default)] cleanup:bool,
     #[serde(default)] directory:Option<(TenantId, Option<SessionId>, Option<SessionId>)>,
 });
@@ -1516,6 +1517,7 @@ impl Default for GatewaySessionAdmissionCursor {
             schema_version: 1,
             after: None,
             leases: false,
+            lease_window: None,
             cleanup: false,
             directory: None,
         }
@@ -1555,6 +1557,8 @@ impl GatewaySessionAdmissionCursor {
     pub fn validate(&self) -> Result<(), Error> {
         if self.schema_version != 1
             || (self.leases && self.cleanup)
+            || self.lease_window.is_some() != (self.leases && self.after.is_some())
+            || self.lease_window.is_some_and(|(at, end)| at > end)
             || self.directory.as_ref().is_some_and(|(_, after, ceiling)| {
                 self.leases
                     || self.cleanup
@@ -1569,8 +1573,13 @@ impl GatewaySessionAdmissionCursor {
             Ok(())
         }
     }
-    pub(crate) fn advance(mut self, key: Option<&GatewaySessionAdmissionKey>) -> Self {
+    pub(crate) fn advance(
+        mut self,
+        key: Option<&GatewaySessionAdmissionKey>,
+        lease_window: Option<(u64, u64)>,
+    ) -> Self {
         self.after = key.map(|key| (key.tenant_id.clone(), key.operation_id.clone()));
+        self.lease_window = lease_window;
         self
     }
 }

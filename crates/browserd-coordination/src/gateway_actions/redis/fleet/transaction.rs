@@ -219,6 +219,27 @@ local result={'ok'};for _,row in ipairs(rows) do result[#result+1]=row end;retur
         }
         Ok(result.into_iter().skip(1).collect())
     }
+    pub async fn last_lease_expiry(&self) -> Result<u64, GatewayActionCoordinationError> {
+        let response = self
+            .run(
+                r#"
+local kind=redis.call('TYPE',KEYS[3])['ok']
+if kind~='none' and (kind~='zset' or redis.call('PTTL',KEYS[3])~=-1) then return {'invalid'} end
+local last=redis.call('ZREVRANGE',KEYS[3],0,0)[1]
+return {last or '0|'}
+"#,
+                Vec::new(),
+                false,
+                Some(self.store.fleet_index("leases")),
+            )
+            .await?;
+        let value = required(response.first().and_then(|item| item.split_once('|')))?;
+        value
+            .0
+            .parse()
+            .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)
+    }
+
     pub async fn directory_members(
         &self,
         tenant: &TenantId,
