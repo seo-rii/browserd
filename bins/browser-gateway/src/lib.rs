@@ -1740,10 +1740,7 @@ where
         let pending = self
             .client_for_fence(&record.fence)
             .ok()
-            .and_then(|client| match client.enqueue_action(request) {
-                Ok(pending) => Some(pending),
-                Err(WorkerRpcEnqueueError::Full(_) | WorkerRpcEnqueueError::Closed(_)) => None,
-            });
+            .and_then(|client| client.enqueue_action(request).ok());
         let pending = match pending {
             Some(pending) => pending,
             None => {
