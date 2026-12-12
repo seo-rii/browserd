@@ -369,30 +369,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 .map_err(action_coordination_api_error)?
         };
         if admission.state() == GatewaySessionAdmissionState::Queued {
-            let ready_workers = self.observe_fleet_workers(32)?;
-            if ready_workers == 0 {
-                return Ok(None);
-            }
-            // Advance bounded virtual DRR rounds without repeating worker observations. The
-            // maximum profile cost is 64 and minimum tenant weight is 1. Stop on the first
-            // reservation, even if another tenant's FIFO head wins this scheduling turn.
-            for _ in 0..64 {
-                if self
-                    .actions
-                    .reserve_next_session(RESERVATION_TTL)
-                    .map_err(action_coordination_api_error)?
-                    .is_some()
-                {
-                    break;
-                }
-            }
-            admission = self
-                .actions
-                .get_session_admission(admission.request().key())
-                .map_err(action_coordination_api_error)?
-                .ok_or_else(unavailable)?;
-        }
-        if admission.state() == GatewaySessionAdmissionState::Queued {
+            // The HTTP caller only records demand. Background scheduling owns worker
+            // discovery and DRR turns. A restart rediscovers demand via create recovery.
+            fleet.scheduler_rounds.store(64, Ordering::Release);
             return Ok(None);
         }
         if matches!(
@@ -1212,6 +1191,42 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    pub fn fleet_schedule_requested(&self) -> bool {
+        self.fleet
+            .as_ref()
+            .is_some_and(|fleet| fleet.scheduler_rounds.load(Ordering::Acquire) > 0)
+    }
+
+    /// One bounded scheduling pass. Only the provider selects and charges a reservation.
+    pub fn schedule_fleet_creates(&self, limit: usize) -> Result<usize, ApiError> {
+        if !(1..=64).contains(&limit) {
+            return Err(ApiError::invalid_request("invalid fleet scheduling limit"));
+        }
+        let Some(fleet) = &self.fleet else {
+            return Ok(0);
+        };
+        if self.fleet_ready_workers()? == 0 {
+            return Ok(0);
+        }
+        let mut assigned = 0;
+        for _ in 0..limit {
+            let _ = fleet
+                .scheduler_rounds
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            if self
+                .actions
+                .reserve_next_session(RESERVATION_TTL)
+                .map_err(action_coordination_api_error)?
+                .is_some()
+            {
+                assigned += 1;
+            } else if assigned != 0 {
+                break;
+            }
+        }
+        Ok(assigned)
     }
 
     pub fn fleet_ready_workers(&self) -> Result<usize, ApiError> {

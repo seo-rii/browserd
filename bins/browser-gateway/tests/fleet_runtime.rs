@@ -479,7 +479,24 @@ impl Fixture {
         let ApiResponse::SessionCreate(value) = response else {
             panic!("create response")
         };
-        value.data().operation().clone()
+        let op = value.data().operation().clone();
+        if op.state() != CreateOperationState::Queued {
+            return op;
+        }
+        // Run the same discovery and scheduling steps as the independent gateway tasks.
+        let scheduler = self.runtime();
+        if scheduler.refresh_fleet_workers(32).unwrap() == 0
+            || scheduler.schedule_fleet_creates(64).unwrap() == 0
+        {
+            return op;
+        }
+        let ApiResponse::Operation(value) = router
+            .execute(&self.principal, ApiRequest::GetOperation(op.id().clone()))
+            .unwrap()
+        else {
+            panic!("operation response");
+        };
+        value.data().clone()
     }
 }
 #[test]
@@ -749,7 +766,7 @@ fn private_inventory_rejects_ambiguous_routes_and_nonprivate_or_linked_files() {
 }
 
 #[test]
-fn lone_cost_64_head_progresses_in_one_dispatch_with_one_worker_observation_pass() {
+fn lone_cost_64_head_progresses_in_one_scheduling_pass_after_acceptance() {
     let f = Fixture::with_cost(64);
     let api = f.router(f.runtime());
     let key = Uuid::new_v4().to_string();
@@ -764,7 +781,7 @@ fn lone_cost_64_head_progresses_in_one_dispatch_with_one_worker_observation_pass
         f.pg.get(f.principal.tenant_id(), result.id())
             .unwrap()
             .unwrap();
-    assert_eq!(operation.dispatch_generation(), 1);
+    assert_eq!(operation.dispatch_generation(), 2);
     assert_eq!(
         operation.intent().admission_deadline() - operation.intent().accepted_at(),
         chrono::Duration::seconds(30)
@@ -803,4 +820,39 @@ fn readiness_aggregates_fresh_peers_across_pages_for_the_largest_inventories() {
         assert_eq!(runtime.refresh_fleet_workers(32).unwrap(), count - 32);
         assert_eq!(runtime.fleet_ready_workers().unwrap(), count - 32);
     }
+}
+
+#[test]
+fn first_fleet_create_is_accepted_before_any_discovery_or_reservation_rpc() {
+    let f = Fixture::new();
+    let runtime = f.runtime();
+    let api = f.router(runtime.clone());
+    let response = api
+        .execute(
+            &f.principal,
+            ApiRequest::CreateSession {
+                body: decode_session_create(BODY).unwrap(),
+                idempotency_key: Uuid::new_v4().to_string(),
+                received_at: Instant::now(),
+            },
+        )
+        .unwrap();
+    let ApiResponse::SessionCreate(value) = response else {
+        panic!("expected operation");
+    };
+    assert_eq!(
+        value.data().operation().state(),
+        CreateOperationState::Queued
+    );
+    assert!(runtime.fleet_schedule_requested());
+    assert!(
+        f.peers
+            .iter()
+            .all(|p| p.capacity_reads.load(Ordering::SeqCst) == 0
+                && p.rows.lock().unwrap().is_empty())
+    );
+    assert_eq!(runtime.refresh_fleet_workers(32).unwrap(), 2);
+    assert_eq!(runtime.schedule_fleet_creates(8).unwrap(), 1);
+    let recovered = api.reconcile_pending(64).unwrap();
+    assert_eq!(recovered[0].state(), CreateOperationState::Succeeded);
 }

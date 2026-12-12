@@ -464,6 +464,34 @@ async fn main() -> anyhow::Result<()> {
             }
         })
     };
+    let fleet_scheduler = {
+        let api = Arc::clone(&api);
+        let runtime = Arc::clone(&runtime);
+        let shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {biased; ()=shutdown.cancelled()=>break, _=ticker.tick()=>{}}
+                if !runtime.fleet_schedule_requested() {
+                    continue;
+                }
+                let api = Arc::clone(&api);
+                let runtime = Arc::clone(&runtime);
+                let pass = tokio::task::spawn_blocking(move || {
+                    runtime.schedule_fleet_creates(8).and_then(|count| {
+                        if count > 0 {
+                            api.reconcile_pending(RECONCILE_SCAN_LIMIT)?;
+                        }
+                        Ok(count)
+                    })
+                });
+                tokio::select! {biased; ()=shutdown.cancelled()=>break, result=pass=>{
+                    if !matches!(result, Ok(Ok(_))) {eprintln!("browser gateway fleet schedule remains pending");}
+                }}
+            }
+        })
+    };
     let create_monitor = {
         let api = Arc::clone(&api);
         let shutdown = shutdown_token.clone();
@@ -609,6 +637,7 @@ async fn main() -> anyhow::Result<()> {
     // Stop and drain the monitor loop before returning, so a failed serve does not leak it.
     shutdown_token.cancel();
     let _ = monitor.await;
+    let _ = fleet_scheduler.await;
     let _ = create_monitor.await;
     let _ = event_monitor.await;
     let _ = notification_monitor.await;
@@ -621,8 +650,6 @@ async fn main() -> anyhow::Result<()> {
     let _ = fleet_observer.await;
     if let Some(monitor) = webhook_monitor {
         let _ = monitor.await;
-        let _ = create_monitor.await;
-        let _ = event_monitor.await;
     }
     served
 }

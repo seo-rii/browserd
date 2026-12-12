@@ -84,6 +84,7 @@ pub(super) struct GatewayFleet<C> {
     recent_renewals: Mutex<BTreeMap<(TenantId, SessionId), RecentRenewal>>,
     control_cursor: Mutex<usize>,
     running: AtomicBool,
+    scheduler_rounds: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -147,6 +148,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             recent_renewals: Mutex::default(),
             control_cursor: Mutex::new(0),
             running: AtomicBool::new(false),
+            scheduler_rounds: std::sync::atomic::AtomicUsize::new(0),
         }));
         self
     }
