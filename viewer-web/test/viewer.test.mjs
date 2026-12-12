@@ -260,3 +260,18 @@ test("composition commit is inserted exactly once when beforeinput follows it", 
   viewer.beforeInput({ data: "한", isComposing: false, inputType: "insertText" });
   assert.equal(socket.sent.filter((message) => message.type === "insert_text").length, 1);
 });
+
+test("invalid messages use a browser-permitted application close code", async () => {
+  for (const message of ["null", "{", '{"type":"control_changed","controller":"human"}', new Uint8Array(1)]) {
+    const { viewer } = newViewer();
+    await viewer.connect();
+    const socket = FakeSocket.instances[0];
+    socket.open();
+    socket.close = (code) => {
+      if (code < 3000 || code > 4999) throw new DOMException("invalid code", "InvalidAccessError");
+      socket.onclose();
+    };
+    socket.receive(message);
+    assert.equal(viewer.state.phase, "disconnected");
+  }
+});

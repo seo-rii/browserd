@@ -23,9 +23,33 @@ let viewer = null;
 let objectUrl = null;
 let frameDimensions = null;
 
+let controlTicket = false;
+let composition = null;
+
+function inputReady() {
+  const state = viewer?.state;
+  return state?.phase === "connected" && state.controlling &&
+    frameDimensions?.owner === viewer && state.pageId === frameDimensions.pageId &&
+    state.frameTransformId === frameDimensions.frameTransformId;
+}
+
 function sendInputIfControlling(type, payload) {
-  if (viewer?.state.controlling && frameDimensions !== null &&
-      viewer.state.frameTransformId === frameDimensions.frameTransformId) viewer.sendInput(type, payload);
+  if (inputReady()) viewer.sendInput(type, payload);
+}
+
+function clearFrame() {
+  frameDimensions = null;
+  composition = null;
+  elements.ime.disabled = true;
+  elements.ime.value = "";
+  elements.frame.onload = null;
+  elements.frame.onerror = null;
+  elements.frame.classList.remove("visible");
+  elements.frame.removeAttribute("src");
+  elements.empty.hidden = false;
+  elements.frameDetail.textContent = "No frame";
+  if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+  objectUrl = null;
 }
 
 function setStatus(state) {
@@ -42,28 +66,40 @@ function setStatus(state) {
   if (state.phase === "error") elements.statusDot.classList.add("error");
 
   const connected = state.phase === "connected";
-  elements.connect.disabled = state.phase !== "disconnected";
+  const idle = state.phase === "disconnected" || state.phase === "error";
+  if (idle || (state.controlling && frameDimensions && !inputReady())) clearFrame();
+  if (!state.controlling) composition = null;
+  elements.connect.disabled = !idle;
+  elements.sessionId.disabled = !idle;
+  elements.sessionIncarnation.disabled = !idle;
   elements.disconnect.disabled = !connected;
   elements.control.disabled = !connected || state.controlling;
   elements.release.disabled = !connected || !state.controlling;
-  elements.ime.disabled = !connected || !state.controlling;
+  elements.ime.disabled = !inputReady();
 }
 
-function showFrame(frame) {
+function showFrame(frame, owner) {
+  const pageId = frame.metadata.page_id;
+  const frameTransformId = Number(frame.transformEpoch);
+  if (typeof pageId !== "string" || !Number.isSafeInteger(frameTransformId)) {
+    clearFrame();
+    return;
+  }
   const width = Number(frame.metadata.width);
   const height = Number(frame.metadata.height);
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) {
     return;
   }
-  // Input remains disabled until this exact frame has decoded, including after a transform
-  // message arrives ahead of its JPEG. Metadata dimensions are CSS viewport pixels, not DPR.
-  frameDimensions = null;
+  // During an ordinary refresh, the currently displayed frame remains valid.
+  if (frameDimensions && (pageId !== frameDimensions.pageId ||
+      frameTransformId !== frameDimensions.frameTransformId)) clearFrame();
   const nextUrl = URL.createObjectURL(new Blob([frame.jpeg], { type: "image/jpeg" }));
   elements.frame.onload = () => {
-    if (objectUrl !== nextUrl) return;
-    frameDimensions = { width, height, frameTransformId: Number(frame.transformEpoch) };
+    if (viewer !== owner || objectUrl !== nextUrl) return;
+    frameDimensions = { owner, width, height, pageId, frameTransformId };
+    elements.ime.disabled = !inputReady();
   };
-  elements.frame.onerror = () => { if (objectUrl === nextUrl) frameDimensions = null; };
+  elements.frame.onerror = () => { if (objectUrl === nextUrl) clearFrame(); };
   elements.frame.src = nextUrl;
   elements.frame.classList.add("visible");
   elements.empty.hidden = true;
@@ -72,32 +108,54 @@ function showFrame(frame) {
   objectUrl = nextUrl;
 }
 
-elements.form.addEventListener("submit", async (event) => {
-  event.preventDefault();
+async function openViewer(control) {
   const sessionId = elements.sessionId.value.trim();
   const sessionIncarnation = Number(elements.sessionIncarnation.value);
+  const previous = viewer;
+  viewer = null;
+  previous?.disconnect();
+  clearFrame();
+  controlTicket = control;
+  let current = null;
+  let requestOnOpen = control;
   try {
-    viewer = new BrowserViewer({
+    current = new BrowserViewer({
       sessionId,
       sessionIncarnation,
       endpoint: apiBase,
       fetchTicket: createTicketFetcher({
         endpoint: apiBase,
         locationOrigin: window.location.origin,
+        control,
       }),
-      onFrame: showFrame,
-      onState: setStatus,
+      onFrame: frame => { if (current === viewer) showFrame(frame, current); },
+      onState: state => {
+        if (current !== viewer) return;
+        setStatus(state);
+        if (requestOnOpen && state.phase === "connected") {
+          requestOnOpen = false;
+          current.requestControl();
+        }
+      },
     });
-    await viewer.connect();
+    viewer = current;
+    await current.connect();
   } catch (error) {
+    if (viewer !== current) return;
+    viewer = null;
     setStatus({ phase: "error", controlling: false });
     elements.status.textContent = error.message;
-    viewer = null;
   }
+}
+
+elements.form.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!elements.connect.disabled) return openViewer(false);
 });
 
 elements.disconnect.addEventListener("click", () => viewer?.disconnect());
-elements.control.addEventListener("click", () => viewer?.requestControl());
+elements.control.addEventListener("click", () =>
+  controlTicket ? viewer?.requestControl() : openViewer(true));
 elements.release.addEventListener("click", () => viewer?.releaseControl());
 
 function pointerPayload(event, phase) {
@@ -112,7 +170,13 @@ function pointerPayload(event, phase) {
 }
 
 elements.frame.addEventListener("pointerdown", (event) => {
-  elements.viewport.focus();
+  if (inputReady()) {
+    // An editable focus target lets the local IME deliver composition events.
+    event.preventDefault();
+    elements.ime.focus({ preventScroll: true });
+  } else {
+    elements.viewport.focus();
+  }
   elements.frame.setPointerCapture(event.pointerId);
   pointerPayload(event, "down");
 });
@@ -128,51 +192,57 @@ elements.frame.addEventListener("wheel", (event) => {
   sendInputIfControlling("wheel", { ...point, delta_x: event.deltaX, delta_y: event.deltaY });
 }, { passive: false });
 
-elements.viewport.addEventListener("keydown", (event) => {
-  if (event.target === elements.ime) return;
-  event.preventDefault();
+function forwardKey(event, phase) {
+  if (!inputReady() || event.isComposing || event.key === "Process" || event.key === "Dead") return;
+  const printable = Array.from(event.key).length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+  // On the editable IME target the browser generates beforeinput. On the
+  // viewport, which has no text editor, explicitly insert printable text.
+  const nativeText = event.target === elements.ime && printable;
+  if (!nativeText) event.preventDefault();
   sendInputIfControlling("key", {
-    phase: "down",
-    key: event.key,
-    code: event.code,
-    alt: event.altKey,
-    ctrl: event.ctrlKey,
-    meta: event.metaKey,
-    shift: event.shiftKey,
+    phase, key: event.key, code: event.code,
+    alt: event.altKey, ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey,
   });
-});
-elements.viewport.addEventListener("keyup", (event) => {
-  if (event.target === elements.ime) return;
-  event.preventDefault();
-  sendInputIfControlling("key", {
-    phase: "up",
-    key: event.key,
-    code: event.code,
-    alt: event.altKey,
-    ctrl: event.ctrlKey,
-    meta: event.metaKey,
-    shift: event.shiftKey,
-  });
-});
+  if (phase === "down" && printable && !nativeText) {
+    sendInputIfControlling("insert_text", { text: event.key });
+  }
+}
+
+for (const target of [elements.viewport, elements.ime]) {
+  target.addEventListener("keydown", event => forwardKey(event, "down"));
+  target.addEventListener("keyup", event => forwardKey(event, "up"));
+}
+
+function currentComposition() {
+  return inputReady() && composition?.leaseEpoch === viewer.state.leaseEpoch &&
+    composition.pageId === viewer.state.pageId &&
+    composition.frameTransformId === viewer.state.frameTransformId;
+}
 
 elements.ime.addEventListener("compositionstart", () => {
-  if (viewer?.state.controlling) viewer.compositionStart();
+  if (!inputReady()) return;
+  viewer.compositionStart();
+  composition = viewer.state;
 });
-elements.ime.addEventListener("compositionupdate", (event) => {
-  if (viewer?.state.controlling) viewer.compositionUpdate(event.data);
+elements.ime.addEventListener("compositionupdate", event => {
+  if (currentComposition()) viewer.compositionUpdate(event.data);
 });
-elements.ime.addEventListener("compositionend", (event) => {
-  if (viewer?.state.controlling) viewer.compositionCommit(event.data);
+elements.ime.addEventListener("compositionend", event => {
+  if (currentComposition()) {
+    if (event.data) viewer.compositionCommit(event.data);
+    else viewer.compositionCancel();
+  }
+  composition = null;
   elements.ime.value = "";
 });
-elements.ime.addEventListener("beforeinput", (event) => {
-  if (viewer?.state.controlling && frameDimensions !== null &&
-      viewer.state.frameTransformId === frameDimensions.frameTransformId) viewer.beforeInput(event);
+elements.ime.addEventListener("beforeinput", event => {
+  if (inputReady()) viewer.beforeInput(event);
+  if (!event.isComposing && event.cancelable) event.preventDefault();
 });
 
 window.addEventListener("beforeunload", () => {
   viewer?.disconnect();
-  if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+  clearFrame();
 });
 
 const initialSession = new URLSearchParams(window.location.search).get("session_id");

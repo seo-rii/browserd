@@ -260,7 +260,7 @@ export class BrowserViewer {
     } catch (error) {
       this.#setPhase("error");
       if (error instanceof ProtocolError) {
-        this.#socket?.close(1002, "invalid frame");
+        this.#socket?.close(4002, "invalid frame");
         return;
       }
       throw error;
@@ -272,7 +272,11 @@ export class BrowserViewer {
     try {
       message = JSON.parse(raw);
     } catch {
-      this.#socket?.close(1002, "invalid JSON message");
+      this.#socket?.close(4002, "invalid JSON message");
+      return;
+    }
+    if (!message || typeof message.type !== "string") {
+      this.#socket?.close(4002, "invalid server message");
       return;
     }
     if (message.type !== "control_changed") {
@@ -288,7 +292,7 @@ export class BrowserViewer {
         !Number.isSafeInteger(message.frame_transform_id) ||
         message.frame_transform_id < 0
       ) {
-        this.#socket?.close(1002, "invalid control lease");
+        this.#socket?.close(4002, "invalid control lease");
         return;
       }
       const sameLease = this.#control?.leaseEpoch === message.lease_epoch;

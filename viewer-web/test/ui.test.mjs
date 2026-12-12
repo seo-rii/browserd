@@ -47,7 +47,7 @@ test("ticket fetcher uses a same-origin credentialed POST without a bearer URL",
   assert.equal(init.headers["X-Request-Id"], "018f0000-0000-7000-8000-000000000001");
   assert.deepEqual(JSON.parse(init.body), {
     session_incarnation: 7,
-    scopes: { read: true, control: true, admin: false },
+    scopes: { read: true, control: false, admin: false },
     ttl_seconds: 60,
   });
 });
