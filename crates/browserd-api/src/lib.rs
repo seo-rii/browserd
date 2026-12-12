@@ -187,6 +187,16 @@ pub enum SessionFeature {
 }
 
 impl SessionFeature {
+    const ALL: [Self; 7] = [
+        Self::Navigate,
+        Self::Screenshot,
+        Self::MultiplePages,
+        Self::FileTransfer,
+        Self::FillSecret,
+        Self::Checkpoint,
+        Self::Viewer,
+    ];
+
     #[must_use]
     pub const fn supported_by(self, backend: browserd_core::SessionBackend) -> bool {
         match self {
@@ -199,6 +209,47 @@ impl SessionFeature {
                 matches!(backend, browserd_core::SessionBackend::Chromium)
             }
         }
+    }
+}
+
+/// Keep the small, closed feature catalog inline. Only the ordered list of
+/// feature names is serialized or included in the idempotency hash.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BTreeSet<SessionFeature>", into = "Vec<SessionFeature>")]
+pub struct SessionFeatures(u8);
+
+impl SessionFeatures {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = SessionFeature> {
+        SessionFeature::ALL
+            .into_iter()
+            .filter(|feature| self.0 & (1 << *feature as u8) != 0)
+    }
+}
+
+impl FromIterator<SessionFeature> for SessionFeatures {
+    fn from_iter<T: IntoIterator<Item = SessionFeature>>(features: T) -> Self {
+        Self(
+            features
+                .into_iter()
+                .fold(0, |bits, feature| bits | (1 << feature as u8)),
+        )
+    }
+}
+
+impl From<BTreeSet<SessionFeature>> for SessionFeatures {
+    fn from(features: BTreeSet<SessionFeature>) -> Self {
+        features.into_iter().collect()
+    }
+}
+
+impl From<SessionFeatures> for Vec<SessionFeature> {
+    fn from(features: SessionFeatures) -> Self {
+        features.iter().collect()
     }
 }
 
@@ -215,8 +266,8 @@ pub struct SessionCreateRequest {
     /// The workflow needs browser file inputs or browser-initiated downloads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_file_transfer: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub required_features: BTreeSet<SessionFeature>,
+    #[serde(default, skip_serializing_if = "SessionFeatures::is_empty")]
+    pub required_features: SessionFeatures,
     pub workload_class_hint: String,
     pub viewport: ViewportRequest,
     pub locale: String,

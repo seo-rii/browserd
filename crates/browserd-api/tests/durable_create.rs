@@ -1291,12 +1291,22 @@ fn workflow_features_match_the_catalog_and_survive_replay() -> Result<(), Box<dy
     };
     let mut body = decode_session_create(CREATE_JSON)?;
     body.locale = "ko-KR".into();
+    let features: browserd_api::SessionFeatures =
+        serde_json::from_str(r#"["viewer","navigate","viewer","checkpoint"]"#)?;
+    assert_eq!(
+        serde_json::to_string(&features)?,
+        r#"["navigate","checkpoint","viewer"]"#
+    );
     for feature in catalog["backends"]["chromium"]
         .as_array()
         .expect("catalog or admission")
     {
         let required: SessionFeature = serde_json::from_value(feature.clone())?;
         body.required_features = [required].into_iter().collect();
+        assert_eq!(
+            serde_json::to_value(body.required_features)?,
+            serde_json::json!([feature])
+        );
         let kitesurf = catalog["backends"]["kitesurf"]
             .as_array()
             .expect("catalog or admission")
@@ -1312,7 +1322,7 @@ fn workflow_features_match_the_catalog_and_survive_replay() -> Result<(), Box<dy
         assert_eq!(recovered.required_features, body.required_features);
         assert_eq!(submit(body.clone(), &key)?.id(), first.id());
         let mut changed = body.clone();
-        changed.required_features.clear();
+        changed.required_features = Default::default();
         assert_eq!(
             submit(changed, &key).expect_err("identity conflict").code(),
             browserd_core::ErrorCode::IdempotencyConflict
