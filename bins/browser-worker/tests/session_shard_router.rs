@@ -1303,7 +1303,7 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
                 connection_generation: std::num::NonZeroU64::new(generation)
                     .expect("nonzero generation"),
             },
-            false,
+            generation == 1,
         )
     };
     let remote_first = remote(1);
@@ -1323,14 +1323,13 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
     let Some(router) = router else {
         return;
     };
+    let mut routes = Vec::new();
     for placement in 1..=6 {
+        let id = SessionId::new();
+        routes.push((id.clone(), fence(&worker, placement)));
         assert!(
             router
-                .create_context_owned(
-                    &TenantId::new(),
-                    &SessionId::new(),
-                    &fence(&worker, placement)
-                )
+                .create_context_owned(&TenantId::new(), &id, &fence(&worker, placement))
                 .is_ok()
         );
     }
@@ -1350,6 +1349,12 @@ fn renewal_deduplicates_the_full_fence_and_observes_every_failure() {
         "a different launch generation is not hidden by deduplication or another failure"
     );
     assert_eq!(remote_first.calls.load(Ordering::SeqCst), 1);
+    for (index, (id, owner)) in routes.iter().enumerate() {
+        assert_eq!(
+            router.context_retirement_requested(id, owner),
+            matches!(index, 3 | 4)
+        );
+    }
     assert_eq!(remote_next.calls.load(Ordering::SeqCst), 1);
     for lifecycle in [first, next, remote_first, remote_next] {
         assert_eq!(lifecycle.qualifications.load(Ordering::SeqCst), 1);

@@ -608,7 +608,8 @@ where
             return Ok(());
         }
         let worker_count = entries.len().min(MAX_PARALLEL_SHARD_RENEWALS);
-        let pending = Mutex::new(entries.into_iter());
+        let pending = Mutex::new(entries.iter().cloned());
+        let failed = Mutex::new(HashSet::new());
         let shards = Mutex::new(HashSet::new());
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(worker_count);
@@ -641,29 +642,29 @@ where
                             let Some((shard, active)) = Self::pin_active(entry)? else {
                                 return Ok(());
                             };
-                            if matches!(
-                                shard.engine_instance,
-                                Some(EngineInstance::Kitesurf { .. })
-                            ) {
-                                // The daemon check above covers the common broker. Each
-                                // Kitesurf process has its own route and physical lease.
-                                if shard.lifecycle.heartbeat().is_err() {
-                                    active.entry.renewal_failed.store(true, Ordering::Release);
-                                }
-                                return Ok(());
-                            }
-                            let first_for_shard = match shard.engine_instance {
-                                Some(instance) => shards
+                            if let Some(instance) = &shard.engine_instance
+                                && !shards
                                     .lock()
                                     .map_err(|_| DependencyError::Unavailable)?
-                                    .insert(instance),
-                                None => true,
-                            };
-                            if first_for_shard {
-                                shard.lifecycle.heartbeat()
-                            } else {
-                                Ok(())
+                                    .insert(instance.clone())
+                            {
+                                return Ok(());
                             }
+                            let result = shard.lifecycle.heartbeat();
+                            if result.is_err()
+                                && let Some(instance @ EngineInstance::Kitesurf { .. }) =
+                                    shard.engine_instance
+                            {
+                                // The daemon check covers the shared broker. Quarantine
+                                // every route using this exact physical generation.
+                                active.entry.renewal_failed.store(true, Ordering::Release);
+                                failed
+                                    .lock()
+                                    .map_err(|_| DependencyError::Unavailable)?
+                                    .insert(instance);
+                                return Ok(());
+                            }
+                            result
                         }))
                         .unwrap_or(Err(DependencyError::OutcomeUncertain));
                         if let Err(error) = renewal {
@@ -690,6 +691,23 @@ where
                     .unwrap_or(Err(DependencyError::OutcomeUncertain));
                 if let Err(error) = result {
                     let _ = first_error.get_or_insert(error);
+                }
+            }
+            let failed = failed.lock().map_err(|_| DependencyError::Unavailable)?;
+            if !failed.is_empty() {
+                for entry in &entries {
+                    let state = entry
+                        .state
+                        .lock()
+                        .map_err(|_| DependencyError::Unavailable)?;
+                    if let EntryState::Active { shard, .. } = &*state
+                        && shard
+                            .engine_instance
+                            .as_ref()
+                            .is_some_and(|instance| failed.contains(instance))
+                    {
+                        entry.renewal_failed.store(true, Ordering::Release);
+                    }
                 }
             }
             first_error.map_or(Ok(()), Err)
