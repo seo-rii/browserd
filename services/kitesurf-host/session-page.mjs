@@ -64,7 +64,16 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
         const state = await page.call.getPageState({});
         if (!valid(pin) || state.href !== pin.url) throw new Error("browserd document changed");
         // A concurrent inspection of this document may have minted its token.
-        if (!valid(observed)) observed = pin;
+        if (!valid(observed)) {
+          // Reissue the request token on pushState/hash changes but keep the
+          // live document's node registry. A new loader always starts empty.
+          if (observed?.target === target && observed.sessionId === pin.sessionId &&
+              observed.loader === pin.loader && observed.epoch === pin.epoch && observed.page.isLive()) {
+            pin.rootId = observed.rootId;
+            pin.issued = observed.issued;
+          }
+          observed = pin;
+        }
         owner ??= { target, sessionId: req.sessionId };
       }
       const bound = observed;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sessionPage } from "../session-page.mjs";
 
-function session({ onPageState, onActive, onNavigate } = {}) {
+function session({ onPageState, onActive, onNavigate, node } = {}) {
   const target = { type: "page", url: "about:blank", sessions: new Set(["attached"]), loaderId: "initial",
     frameId: "frame", viewportWidth: 1024, viewportHeight: 768,
     frames: new Map(), navigationHistoryIndex: 0, nextNavigationHistoryId: 2, navigateGeneration: 0 };
@@ -11,7 +11,8 @@ function session({ onPageState, onActive, onNavigate } = {}) {
   let active = true;
   const calls = [];
   const view = () => { const generation = target.navigateGeneration; return { isLive: () => true, ready: () => target.blankReady, pin: () => ({
-    isLive: () => target.navigateGeneration === generation, call: { getPageState: async () => {
+    isLive: () => target.navigateGeneration === generation, tryCall: { getRect: async () => null },
+    call: { nodeAncestors: async () => ({ ancestorIds: [1] }), describeNode: async () => ({ node }), getPageState: async () => {
       const state = { href: target.url, title: "Example" };
       onPageState?.();
       return state;
@@ -26,8 +27,13 @@ function session({ onPageState, onActive, onNavigate } = {}) {
     target.frames.set("frame", { loaderId, lifecycle: "load" });
     onNavigate?.(target);
     return { loaderId, frameId: "frame" };
-  }, () => scope, async () => { onActive?.(); return active; });
-  return { calls, target, browser: ctx.browser, revoke: () => { active = false; },
+  }, () => scope, async () => { onActive?.(); return active; }, async () => ({
+    root: { nodeId: 1, nodeType: 9, children: [node] },
+    nodes: [{ backendDOMNodeId: node.backendNodeId, role: { value: "link" } }],
+  }));
+  return { calls, target, inspectNode: token => run(ctx, { method: "Kitesurf.inspectBrowserdNode",
+    id: 2, sessionId: "attached", params: { targetId: "target", token, nodeId: node.backendNodeId } }),
+    browser: ctx.browser, revoke: () => { active = false; },
     call: (method, params, sessionId = "attached") => run(ctx, { method: "Kitesurf." + method + "BrowserdPage",
       id: 1, sessionId, params: { targetId: "target", ...params } }) };
 }
@@ -271,4 +277,22 @@ test("the session extension loads with only production manifest modules", async 
   }
   const extension = await import(join(directory, "session-page.mjs"));
   assert.equal(typeof extension.sessionPage, "function");
+});
+
+test("hash and pushState repin reads without reviving references from a replaced document", async () => {
+  const { call, target, inspectNode } = session({ node: { nodeType: 1, backendNodeId: 3, localName: "a" } });
+  target.url = "https://example.org/";
+  let { token } = (await call("inspect")).result;
+  await call("snapshot", { token });
+  for (const url of ["https://example.org/#hash", "https://example.org/pushed"]) {
+    target.url = url;
+    target.nextNavigationHistoryId++;
+    const next = (await call("inspect")).result.token;
+    await assert.rejects(inspectNode(token));
+    assert.equal((await inspectNode(next)).result.role, "a");
+    token = next;
+  }
+  target.loaderId = "replacement";
+  target.navigateGeneration++;
+  await assert.rejects(inspectNode((await call("inspect")).result.token));
 });

@@ -36,6 +36,7 @@ impl DocumentNodes {
         handle: &str,
         scope: &NodeFrameScope,
         guard: &FixtureReadGuard,
+        read_only: bool,
     ) -> Result<u64, ApprovedActionError> {
         let now = self.now();
         let handle = NodeHandle::from_token(handle);
@@ -43,7 +44,9 @@ impl DocumentNodes {
             .handles
             .lookup_binding(&handle, now)
             .map_err(|_| ApprovedActionError::DispatchRevoked)?;
-        if binding.url_revision != UrlRevision::new(guard.revision) {
+        // A same-document history event changes the URL and approval pin,
+        // but ordinary reads still bind to the original document generation.
+        if !read_only && binding.url_revision != UrlRevision::new(guard.revision) {
             return Err(ApprovedActionError::DispatchRevoked);
         }
         // Presence and actionability are checked against the pinned DOM by the host.
@@ -110,23 +113,34 @@ impl DocumentNodes {
             .ok_or(ObservationError::InvalidResult)?;
         let now = self.now();
         let session = scope.owner.placement_fence.session_incarnation;
-        let nodes: Vec<_> = raw.nodes.into_iter().map(|node| {
-            let handle = self.handles.insert(NodeBinding {
-                frame_scope: scope.clone(), session_incarnation: SessionIncarnation::new(session),
-                target_incarnation: TargetIncarnation::new(target), frame_document_epoch: DocumentEpoch::new(guard.epoch),
-                backend_node_id: BackendNodeId::new(node.node_id), snapshot_id: SnapshotId::new(self.snapshot),
+        let bindings = raw
+            .nodes
+            .iter()
+            .map(|node| NodeBinding {
+                frame_scope: scope.clone(),
+                session_incarnation: SessionIncarnation::new(session),
+                target_incarnation: TargetIncarnation::new(target),
+                frame_document_epoch: DocumentEpoch::new(guard.epoch),
+                backend_node_id: BackendNodeId::new(node.node_id),
+                snapshot_id: SnapshotId::new(self.snapshot),
                 url_revision: UrlRevision::new(guard.revision),
-            }, now);
-            let mut value = json!({"node_ref":handle.as_token(),"role":node.role,"name":node.name,"states":node.states});
-            if let Some(bounds) = node.bounds { value["bounds"] = json!(bounds); }
-            value
-        }).collect();
-        Ok(
-            json!({"snapshot_id":format!("snap_{}",self.snapshot),"page_id":scope.page_id,
+            })
+            .collect();
+        self.handles.try_insert_batch(bindings,now,|handles|{
+            let nodes: Vec<_> = raw.nodes.into_iter().zip(handles).map(|(node,handle)| {
+                let mut value = json!({"node_ref":handle.as_token(),"role":node.role,"name":node.name,"states":node.states});
+                if let Some(bounds) = node.bounds { value["bounds"] = json!(bounds); }
+                value
+            }).collect();
+            let result=json!({"snapshot_id":format!("snap_{}",self.snapshot),"page_id":scope.page_id,
             "session_incarnation":session,"target_incarnation":target,"document_epoch":guard.epoch,"url_revision":guard.revision,
             "consistency":"near_consistent","viewport":{"width":width,"height":height,"device_scale_factor":1},
-            "node_limit":limits.max_nodes,"total_nodes":raw.total,"returned_nodes":nodes.len(),"truncated":raw.total > nodes.len() as u64,"nodes":nodes}),
-        )
+            "node_limit":limits.max_nodes,"total_nodes":raw.total,"returned_nodes":nodes.len(),"truncated":raw.total > nodes.len() as u64,"nodes":nodes});
+            if serde_json::to_vec(&result).map_err(|_|ObservationError::InvalidResult)?.len()>limits.max_result_bytes as usize {
+                return Err(ObservationError::SnapshotTooLarge);
+            }
+            Ok(result)
+        })
     }
 }
 
@@ -304,7 +318,7 @@ impl KitesurfDriver {
             .nodes
             .lock()
             .map_err(|_| ApprovedActionError::Unavailable)?
-            .resolve(handle, &self.frame_scope(guard)?, guard)?;
+            .resolve(handle, &self.frame_scope(guard)?, guard, op.is_read())?;
         let reader = Arc::clone(&self.reader);
         let pin = guard.clone();
         let hints = self.wait(deadline, async move {
