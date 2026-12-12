@@ -43,6 +43,7 @@ mod frames;
 mod live_chromium;
 mod secrets;
 mod snapshot;
+use browserd_core::input::resolve_key_stroke;
 mod uploads;
 mod worker_admission;
 pub use downloads::{BrowserDownloadCompletion, BrowserDownloadFile};
@@ -64,7 +65,8 @@ const MAX_RETIRED_TARGETS: usize = 4_096;
 const MAX_NETWORK_REQUESTS: usize = 4_096;
 /// Lifecycle waits answer this far ahead of the action deadline so the reply reaches the
 /// mailbox before its own deadline expires; a mailbox timeout fails the whole owner closed.
-const LIFECYCLE_DEADLINE_RESPONSE_MARGIN: Duration = Duration::from_millis(50);
+const LIFECYCLE_DEADLINE_RESPONSE_MARGIN: Duration =
+    Duration::from_millis(browserd_core::input::WAIT_RESPONSE_MARGIN_MS);
 /// Capacity and lifetime of the per-owner opaque node-handle store.
 const NODE_STORE_CAPACITY: usize = 4096;
 const NODE_STORE_TTL: Duration = Duration::from_secs(300);
@@ -5687,6 +5689,11 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     deadline,
                 )
                 .await?;
+            if response.get("exceptionDetails").is_some() {
+                // Invalid CSS selectors throw synchronously and cannot become
+                // satisfied by polling the same expression again.
+                return Err(OwnerActorError::Rejected);
+            }
             let satisfied = response
                 .get("result")
                 .and_then(|result| result.get("value"))
@@ -5695,11 +5702,21 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             if satisfied {
                 return Ok(json!({ "ok": true }));
             }
-            if Instant::now() + poll_interval >= expires_at {
+            let now = Instant::now();
+            if now >= expires_at {
                 return Err(self.context_wait_timeout());
             }
-            self.control_interval((Instant::now() + poll_interval).min(expires_at))
-                .await?;
+            // Reserve a final poll in short windows without polling in a tight loop.
+            let left = expires_at.saturating_duration_since(now);
+            let delay = if left <= poll_interval {
+                (left / 2).max(Duration::from_millis(20))
+            } else {
+                poll_interval
+            };
+            self.control_interval((now + delay).min(expires_at)).await?;
+            if Instant::now() >= expires_at {
+                return Err(self.context_wait_timeout());
+            }
         }
     }
 
@@ -6609,67 +6626,6 @@ fn node_store_now() -> TargetTime {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let elapsed = START.get_or_init(Instant::now).elapsed();
     TargetTime::new(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// A resolved keyboard key ready for `Input.dispatchKeyEvent`.
-struct KeyStroke {
-    key: String,
-    code: String,
-    virtual_key_code: i64,
-    text: Option<String>,
-}
-
-/// Resolves a `press_key` key name into the CDP fields a key event needs.
-///
-/// Named keys (Enter, Tab, arrows, editing and navigation keys) carry the virtual key code
-/// Chromium requires to trigger their default action; a single printable character is sent
-/// as inserted text with a best-effort code. Anything else is unresolvable and rejected.
-fn resolve_key_stroke(key: &str) -> Option<KeyStroke> {
-    let named = |code: &str, virtual_key_code: i64, text: Option<&str>| KeyStroke {
-        key: key.to_owned(),
-        code: code.to_owned(),
-        virtual_key_code,
-        text: text.map(str::to_owned),
-    };
-    let stroke = match key {
-        "Enter" => named("Enter", 13, Some("\r")),
-        "Tab" => named("Tab", 9, Some("\t")),
-        "Backspace" => named("Backspace", 8, None),
-        "Delete" => named("Delete", 46, None),
-        "Escape" => named("Escape", 27, None),
-        "ArrowUp" => named("ArrowUp", 38, None),
-        "ArrowDown" => named("ArrowDown", 40, None),
-        "ArrowLeft" => named("ArrowLeft", 37, None),
-        "ArrowRight" => named("ArrowRight", 39, None),
-        "Home" => named("Home", 36, None),
-        "End" => named("End", 35, None),
-        "PageUp" => named("PageUp", 33, None),
-        "PageDown" => named("PageDown", 34, None),
-        " " => named("Space", 32, Some(" ")),
-        other => {
-            let mut chars = other.chars();
-            match (chars.next(), chars.next()) {
-                (Some(character), None) => {
-                    let (code, virtual_key_code) = if character.is_ascii_alphabetic() {
-                        let upper = character.to_ascii_uppercase();
-                        (format!("Key{upper}"), i64::from(u32::from(upper)))
-                    } else if character.is_ascii_digit() {
-                        (format!("Digit{character}"), i64::from(u32::from(character)))
-                    } else {
-                        (String::new(), 0)
-                    };
-                    KeyStroke {
-                        key: other.to_owned(),
-                        code,
-                        virtual_key_code,
-                        text: Some(other.to_owned()),
-                    }
-                }
-                _ => return None,
-            }
-        }
-    };
-    Some(stroke)
 }
 
 /// Resolves the history entry `delta` positions from the current one into its CDP entry id.

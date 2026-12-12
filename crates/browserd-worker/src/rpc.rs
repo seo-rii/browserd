@@ -59,7 +59,6 @@ pub const WORKER_SESSION_OPTIONS_VERSION: u16 = 1;
 
 const MAX_WORKER_ACTION_URL_BYTES: usize = 8 * 1024;
 const MAX_WORKER_ACTION_TEXT_BYTES: usize = 16 * 1024;
-const MAX_WORKER_KEY_BYTES: usize = 64;
 const MAX_WORKER_SCROLL_DELTA: u64 = 1_000_000;
 const MAX_WORKER_SELECTOR_BYTES: usize = 8 * 1024;
 const MAX_WORKER_FRAME_PATH_DEPTH: usize = 8;
@@ -72,7 +71,6 @@ const MAX_WORKER_EVALUATE_BYTES: usize = 64 * 1024;
 /// remaining bound covers the finite ownership, digest, approval and custody envelope.
 pub const MAX_WORKER_ACTION_RPC_FRAME_BYTES: usize =
     4 * browserd_actions::MAX_SNAPSHOT_RESULT_CONTENT_BYTES + 256 * 1024;
-const MAX_WORKER_WAIT_QUIET_MS: u64 = 300_000;
 
 fn valid_worker_node_ref(node_ref: &str) -> bool {
     !node_ref.is_empty()
@@ -158,7 +156,9 @@ impl WorkerWaitCondition {
             | Self::SelectorHidden { selector } => bounded(selector),
             Self::UrlMatches { pattern } => bounded(pattern),
             Self::LoadState { .. } => true,
-            Self::NetworkQuiet { quiet_ms } => *quiet_ms <= MAX_WORKER_WAIT_QUIET_MS,
+            Self::NetworkQuiet { quiet_ms } => {
+                browserd_core::input::wait_fits(u64::MAX, Some(*quiet_ms))
+            }
         }
     }
 }
@@ -334,11 +334,7 @@ impl WorkerActionCommand {
             Self::TypeText { text } => {
                 !text.is_empty() && text.len() <= MAX_WORKER_ACTION_TEXT_BYTES
             }
-            Self::PressKey { key } => {
-                !key.is_empty()
-                    && key.len() <= MAX_WORKER_KEY_BYTES
-                    && !key.chars().any(char::is_control)
-            }
+            Self::PressKey { key } => browserd_core::input::resolve_key_stroke(key).is_some(),
             Self::Scroll { delta_x, delta_y } => {
                 delta_x.unsigned_abs() <= MAX_WORKER_SCROLL_DELTA
                     && delta_y.unsigned_abs() <= MAX_WORKER_SCROLL_DELTA
@@ -2527,7 +2523,17 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
             } => {
                 let ownership = self.ownership_fence(&fence)?;
                 let now = SessionTime::new(now_unix_millis);
-                if !action.is_valid() || kind != action.kind() {
+                let wait_valid = match &action {
+                    WorkerActionCommand::WaitFor { condition } => {
+                        let quiet = match condition {
+                            WorkerWaitCondition::NetworkQuiet { quiet_ms } => Some(*quiet_ms),
+                            _ => None,
+                        };
+                        browserd_core::input::wait_fits(execution_timeout_ms.get(), quiet)
+                    }
+                    _ => true,
+                };
+                if !wait_valid || !action.is_valid() || kind != action.kind() {
                     return Err(WorkerRpcFailure::new(
                         WorkerRpcFailureCode::InvalidRequest,
                         "action command is invalid or its kind does not match",

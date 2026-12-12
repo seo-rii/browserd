@@ -60,6 +60,7 @@ impl KitesurfSessionOptions<'_> {
 
 mod error;
 mod identifiers;
+pub mod input;
 mod isolation;
 mod notifications;
 mod placement;

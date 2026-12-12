@@ -626,7 +626,7 @@ impl ActionSubmitRequest {
             }
             ActionPayload::TypeText { text } => text.is_empty() || text.len() > 65_536,
             ActionPayload::PressKey { key } => {
-                key.is_empty() || key.len() > 256 || key.chars().any(char::is_control)
+                browserd_core::input::resolve_key_stroke(key).is_none()
             }
             ActionPayload::Scroll { delta_x, delta_y } => {
                 delta_x.unsigned_abs() > 1_000_000 || delta_y.unsigned_abs() > 1_000_000
@@ -672,16 +672,22 @@ impl ActionSubmitRequest {
                         > MAX_ACTION_FRAME_PATH_BYTES
             }
             ActionPayload::NewPage { url } => url.as_ref().is_some_and(|url| !valid_url(url)),
-            ActionPayload::WaitFor { condition } => match condition {
-                WaitCondition::SelectorAttached { selector }
-                | WaitCondition::SelectorVisible { selector }
-                | WaitCondition::SelectorHidden { selector } => !valid_selector(selector),
-                WaitCondition::UrlMatches { pattern } => !valid_selector(pattern),
-                WaitCondition::LoadState { .. } => false,
-                WaitCondition::NetworkQuiet { quiet_ms } => {
-                    *quiet_ms == 0 || *quiet_ms > 30_000 || *quiet_ms > self.execution_timeout_ms
-                }
-            },
+            ActionPayload::WaitFor { condition } => {
+                !browserd_core::input::wait_fits(self.execution_timeout_ms, None)
+                    || match condition {
+                        WaitCondition::SelectorAttached { selector }
+                        | WaitCondition::SelectorVisible { selector }
+                        | WaitCondition::SelectorHidden { selector } => !valid_selector(selector),
+                        WaitCondition::UrlMatches { pattern } => !valid_selector(pattern),
+                        WaitCondition::LoadState { .. } => false,
+                        WaitCondition::NetworkQuiet { quiet_ms } => {
+                            !browserd_core::input::wait_fits(
+                                self.execution_timeout_ms,
+                                Some(*quiet_ms),
+                            )
+                        }
+                    }
+            }
             ActionPayload::Evaluate { expression } => {
                 expression.trim().is_empty() || expression.len() > MAX_EVALUATE_SOURCE_BYTES
             }
