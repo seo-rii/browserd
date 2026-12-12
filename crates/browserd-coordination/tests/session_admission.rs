@@ -1737,3 +1737,49 @@ async fn lease_scan_ignores_queued_history_and_ends_on_an_exact_page() {
     assert_eq!(page.admissions(), &[active]);
     assert_eq!(page.next_cursor(), &GatewaySessionAdmissionCursor::leases());
 }
+
+#[tokio::test]
+async fn released_cleanup_obligation_survives_restart_until_exact_ack() {
+    let f = Fixture::new(8, 8, vec![]);
+    f.observe().await;
+    let (active, authority) = f.active(TenantId::new()).await;
+    let projected = f
+        .store
+        .ack_session_create_projection(&active)
+        .await
+        .unwrap();
+    let reservation = projected.reservation().unwrap().clone();
+    f.store
+        .release_session_reservation(
+            &projected,
+            GatewaySessionCleanupProof::ContextDisposed {
+                reservation: reservation.clone(),
+                entry: authority.entry().clone(),
+                capacity_revision: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let store = MemoryGatewayActionStore::attach(f.database.clone(), StoreConfig::default())
+        .with_fleet_admission_clock(f.clock.clone())
+        .with_fleet_admission_config(f.config.clone())
+        .unwrap();
+    let page = store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.admissions()[0].pending_cleanup(),
+        std::slice::from_ref(&reservation)
+    );
+    store.ack_session_cleanup(&reservation).await.unwrap();
+    store.ack_session_cleanup(&reservation).await.unwrap();
+    assert_eq!(
+        store
+            .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+            .await
+            .unwrap()
+            .examined(),
+        0
+    );
+}

@@ -272,6 +272,11 @@ fn subtract(value: u64) -> Result<u64, GatewayActionCoordinationError> {
 
 impl FleetTransaction<'_> {
     fn index_placement(&mut self, row: &GatewaySessionAdmissionSnapshot) {
+        self.index(
+            "cleanup",
+            admission_member(row.request().key()),
+            !row.pending_cleanup().is_empty() || row.pending_create_projection(),
+        );
         let Some(place) = row.placement() else {
             return;
         };
@@ -1109,6 +1114,22 @@ return expires>now and 0 or 1
             Ok(row)
         })
     }
+    pub(super) async fn fleet_ack_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        fleet_retry!(self, {
+            let mut tx = FleetTransaction::begin(self).await?;
+            let old = required(tx.admission(reservation.key()).await?)?;
+            let row = old.ack_cleanup(reservation)?;
+            if row != old {
+                tx.index_placement(&row);
+                tx.put(admission_field(reservation.key()), &row)?;
+                tx.commit().await?;
+            }
+            Ok(())
+        })
+    }
     pub(super) async fn fleet_scan(
         &self,
         cursor: GatewaySessionAdmissionCursor,
@@ -1177,7 +1198,9 @@ return expires>now and 0 or 1
                 .after
                 .as_ref()
                 .map(|(tenant, op)| format!("{tenant}|{op}"));
-            let index = if cursor.leases {
+            let index = if cursor.cleanup {
+                "cleanup"
+            } else if cursor.leases {
                 "leases"
             } else {
                 "admissions"
@@ -1210,6 +1233,7 @@ return expires>now and 0 or 1
                         | GatewaySessionAdmissionState::Closing
                         | GatewaySessionAdmissionState::Expired
                 ) || row.pending_create_projection()
+                    || (cursor.cleanup && !row.pending_cleanup().is_empty())
                 {
                     rows.push(row);
                 }
@@ -1236,6 +1260,7 @@ return expires>now and 0 or 1
             }
             row = next;
             tx.put(admission_field(row.request().key()), &row)?;
+            tx.index_placement(&row);
             tx.index("projection", admission_member(row.request().key()), false);
             tx.commit().await?;
             Ok(row)

@@ -2190,6 +2190,12 @@ return {'ok'}
     ) -> Result<GatewaySessionAdmissionSnapshot, GatewayActionCoordinationError> {
         self.fleet_release(expected, proof).await
     }
+    async fn ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        self.fleet_ack_cleanup(reservation).await
+    }
     async fn scan_session_admissions(
         &self,
         cursor: GatewaySessionAdmissionCursor,

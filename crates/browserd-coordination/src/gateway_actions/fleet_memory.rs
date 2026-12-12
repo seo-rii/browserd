@@ -47,6 +47,7 @@ pub(super) struct FleetMemoryState {
     workers: BTreeMap<WorkerId, WorkerState>,
     placements: BTreeMap<(TenantId, SessionId), GatewaySessionAdmissionKey>,
     leases: BTreeSet<GatewaySessionAdmissionKey>,
+    cleanup: BTreeSet<GatewaySessionAdmissionKey>,
     directory: BTreeMap<TenantId, BTreeMap<SessionId, GatewaySessionAdmissionKey>>,
     expiry: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     counters: Counters,
@@ -317,6 +318,11 @@ impl FleetMemoryState {
             self.leases.insert(key.clone());
         } else {
             self.leases.remove(key);
+        }
+        if !new.pending_cleanup().is_empty() || new.pending_create_projection() {
+            self.cleanup.insert(key.clone());
+        } else {
+            self.cleanup.remove(key);
         }
         if let Some(place) = &new.placement {
             self.directory
@@ -943,6 +949,20 @@ impl MemoryGatewayActionStore {
         state.fleet.replace(config, Some(&old), new.clone())?;
         Ok(new)
     }
+    pub(super) fn memory_ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), Error> {
+        let config = self.fleet_config()?;
+        let mut state = self
+            .database
+            .gateway_actions
+            .lock()
+            .map_err(|_| Error::LockUnavailable)?;
+        let old = state.fleet.row(reservation.key())?;
+        let new = old.ack_cleanup(reservation)?;
+        state.fleet.replace(config, Some(&old), new)
+    }
     pub(super) fn memory_scan_session_admissions(
         &self,
         cursor: GatewaySessionAdmissionCursor,
@@ -989,7 +1009,15 @@ impl MemoryGatewayActionStore {
             .clone()
             .map(|(tenant, operation)| GatewaySessionAdmissionKey::new(tenant, operation));
         let bound = start.as_ref().map_or(Unbounded, Excluded);
-        let mut keys: Vec<_> = if cursor.leases {
+        let mut keys: Vec<_> = if cursor.cleanup {
+            state
+                .fleet
+                .cleanup
+                .range((bound, Unbounded))
+                .take(limit + 1)
+                .cloned()
+                .collect()
+        } else if cursor.leases {
             state
                 .fleet
                 .leases
@@ -1021,6 +1049,7 @@ impl MemoryGatewayActionStore {
                     | GatewaySessionAdmissionState::Closing
                     | GatewaySessionAdmissionState::Expired
             ) || row.pending_create_projection
+                || (cursor.cleanup && !row.pending_cleanup().is_empty())
             {
                 admissions.push(row);
             }

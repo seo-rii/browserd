@@ -302,6 +302,22 @@ async fn main() -> anyhow::Result<()> {
             }
         })
     };
+    let fleet_cleanup = {
+        let runtime = Arc::clone(&runtime);
+        let shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {biased; ()=shutdown.cancelled()=>break, _=ticker.tick()=>{}}
+                let runtime = Arc::clone(&runtime);
+                let pass = tokio::task::spawn_blocking(move || runtime.maintain_fleet_cleanup(16));
+                tokio::select! {biased; ()=shutdown.cancelled()=>break, result=pass=>{
+                    if !matches!(result, Ok(Ok(0))) {eprintln!("browser gateway fleet cleanup remains pending");}
+                }}
+            }
+        })
+    };
     let fleet_observer = {
         let runtime = Arc::clone(&runtime);
         let shutdown = shutdown_token.clone();
@@ -582,6 +598,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = retention_monitor.await;
     let _ = create_retention_monitor.await;
     let _ = fleet_monitor.await;
+    let _ = fleet_cleanup.await;
     let _ = fleet_observer.await;
     if let Some(monitor) = webhook_monitor {
         let _ = monitor.await;

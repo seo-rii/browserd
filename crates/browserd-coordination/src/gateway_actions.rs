@@ -1576,6 +1576,12 @@ pub trait GatewayActionCoordination: Send + Sync {
     ) -> Result<GatewaySessionAdmissionSnapshot, GatewayActionCoordinationError> {
         Err(GatewayActionCoordinationError::UnsupportedSessionAdmission)
     }
+    async fn ack_session_cleanup(
+        &self,
+        _reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        Err(GatewayActionCoordinationError::UnsupportedSessionAdmission)
+    }
     async fn scan_session_admissions(
         &self,
         _cursor: GatewaySessionAdmissionCursor,
@@ -2933,6 +2939,12 @@ impl GatewayActionCoordination for MemoryGatewayActionStore {
         self.memory_release_session_reservation(expected, proof)
     }
 
+    async fn ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        self.memory_ack_session_cleanup(reservation)
+    }
     async fn scan_session_admissions(
         &self,
         cursor: GatewaySessionAdmissionCursor,

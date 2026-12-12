@@ -634,6 +634,13 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         }
         let reservation = admission.reservation().ok_or_else(unavailable)?;
         self.validate_reservation(reservation, receipt)?;
+        let reservation = reservation
+            .with_cleanup_identity(
+                receipt.token.worker_reservation_nonce.clone(),
+                receipt.token.debit_sequence,
+                receipt.capacity.capacity_revision,
+            )
+            .map_err(action_coordination_api_error)?;
         let proof = if matches!(
             receipt.phase,
             WorkerReservationPhase::Cancelled | WorkerReservationPhase::Expired
@@ -687,17 +694,92 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         self.actions
             .release_session_reservation(admission, proof)
             .map_err(action_coordination_api_error)?;
-        if let Some(peer) = self
+        // Only an exact, positive worker reply retires the durable cleanup obligation.
+        // The independent maintenance pass retries after a lost reply or gateway restart.
+        let _ = self.deliver_cleanup_ack(&reservation);
+        Ok(true)
+    }
+
+    fn deliver_cleanup_ack(&self, reservation: &GatewaySessionReservation) -> Result<(), ApiError> {
+        let peer = self
             .fleet
             .as_ref()
-            .and_then(|f| f.inventory.peers.get(reservation.worker().worker_id()))
+            .and_then(|fleet| fleet.inventory.peers.get(reservation.worker().worker_id()))
+            .ok_or_else(unavailable)?;
+        let token = self.reservation_token(reservation)?;
+        let reply = peer
+            .client
+            .request(WorkerRpcRequest::AckSessionReservation(token.clone()))
+            .map_err(worker_api_error)?;
+        let WorkerRpcResponse::SessionReservation(receipt) = reply else {
+            return Err(unavailable());
+        };
+        if receipt.token != token
+            || !matches!(
+                receipt.phase,
+                WorkerReservationPhase::Cancelled
+                    | WorkerReservationPhase::Expired
+                    | WorkerReservationPhase::Released
+            )
         {
-            // The worker may retire only after the canonical provider cleanup has committed.
-            let _ = peer.client.request(WorkerRpcRequest::AckSessionReservation(
-                receipt.token.clone(),
-            ));
+            return Err(mismatched());
         }
-        Ok(true)
+        self.validate_reservation(reservation, &receipt)?;
+        self.actions
+            .ack_session_cleanup(reservation)
+            .map_err(action_coordination_api_error)
+    }
+
+    /// Cleanup RPCs have a separate cursor and timer so unavailable historical workers
+    /// cannot hold up renewal of active leases.
+    pub fn maintain_fleet_cleanup(&self, limit: usize) -> Result<usize, ApiError> {
+        let Some(fleet) = &self.fleet else {
+            return Ok(0);
+        };
+        let page = {
+            let mut cursor = fleet.cleanup_cursor.lock().map_err(|_| unavailable())?;
+            let page = self
+                .actions
+                .scan_session_admissions(cursor.clone(), limit)
+                .map_err(action_coordination_api_error)?;
+            *cursor = page.next_cursor().clone();
+            page
+        };
+        let mut failed = 0;
+        for admission in page.admissions() {
+            if admission.pending_create_projection()
+                && let Some(placement) = admission.placement()
+            {
+                let confirmed = fleet
+                    .creates
+                    .get(
+                        admission.request().key().tenant_id(),
+                        admission.request().key().operation_id(),
+                    )
+                    .is_ok_and(|op| {
+                        op.is_some_and(|op| {
+                            op.state() == browserd_core::CreateOperationState::Succeeded
+                                && op.result().is_some_and(|result| {
+                                    result.session_id() == placement.entry().key().session_id()
+                                })
+                        })
+                    });
+                if confirmed
+                    && self
+                        .actions
+                        .ack_session_create_projection(admission)
+                        .is_err()
+                {
+                    failed += 1;
+                }
+            }
+            for reservation in admission.pending_cleanup() {
+                if self.deliver_cleanup_ack(reservation).is_err() {
+                    failed += 1;
+                }
+            }
+        }
+        Ok(failed)
     }
 
     pub(crate) fn list_fleet_sessions(
@@ -1052,6 +1134,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .map_err(action_coordination_api_error)?
             .ok_or_else(unavailable)?;
         if admission.state() == GatewaySessionAdmissionState::Released {
+            for reservation in admission.pending_cleanup() {
+                self.deliver_cleanup_ack(reservation)?;
+            }
             return Ok(());
         }
         let reservation = admission.reservation().ok_or_else(unavailable)?;
@@ -1164,18 +1249,6 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                         placement.entry().key().tenant_id(),
                         placement.entry().key().session_id(),
                     );
-                }
-                if admission.pending_create_projection()
-                    && let Ok(Some(operation)) = fleet.creates.get(
-                        admission.request().key().tenant_id(),
-                        admission.request().key().operation_id(),
-                    )
-                    && operation.state() == browserd_core::CreateOperationState::Succeeded
-                    && operation.result().is_some_and(|result| {
-                        result.session_id() == placement.entry().key().session_id()
-                    })
-                {
-                    let _ = self.actions.ack_session_create_projection(admission);
                 }
             }
         }
