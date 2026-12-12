@@ -261,3 +261,60 @@ fn composition_protocol_rejects_invalid_transitions_and_cancel_clears_state() {
         .expect("snapshot should work");
     assert_eq!(state.composition_preedit(), None);
 }
+
+#[test]
+fn failed_delivery_retains_cleanup_and_consumes_the_sequence() {
+    let fixture = connected_fixture(ViewerScopes::new(true, true, false));
+    let id = fixture.connection.id();
+    let manager = &fixture.manager;
+    let lease = manager
+        .acquire(id, fixture.page_id.clone(), NOW + 2)
+        .expect("control");
+    let input = |sequence, kind| {
+        ControlInput::new(
+            lease.lease().epoch(),
+            sequence,
+            fixture.page_id.clone(),
+            fixture.transform_epoch,
+            kind,
+        )
+    };
+    for (sequence, kind) in [
+        (1, InputKind::MouseDown(1)),
+        (2, InputKind::MouseMove),
+        (3, InputKind::KeyDown("Shift".into())),
+        (4, InputKind::CompositionStart),
+        (5, InputKind::CompositionUpdate("한".into())),
+    ] {
+        manager
+            .process_input(id, input(sequence, kind), NOW + 3)
+            .expect("held");
+    }
+    for (sequence, kind) in [
+        (6, InputKind::MouseUp(1)),
+        (7, InputKind::KeyUp("Shift".into())),
+        (8, InputKind::CompositionCommit("한".into())),
+        (9, InputKind::CompositionCancel),
+    ] {
+        let err = browserd_viewer::ControlError::DurabilityUnavailable;
+        let decision =
+            manager.process_input_with_dispatch(id, input(sequence, kind.clone()), NOW + 4, || {
+                Err(err.clone())
+            });
+        assert_eq!(decision, Err(err));
+        assert_eq!(
+            manager
+                .process_input(id, input(sequence, kind), NOW + 5)
+                .expect("replay"),
+            InputDecision::Discarded(InputDiscardReason::ReplaySequence)
+        );
+    }
+    let cleanup = manager
+        .disconnect(id)
+        .expect("disconnect")
+        .expect("held input");
+    assert_eq!(cleanup.released_mouse_buttons(), &[1]);
+    assert_eq!(cleanup.released_keys(), &["Shift"]);
+    assert!(cleanup.drag_cancelled());
+    assert_eq!(cleanup.cancelled_composition(), Some("한"));
+}
