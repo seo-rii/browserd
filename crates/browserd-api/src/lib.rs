@@ -2717,6 +2717,26 @@ pub struct DurableApiRouter<B> {
 
 struct DispatchSlotGuard(Arc<AtomicUsize>);
 
+impl DispatchSlotGuard {
+    fn try_acquire(slots: &Arc<AtomicUsize>) -> Option<Self> {
+        slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < 64).then_some(current + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(slots)))
+    }
+}
+
+#[test]
+fn exhausted_dispatch_capacity_does_not_consume_another_slot() {
+    let slots = Arc::new(AtomicUsize::new(63));
+    let last = DispatchSlotGuard::try_acquire(&slots).expect("final slot");
+    assert!(DispatchSlotGuard::try_acquire(&slots).is_none());
+    drop(last);
+    assert_eq!(slots.load(Ordering::Acquire), 63);
+}
+
 impl Drop for DispatchSlotGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -2919,6 +2939,11 @@ where
                     OperationMutation::transition(CreateOperationState::Reserving)
                 }
                 CreateOperationState::Reserving | CreateOperationState::Creating => {
+                    // A saturated gateway leaves the durable operation immediately available
+                    // for another dispatcher. Keep the local permit through lease recovery.
+                    let Some(_slot) = DispatchSlotGuard::try_acquire(&self.dispatch_slots) else {
+                        return Ok(snapshot);
+                    };
                     let token = DispatchLeaseToken::new();
                     match self.coordination.acquire_dispatch_lease(
                         snapshot.tenant_id(),
@@ -2986,18 +3011,6 @@ where
         snapshot: DurableOperationSnapshot,
         dispatch_token: DispatchLeaseToken,
     ) -> Result<DurableOperationSnapshot, ApiError> {
-        let dispatch_slots = Arc::clone(&self.dispatch_slots);
-        dispatch_slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < 64).then_some(current + 1)
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    ErrorCode::WorkerUnavailable,
-                    "runtime create capacity exhausted",
-                )
-            })?;
-        let _slot = DispatchSlotGuard(dispatch_slots);
         if !self.runtime.manages_create_admission()
             && Utc::now() >= snapshot.intent().admission_deadline()
         {
