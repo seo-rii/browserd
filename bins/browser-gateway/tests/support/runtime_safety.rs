@@ -138,20 +138,11 @@ fn create(
     router: &DurableApiRouter<GatewayWorkerRuntime<Peer>>,
     key: &str,
 ) -> browserd_api::OperationEnvelope {
-    let response = router
-        .execute(
-            &fixture.principal,
-            ApiRequest::CreateSession {
-                body: shared_body(),
-                idempotency_key: key.to_owned(),
-                received_at: Instant::now(),
-            },
-        )
-        .unwrap();
-    let ApiResponse::SessionCreate(envelope) = response else {
-        panic!("create response")
-    };
-    envelope.data().operation().clone()
+    fixture.create_with_body(
+        router,
+        key,
+        &BODY.replace("dedicated_process", "shared_context"),
+    )
 }
 
 fn admission(

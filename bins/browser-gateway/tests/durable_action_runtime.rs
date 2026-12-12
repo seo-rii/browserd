@@ -196,6 +196,7 @@ struct ActionWorker {
     mode: EnqueueMode,
     enqueue_count: AtomicUsize,
     request_count: AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
     enqueued: Mutex<Vec<EnqueuedAction>>,
     pending_entered: mpsc::Sender<()>,
     pending_gate: Arc<ReleaseGate>,
@@ -228,7 +229,28 @@ impl GatewayWorkerClient for ActionWorker {
 
     fn request(&self, request: WorkerRpcRequest) -> Result<WorkerRpcResponse, WorkerRpcError> {
         self.request_count.fetch_add(1, Ordering::AcqRel);
+        if let WorkerRpcRequest::InspectSession {
+            expected_worker_id,
+            fence,
+        } = request
+        {
+            if !self.closed.load(Ordering::Acquire) {
+                return Err(WorkerRpcError::InvalidRequest);
+            }
+            return Ok(WorkerRpcResponse::SessionOwnership(
+                browserd_worker::WorkerSessionOwnershipReceipt {
+                    worker_id: expected_worker_id,
+                    session: browserd_worker::WorkerSessionReceipt {
+                        backend: browserd_core::SessionBackend::Chromium,
+                        fence,
+                        primary_page_id: self.page_id.clone(),
+                        lifecycle: browserd_worker::WorkerSessionLifecycle::Closed,
+                    },
+                },
+            ));
+        }
         if let WorkerRpcRequest::CloseSession { fence, .. } = request {
+            self.closed.store(true, Ordering::Release);
             return Ok(WorkerRpcResponse::SessionClosed(
                 browserd_worker::WorkerSessionReceipt {
                     backend: browserd_core::SessionBackend::Chromium,
@@ -365,6 +387,7 @@ impl Fixture {
             mode,
             enqueue_count: AtomicUsize::new(0),
             request_count: AtomicUsize::new(0),
+            closed: Default::default(),
             enqueued: Mutex::new(Vec::new()),
             pending_entered: pending_entered_sender,
             pending_gate: Arc::new(ReleaseGate::default()),

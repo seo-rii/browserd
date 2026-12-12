@@ -472,6 +472,7 @@ fn fault_fixture(
         mode: EnqueueMode::Succeed,
         enqueue_count: AtomicUsize::new(0),
         request_count: AtomicUsize::new(0),
+        closed: Default::default(),
         enqueued: Mutex::new(Vec::new()),
         pending_entered: pending_sender,
         pending_gate: Arc::new(ReleaseGate::default()),
