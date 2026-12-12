@@ -1274,59 +1274,6 @@ fn compatible_implicit_session_pins_kitesurf_and_replays_without_a_second_dispat
 }
 
 #[test]
-fn file_transfer_requirement_pins_chromium_and_survives_a_router_restart()
--> Result<(), Box<dyn Error>> {
-    use browserd_core::SessionBackend::{Chromium, Kitesurf};
-    let database = MemoryCoordinationDatabase::default();
-    let runtime = Arc::new(RecordingRuntime::new());
-    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
-    let submit = |body: SessionCreateRequest, key: &str| {
-        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
-        router
-            .execute(&principal, create_request(body, key.to_owned()))
-            .map(create_response)
-    };
-    let mut body = decode_session_create(CREATE_JSON)?;
-    body.locale = "ko-KR".into();
-    let legacy = serde_json::to_value(&body)?;
-    body.requires_file_transfer = true;
-    let key = Uuid::new_v4().to_string();
-    let first = submit(body.clone(), &key)?;
-    assert_eq!(first.session().expect("created session").backend, Chromium);
-    let snapshot = actor(database.clone())
-        .get(principal.tenant_id(), first.id())?
-        .expect("intent");
-    assert_eq!(snapshot.intent().canonical_request(), &legacy);
-    assert_eq!(
-        snapshot.intent().policy_context(),
-        &serde_json::json!({"backend":"chromium","requires_file_transfer":true})
-    );
-    let recovered = SessionCreateRequest::from_admitted_intent(snapshot.intent())?;
-    assert!(recovered.requires_file_transfer);
-    assert_eq!(recovered.backend.unwrap_or_default(), Chromium);
-    assert_eq!(submit(body.clone(), &key)?.id(), first.id());
-    body.requires_file_transfer = false;
-    assert_eq!(
-        submit(body.clone(), &key)
-            .expect_err("changed requirement")
-            .code(),
-        browserd_core::ErrorCode::IdempotencyConflict
-    );
-
-    let incompatible = Uuid::new_v4().to_string();
-    body.backend = Some(Kitesurf);
-    body.requires_file_transfer = true;
-    let rejected = submit(body.clone(), &incompatible)?;
-    assert_eq!(
-        rejected.failure().expect("incompatible session").code,
-        "invalid_request"
-    );
-    assert_eq!(submit(body, &incompatible)?.id(), rejected.id());
-    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
-#[test]
 fn workflow_features_match_the_catalog_and_survive_replay() -> Result<(), Box<dyn Error>> {
     use browserd_api::SessionFeature;
     use browserd_core::SessionBackend::{Chromium, Kitesurf};
@@ -1380,5 +1327,58 @@ fn workflow_features_match_the_catalog_and_survive_replay() -> Result<(), Box<dy
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn file_transfer_requirement_pins_chromium_and_survives_a_router_restart()
+-> Result<(), Box<dyn Error>> {
+    use browserd_core::SessionBackend::{Chromium, Kitesurf};
+    let database = MemoryCoordinationDatabase::default();
+    let runtime = Arc::new(RecordingRuntime::new());
+    let principal = principal(TenantId::new(), &["session:create", "session:read"])?;
+    let submit = |body: SessionCreateRequest, key: &str| {
+        let router = DurableApiRouter::new(Arc::clone(&runtime), actor(database.clone()));
+        router
+            .execute(&principal, create_request(body, key.to_owned()))
+            .map(create_response)
+    };
+    let mut body = decode_session_create(CREATE_JSON)?;
+    body.locale = "ko-KR".into();
+    let legacy = serde_json::to_value(&body)?;
+    body.requires_file_transfer = true;
+    let key = Uuid::new_v4().to_string();
+    let first = submit(body.clone(), &key)?;
+    assert_eq!(first.session().expect("created session").backend, Chromium);
+    let snapshot = actor(database.clone())
+        .get(principal.tenant_id(), first.id())?
+        .expect("intent");
+    assert_eq!(snapshot.intent().canonical_request(), &legacy);
+    assert_eq!(
+        snapshot.intent().policy_context(),
+        &serde_json::json!({"backend":"chromium","requires_file_transfer":true})
+    );
+    let recovered = SessionCreateRequest::from_admitted_intent(snapshot.intent())?;
+    assert!(recovered.requires_file_transfer);
+    assert_eq!(recovered.backend.unwrap_or_default(), Chromium);
+    assert_eq!(submit(body.clone(), &key)?.id(), first.id());
+    body.requires_file_transfer = false;
+    assert_eq!(
+        submit(body.clone(), &key)
+            .expect_err("changed requirement")
+            .code(),
+        browserd_core::ErrorCode::IdempotencyConflict
+    );
+
+    let incompatible = Uuid::new_v4().to_string();
+    body.backend = Some(Kitesurf);
+    body.requires_file_transfer = true;
+    let rejected = submit(body.clone(), &incompatible)?;
+    assert_eq!(
+        rejected.failure().expect("incompatible session").code,
+        "invalid_request"
+    );
+    assert_eq!(submit(body, &incompatible)?.id(), rejected.id());
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
