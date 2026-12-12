@@ -1501,13 +1501,13 @@ JavaScript dialog(alert/confirm/prompt/beforeunload)는 renderer를 blocking하�
 POST /v1/sessions
 Authorization: Bearer <service capability>
 Idempotency-Key: <uuid>
-Prefer: wait=500
 Content-Type: application/json
 ```
 
 ```json
 {
   "isolation": "shared_context",
+  "required_features": ["viewer", "checkpoint"],
   "workload_class_hint": "interactive",
   "viewport": {
     "width": 1280,
@@ -1528,46 +1528,52 @@ Content-Type: application/json
 }
 ```
 
-즉시 생성되면 `201 Created`, 아직 queue/reservation/cold start 중이면 `202 Accepted`를 반환한다.
+세션 생성 전에 [버전별 엔진 기능 목록](docs/backend-capabilities.v1.json)을 확인한다. 선택 필드 `required_features`에는 작업에 필요한 기능을 배열로 전달한다. 예시의 `viewer`와 `checkpoint`는 Chromium이 필요하다. 명시한 `backend`가 요구사항을 충족하지 못하면 생성 작업은 `invalid_request`로 실패한다. 엔진 지원 여부와 별개로 설치 상태, 권한, 정책, 개별 액션 옵션에 따라 실행이 제한될 수 있다.
 
-`201` 예:
+재시도할 때는 최초 요청 본문과 `Idempotency-Key`를 그대로 사용한다. 서버는 첫 접수에서 결정한 엔진을 유지한다. 세션 생성에는 `Prefer: wait`를 적용하지 않는다. HTTP 상태가 `202 Accepted`이면 `data.operation.state`를 확인하고 미완료 작업만 `poll_url`로 조회한다.
+
+생성이 완료되면 `201 Created`와 함께 세션을 반환한다.
 
 ```json
 {
-  "operation": {"id": "op_...", "state": "succeeded"},
-  "session": {
-    "id": "ses_...",
-    "state": "ready",
-    "incarnation": 1,
-    "primary_page_id": "pg_...",
-    "created_at": "...",
-    "expires_at": "...",
-    "requested_isolation": "shared_context",
-    "effective_isolation": "shared_context",
-    "capabilities": {
-      "screenshot": true,
-      "pdf": true,
-      "scrape": true,
-      "viewer": true,
-      "downloads": true,
-      "evaluate": false
+  "data": {
+    "operation": {
+      "id": "019a1000-0000-7000-8000-000000000002",
+      "state": "succeeded",
+      "poll_url": "/v1/operations/019a1000-0000-7000-8000-000000000002",
+      "session": {
+        "id": "019a1000-0000-7000-8000-000000000001",
+        "state": "ready",
+        "lifecycle": "ready",
+        "incarnation": 1,
+        "backend": "chromium",
+        "requested_isolation": "shared_context",
+        "effective_isolation": "dedicated_process",
+        "metadata": {
+          "agent_run_id": "run_123"
+        }
+      },
+      "failure": null
     }
   },
-  "trace_id": "..."
+  "trace_id": "019a1000-0000-7000-8000-000000000006"
 }
 ```
 
-`202` 예:
+대기열에 들어간 작업은 다음과 같이 `202 Accepted`로 응답한다.
 
 ```json
 {
-  "operation": {
-    "id": "op_...",
-    "state": "queued",
-    "poll_url": "/v1/operations/op_..."
+  "data": {
+    "operation": {
+      "id": "019a1000-0000-7000-8000-000000000002",
+      "state": "queued",
+      "poll_url": "/v1/operations/019a1000-0000-7000-8000-000000000002",
+      "session": null,
+      "failure": null
+    }
   },
-  "session": null,
-  "trace_id": "..."
+  "trace_id": "019a1000-0000-7000-8000-000000000006"
 }
 ```
 
@@ -1590,7 +1596,11 @@ DELETE /v1/sessions/{session_id}
 
 목록 조회는 인증 principal의 tenant로 한정하고 bounded page size + opaque page token을 사용한다. 필터는 lifecycle/isolation/metadata key 수준의 저비용 조건만 제공한다.
 
-DELETE는 idempotent하다. cleanup이 끝나지 않으면 `202 closing`을 반환한다.
+개별 세션 GET은 해결되지 않은 변경 액션이 후속 변경을 막고 있으면 `data.session.reconciliation_action_id`를 반환한다. 세션 목록에는 이 실시간 상태를 포함하지 않는다.
+
+DELETE는 멱등하다. 종료가 진행 중이면 `202`, 이미 `closed` 또는 `failed` 상태이면 `200`을 반환한다.
+
+기본 게이트웨이의 `reconnect` 및 `transfer` 경로는 소유권 변경을 지원하지 않는다. 유효한 요청은 `400 invalid_request`와 `error.details.reason = "unsupported_operation"`으로 거절한다. 같은 요청을 재시도하지 않는다.
 
 ## 15.5 Page API
 
@@ -1622,22 +1632,17 @@ Prefer: wait=30000
 }
 ```
 
-Known synchronous 성공:
+액션이 동기적으로 완료되면 결과를 `data`에 담아 반환한다.
 
 ```json
 {
-  "action_id": "act_...",
-  "status": "succeeded",
-  "session_sequence": 42,
-  "started_at": "...",
-  "ended_at": "...",
-  "result": {
-    "url": "https://example.com/",
-    "title": "Example Domain",
-    "http_status": 200
+  "data": {
+    "action_id": "019a1000-0000-7000-8000-000000000003",
+    "status": "succeeded",
+    "session_sequence": 42,
+    "result": {"url": "https://example.com/"}
   },
-  "warnings": [],
-  "trace_id": "..."
+  "trace_id": "019a1000-0000-7000-8000-000000000006"
 }
 ```
 
@@ -1761,6 +1766,10 @@ artifact finalization deadline
 session TTL/idle deadline
 ```
 
+HTTP 본문 수신 기한의 기본값은 15초다. 기한을 넘기면 서비스 실행 전에 `408 request_timeout`을 반환한다.
+
+액션의 `Prefer: wait=0`은 접수 확인 후 실행 결과를 기다리지 않는다는 뜻이다. 대기 옵션을 적용한 제출에서 기본 10초 이내에 접수 여부를 확인하지 못하면 `503 worker_unavailable`과 `error.details.reason = "action_acceptance_unknown"`을 반환한다. 이 응답에는 액션 ID가 없으며 제출 작업은 계속 진행될 수 있다. SDK는 원래 키를 포함하는 `DispatchUncertainError`를 전달한다. 상태 확인이 필요하면 최초 요청 본문과 동일한 `Idempotency-Key`를 사용한다.
+
 HTTP client disconnect나 `Prefer: wait` 만료는 browser action 자동 cancel을 의미하지 않는다.
 
 Mutating action timeout 후 termination/quiescence를 입증하지 못하면 다음 mutating action을 시작하지 않는다. semantic state만 불확실하면 session은 `RECONCILIATION_REQUIRED`, protocol state까지 불확실하면 session/shard를 종료한다.
@@ -1781,6 +1790,8 @@ POST /v1/sessions/{session_id}/actions/{action_id}/resolve
 ```
 
 v1은 별도 `note`를 저장하지 않는다. 검증 근거는 `basis`에 작성한다.
+
+resolve 이후 GET 응답은 기존 `status: "outcome_unknown"`과 `retryable: false`를 유지한다. 해결 결과와 시각은 `data.resolution`, `data.resolved_at_millis`(Unix epoch 밀리초)에서 확인한다. 검증 근거와 처리자 ID는 응답에서 제외한다.
 
 `resolution` 값:
 
