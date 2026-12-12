@@ -871,7 +871,7 @@ mod tests {
             });
             let frame_scope = actor.seed_test_main_frame("target");
             let frame_epoch = actor.main_frame_guard("target").unwrap().epoch;
-            let node = actor.node_store.insert(NodeBinding {
+            let node = actor.node_store("target").unwrap().insert(NodeBinding {
                 frame_scope: frame_scope.clone(),
                 session_incarnation: SessionIncarnation::new(1),
                 target_incarnation: TargetIncarnation::new(1),
@@ -883,7 +883,7 @@ mod tests {
 
             let mut child_scope = frame_scope;
             child_scope.frame_id = browserd_targets::FrameId::new("child-frame");
-            let child = actor.node_store.insert(NodeBinding {
+            let child = actor.node_store("target").unwrap().insert(NodeBinding {
                 frame_scope: child_scope, session_incarnation: SessionIncarnation::new(1),
                 target_incarnation: TargetIncarnation::new(1), frame_document_epoch: DocumentEpoch::new(frame_epoch),
                 backend_node_id: BackendNodeId::new(43), snapshot_id: SnapshotId::new(0), url_revision: UrlRevision::new(1),

@@ -688,7 +688,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
     ) -> Result<(FrameGuard, u64), OwnerActorError> {
         let handle = NodeHandle::from_token(node_ref);
         let binding = self
-            .node_store
+            .node_store(top)?
             .lookup_binding(&handle, node_store_now())
             .map_err(|_| OwnerActorError::Rejected)?;
         let guard = if main_only {
@@ -712,7 +712,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             disabled: false,
         };
         let node = self
-            .node_store
+            .node_store(top)?
             .resolve(&handle, &context, node_store_now())
             .map_err(|_| OwnerActorError::Rejected)?;
         Ok((guard, node.backend_node_id().get()))
@@ -920,7 +920,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         let url_revision = route.url_revision;
         let mut handles = Vec::new();
         for backend in backends {
-            let handle = self.node_store.insert(
+            let handle = self.node_store(&frame.target_id)?.insert(
                 NodeBinding {
                     frame_scope: frame.scope.clone(),
                     session_incarnation,

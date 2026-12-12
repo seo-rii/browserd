@@ -441,7 +441,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                 }
                 if let Some(node) = command_node(&query.action) {
                     let binding = self
-                        .node_store
+                        .node_store(&top)?
                         .lookup_binding(&NodeHandle::from_token(node), node_store_now())
                         .map_err(|_| OwnerActorError::Rejected)?;
                     let described = self

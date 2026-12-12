@@ -214,6 +214,28 @@ impl NodeHandleStore {
     }
 
     pub fn insert(&mut self, binding: NodeBinding, now: TargetTime) -> NodeHandle {
+        let handle = self.reserve_handle();
+        self.publish(handle.clone(), binding, now);
+        handle
+    }
+
+    /// Reserve opaque references for a single response. An error while building
+    /// that response must not evict any references held by existing callers.
+    pub fn try_insert_batch<T, E>(
+        &mut self,
+        bindings: Vec<NodeBinding>,
+        now: TargetTime,
+        build: impl FnOnce(&[NodeHandle]) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let handles: Vec<_> = bindings.iter().map(|_| self.reserve_handle()).collect();
+        let response = build(&handles)?;
+        for (handle, binding) in handles.into_iter().zip(bindings) {
+            self.publish(handle, binding, now);
+        }
+        Ok(response)
+    }
+
+    fn reserve_handle(&mut self) -> NodeHandle {
         let handle_sequence = self.next_handle.take_and_increment();
         // The store is recreated with the transport. Never let its first counter value
         // revive a caller's token from a retired connection or a pre-namespace worker.
@@ -221,9 +243,12 @@ impl NodeHandleStore {
         for word in handle_sequence.0.iter().rev() {
             token.push_str(&format!("{word:016x}"));
         }
-        let handle = NodeHandle(token);
+        NodeHandle(token)
+    }
+
+    fn publish(&mut self, handle: NodeHandle, binding: NodeBinding, now: TargetTime) {
         if self.ttl_millis.is_none() || self.capacity == 0 || now < self.last_observed {
-            return handle;
+            return;
         }
         self.last_observed = now;
         self.purge_expired(now);
@@ -233,8 +258,7 @@ impl NodeHandleStore {
             self.creation_order.remove(&oldest);
         }
         self.creation_order.insert(handle.clone(), now);
-        self.entries.insert(handle.clone(), binding);
-        handle
+        self.entries.insert(handle, binding);
     }
 
     /// Looks up internal provenance so the owner can locate the frame's current route.
