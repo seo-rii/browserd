@@ -220,7 +220,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         };
         let custody_requirement = receipt.custody_requirement;
         let detail = receipt.terminal_detail;
-        let Ok(worker) = receipt.to_action_snapshot() else {
+        let Ok(worker) = receipt.to_action_snapshot_with_result_budget(durable.result_budget())
+        else {
             return coordinated_action_snapshot(durable);
         };
         let Some(detail) = detail else {
