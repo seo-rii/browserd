@@ -303,7 +303,8 @@ export class BrowserViewer {
         this.#socket?.close(4002, "invalid control lease");
         return;
       }
-      const sameLease = this.#control?.leaseEpoch === message.lease_epoch;
+      const previous = this.#control;
+      const sameLease = previous?.leaseEpoch === message.lease_epoch;
       this.#control = {
         leaseEpoch: message.lease_epoch,
         pageId: message.page_id,
@@ -313,6 +314,16 @@ export class BrowserViewer {
         this.#inputSequence = 0;
         this.#compositionActive = false;
         this.#committedText = null;
+      } else if (this.#compositionActive) {
+        // Only the new transform can accept a cancellation. A page switch must
+        // release the original input state without sending input to another page.
+        if (previous.pageId !== message.page_id) {
+          this.#compositionActive = false;
+          this.#committedText = null;
+          this.releaseControl();
+        } else if (previous.frameTransformId !== message.frame_transform_id) {
+          this.compositionCancel();
+        }
       }
     } else {
       this.#control = null;

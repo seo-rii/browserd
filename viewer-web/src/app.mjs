@@ -99,7 +99,11 @@ function showFrame(frame, owner) {
     frameDimensions = { owner, width, height, pageId, frameTransformId };
     elements.ime.disabled = !inputReady();
   };
-  elements.frame.onerror = () => { if (objectUrl === nextUrl) clearFrame(); };
+  elements.frame.onerror = () => {
+    if (objectUrl !== nextUrl) return;
+    if (currentComposition()) viewer.compositionCancel();
+    clearFrame();
+  };
   elements.frame.src = nextUrl;
   elements.frame.classList.add("visible");
   elements.empty.hidden = true;
