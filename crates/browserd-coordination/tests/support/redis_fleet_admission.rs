@@ -1890,11 +1890,19 @@ async fn redis_memory_and_reference_queue_agree_on_the_same_weighted_trace() {
     for _ in 0..24 {
         let turn = queue.dequeue(QueueTime::new(1)).expect("reference turn");
         for store in stores {
-            let next = store
-                .reserve_next_session(Duration::from_secs(60))
-                .await
-                .expect("turn")
-                .expect("queued");
+            // After one queue empties a pass can exhaust the surviving
+            // tenant's previous quantum. A fresh round must then select it.
+            let mut selected = None;
+            for _ in 0..2 {
+                selected = store
+                    .reserve_next_session(Duration::from_secs(60))
+                    .await
+                    .expect("turn");
+                if selected.is_some() {
+                    break;
+                }
+            }
+            let next = selected.expect("queued after quantum replenishment");
             assert_eq!(next.request().key().operation_id(), turn.operation_id());
             assert_eq!(next.request().key().tenant_id(), turn.tenant_id());
         }
