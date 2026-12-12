@@ -1397,8 +1397,7 @@ where
         command: ActionSubmitCommand,
         accepted: &mut (dyn FnMut(ApiEnvelope<ActionSnapshot>) + Send),
     ) -> Result<ApiResponse, ApiError> {
-        if self.durable_sessions
-            && self.fleet.is_none()
+        if (self.durable_sessions || self.fleet.is_some())
             && let Some(replay) = self.replay_durable_action(principal.tenant_id(), &command)?
         {
             return coordinated_action_snapshot(&replay)
@@ -1736,12 +1735,18 @@ where
             approval: None,
             now_unix_millis,
         };
-        let pending = match self
-            .client_for_fence(&record.fence)?
-            .enqueue_action(request)
-        {
-            Ok(pending) => pending,
-            Err(WorkerRpcEnqueueError::Full(_) | WorkerRpcEnqueueError::Closed(_)) => {
+        // A failed route revalidation has the same delivery proof as a rejected enqueue:
+        // ownership has never passed to the RPC actor. Keep the exact fence check in place.
+        let pending = self
+            .client_for_fence(&record.fence)
+            .ok()
+            .and_then(|client| match client.enqueue_action(request) {
+                Ok(pending) => Some(pending),
+                Err(WorkerRpcEnqueueError::Full(_) | WorkerRpcEnqueueError::Closed(_)) => None,
+            });
+        let pending = match pending {
+            Some(pending) => pending,
+            None => {
                 return self
                     .record_action_transport_loss(
                         principal.tenant_id(),
