@@ -320,9 +320,13 @@ fn principal(tenant: TenantId) -> AuthenticatedPrincipal {
             "audience",
             PrincipalId::new(),
             tenant,
-            ["session:create".to_owned(), "session:read".to_owned()]
-                .into_iter()
-                .collect(),
+            [
+                "session:create".to_owned(),
+                "session:read".to_owned(),
+                "browser:act".to_owned(),
+            ]
+            .into_iter()
+            .collect(),
             Uuid::new_v4().to_string(),
             1,
             100,
@@ -372,7 +376,18 @@ fn config(peers: &[Arc<Peer>], cost: u16) -> GatewayFleetAdmissionConfig {
     )
     .unwrap()
 }
+struct FixtureClock(AtomicBool);
+impl GatewayFleetAdmissionClock for FixtureClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        if self.0.swap(false, Ordering::SeqCst) {
+            chrono::DateTime::from_timestamp_millis(-1).unwrap()
+        } else {
+            chrono::Utc::now()
+        }
+    }
+}
 struct Fixture {
+    clock: Arc<FixtureClock>,
     peers: Vec<Arc<Peer>>,
     config: GatewayFleetAdmissionConfig,
     pg: CoordinationBlockingClient,
@@ -398,12 +413,15 @@ impl Fixture {
         let pg =
             CoordinationBlockingClient::spawn(Arc::new(MemoryCreateSessionStore::default()), actor)
                 .unwrap();
+        let clock = Arc::new(FixtureClock(AtomicBool::new(false)));
         let store = Arc::new(
             MemoryGatewayActionStore::default()
+                .with_fleet_admission_clock(clock.clone())
                 .with_fleet_admission_config(config.clone())
                 .unwrap(),
         );
         Self {
+            clock,
             peers,
             config,
             pg,
@@ -855,4 +873,79 @@ fn first_fleet_create_is_accepted_before_any_discovery_or_reservation_rpc() {
     assert_eq!(runtime.schedule_fleet_creates(8).unwrap(), 1);
     let recovered = api.reconcile_pending(64).unwrap();
     assert_eq!(recovered[0].state(), CreateOperationState::Succeeded);
+}
+
+#[test]
+fn route_failure_after_acceptance_is_not_dispatched_and_replays_after_release() {
+    use browserd_api::{ActionPayload, ActionSubmitCommand, ActionSubmitRequest};
+    let f = Fixture::new();
+    let api = f.router(f.runtime());
+    let op = f.create(&api, &Uuid::new_v4().to_string());
+    let session = op.session().unwrap().id.clone();
+    let actions =
+        GatewayActionBlockingClient::spawn(f.store.clone(), CoordinationActorConfig::default())
+            .unwrap();
+    let place = actions
+        .resolve_session_placement(&DirectoryKey::new(
+            f.principal.tenant_id().clone(),
+            session.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let admission = actions
+        .get_session_admission(place.admission_key())
+        .unwrap()
+        .unwrap();
+    let command = |key| {
+        ApiRequest::SubmitAction(ActionSubmitCommand {
+            session_id: session.clone(),
+            idempotency_key: key,
+            body: ActionSubmitRequest {
+                page_id: admission.ready_proof().unwrap().primary_page_id.clone(),
+                if_session_incarnation: 1,
+                execution_timeout_ms: 1_000,
+                action: ActionPayload::Reload,
+            },
+        })
+    };
+    let key = Uuid::new_v4();
+    let attempt = |key| {
+        // Poison only the next authoritative route read after dispatch is armed.
+        let reply = api
+            .execute_with_action_acceptance(&f.principal, command(key), &mut |_| {
+                f.clock.0.store(true, Ordering::SeqCst)
+            })
+            .unwrap();
+        let ApiResponse::Action(action) = reply else {
+            panic!("expected action");
+        };
+        assert_eq!(
+            action.data().terminal_detail(),
+            Some(browserd_actions::TerminalDetail::FailedKnown(
+                browserd_actions::KnownFailureReason::NotDispatched
+            ))
+        );
+        action.data().action_id().clone()
+    };
+    let first = attempt(key);
+    assert_ne!(first, attempt(Uuid::new_v4()));
+    let current = actions
+        .get_session_admission(place.admission_key())
+        .unwrap()
+        .unwrap();
+    actions
+        .release_session_reservation(
+            &current,
+            GatewaySessionCleanupProof::ContextDisposed {
+                reservation: current.reservation().unwrap().clone(),
+                entry: place.entry().clone(),
+                capacity_revision: 10,
+            },
+        )
+        .unwrap();
+    let restarted = f.router(f.runtime());
+    let ApiResponse::Action(replay) = restarted.execute(&f.principal, command(key)).unwrap() else {
+        panic!("expected replay");
+    };
+    assert_eq!(replay.data().action_id(), &first);
 }
