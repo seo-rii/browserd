@@ -1120,6 +1120,59 @@ return expires>now and 0 or 1
         }
         fleet_retry!(self, {
             let mut tx = FleetTransaction::begin(self).await?;
+            if let Some((tenant, after, ceiling)) = &cursor.directory {
+                let (mut sessions, end) = tx
+                    .directory_members(tenant, after.as_ref(), ceiling.as_ref(), limit + 1)
+                    .await?;
+                let complete = sessions.len() <= limit;
+                sessions.truncate(limit);
+                let next = GatewaySessionAdmissionCursor::directory(
+                    tenant.clone(),
+                    sessions.last().cloned(),
+                    end,
+                );
+                let directory = sessions
+                    .into_iter()
+                    .map(|session| DirectoryKey::new(tenant.clone(), session))
+                    .collect::<Vec<_>>();
+                tx.read_rows(
+                    &directory.iter().map(authority_field).collect::<Vec<_>>(),
+                    false,
+                )
+                .await?;
+                let places = directory
+                    .iter()
+                    .map(|key| {
+                        let place: PlacementRow = required(tx.row(&authority_field(key))?)?;
+                        if place.authority.entry().key() != key
+                            || place.authority.admission_key() != &place.admission
+                        {
+                            return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+                        }
+                        Ok(place)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                tx.read_rows(
+                    &places
+                        .iter()
+                        .map(|p| admission_field(&p.admission))
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+                .await?;
+                let mut rows = Vec::with_capacity(places.len());
+                for place in places {
+                    let row: GatewaySessionAdmissionSnapshot =
+                        required(tx.row(&admission_field(&place.admission))?)?;
+                    if row.request().key() != &place.admission
+                        || row.placement() != Some(&place.authority)
+                    {
+                        return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+                    }
+                    rows.push(row);
+                }
+                return GatewaySessionAdmissionPage::new(rows, next, complete, directory.len());
+            }
             let after = cursor
                 .after
                 .as_ref()

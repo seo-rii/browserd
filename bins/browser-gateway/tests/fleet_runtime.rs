@@ -496,6 +496,17 @@ fn durable_least_loaded_placement_survives_gateway_restart_and_never_uses_single
     drop(api);
     let runtime = f.runtime();
     let api = f.router(runtime.clone());
+    let ApiResponse::Sessions(listed) = api
+        .execute(&f.principal, ApiRequest::ListSessions(Default::default()))
+        .unwrap()
+    else {
+        panic!("missing fleet listing");
+    };
+    assert_eq!(
+        listed.data().items(),
+        std::slice::from_ref(result.session().unwrap())
+    );
+    assert_eq!(f.peers[1].reads.load(Ordering::SeqCst), 0);
     let response = api
         .execute(&f.principal, ApiRequest::GetSession(session.clone()))
         .unwrap();

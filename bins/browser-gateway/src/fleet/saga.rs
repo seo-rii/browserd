@@ -700,8 +700,58 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         Ok(true)
     }
 
-    fn publish_fleet_session(
+    pub(crate) fn list_fleet_sessions(
         &self,
+        tenant: &TenantId,
+        query: &browserd_api::SessionListQuery,
+    ) -> Result<browserd_api::SessionListPage, ApiError> {
+        let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
+        let cursor = query.cursor_for(tenant)?;
+        let page = self
+            .actions
+            .scan_session_admissions(
+                GatewaySessionAdmissionCursor::directory(
+                    tenant.clone(),
+                    cursor.after().cloned(),
+                    cursor.ceiling().cloned(),
+                ),
+                64,
+            )
+            .map_err(action_coordination_api_error)?;
+        let mut resources = Vec::with_capacity(page.admissions().len());
+        for admission in page.admissions() {
+            let key = admission.request().key();
+            if key.tenant_id() != tenant {
+                return Err(mismatched());
+            }
+            let op = fleet
+                .creates
+                .get(tenant, key.operation_id())
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            if op.request_hash().as_bytes() != admission.request().canonical_request_hash() {
+                return Err(mismatched());
+            }
+            let body = SessionCreateRequest::from_admitted_intent(op.intent())?;
+            let mut resource = Self::fleet_session_resource(admission, &body)?;
+            resource.lifecycle = match admission.state() {
+                GatewaySessionAdmissionState::Active => SessionLifecycle::Ready,
+                GatewaySessionAdmissionState::Closing => SessionLifecycle::Closing,
+                GatewaySessionAdmissionState::Released => SessionLifecycle::Closed,
+                _ => return Err(mismatched()),
+            };
+            resources.push(resource);
+        }
+        browserd_api::SessionListPage::from_bounded_resources(
+            tenant,
+            query,
+            resources,
+            page.next_cursor().directory_ceiling().cloned(),
+            !page.is_complete(),
+        )
+    }
+
+    fn fleet_session_resource(
         admission: &GatewaySessionAdmissionSnapshot,
         body: &SessionCreateRequest,
     ) -> Result<SessionResource, ApiError> {
@@ -732,6 +782,16 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             effective_isolation: public_isolation(proof.effective_isolation),
             metadata,
         };
+        Ok(resource)
+    }
+
+    fn publish_fleet_session(
+        &self,
+        admission: &GatewaySessionAdmissionSnapshot,
+        body: &SessionCreateRequest,
+    ) -> Result<SessionResource, ApiError> {
+        let placement = admission.placement().ok_or_else(unavailable)?;
+        let resource = Self::fleet_session_resource(admission, body)?;
         let directory = placement.entry().fence();
         let fence = WorkerSessionFence {
             tenant_id: admission.request().key().tenant_id().clone(),

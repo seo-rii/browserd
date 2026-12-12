@@ -1470,6 +1470,7 @@ validated!(GatewaySessionAdmissionCursor {
     schema_version:u8,
     after:Option<(TenantId,OperationId)>,
     #[serde(default)] leases:bool,
+    #[serde(default)] directory:Option<(TenantId, Option<SessionId>, Option<SessionId>)>,
 });
 impl Default for GatewaySessionAdmissionCursor {
     fn default() -> Self {
@@ -1477,6 +1478,7 @@ impl Default for GatewaySessionAdmissionCursor {
             schema_version: 1,
             after: None,
             leases: false,
+            directory: None,
         }
     }
 }
@@ -1489,8 +1491,31 @@ impl GatewaySessionAdmissionCursor {
             ..Self::default()
         }
     }
+    #[must_use]
+    pub fn directory(
+        tenant: TenantId,
+        after: Option<SessionId>,
+        ceiling: Option<SessionId>,
+    ) -> Self {
+        Self {
+            directory: Some((tenant, after, ceiling)),
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub fn directory_ceiling(&self) -> Option<&SessionId> {
+        self.directory.as_ref().and_then(|(_, _, end)| end.as_ref())
+    }
     pub fn validate(&self) -> Result<(), Error> {
-        if self.schema_version != 1 {
+        if self.schema_version != 1
+            || self.directory.as_ref().is_some_and(|(_, after, ceiling)| {
+                self.leases
+                    || self.after.is_some()
+                    || after
+                        .as_ref()
+                        .is_some_and(|after| ceiling.as_ref().is_none_or(|end| after > end))
+            })
+        {
             Err(Error::InvalidSessionAdmission)
         } else {
             Ok(())

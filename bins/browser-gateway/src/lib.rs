@@ -2933,7 +2933,9 @@ where
     ) -> Result<ApiResponse, ApiError> {
         match request {
             ApiRequest::ListSessions(query) => {
-                let page = if self.durable_sessions && self.fleet.is_none() {
+                let page = if self.fleet.is_some() {
+                    self.list_fleet_sessions(principal.tenant_id(), &query)
+                } else if self.durable_sessions {
                     self.list_durable_sessions(principal.tenant_id(), &query)
                 } else {
                     self.catalog.list(principal.tenant_id(), &query)

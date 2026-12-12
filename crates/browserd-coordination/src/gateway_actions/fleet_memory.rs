@@ -47,6 +47,7 @@ pub(super) struct FleetMemoryState {
     workers: BTreeMap<WorkerId, WorkerState>,
     placements: BTreeMap<(TenantId, SessionId), GatewaySessionAdmissionKey>,
     leases: BTreeSet<GatewaySessionAdmissionKey>,
+    directory: BTreeMap<TenantId, BTreeMap<SessionId, GatewaySessionAdmissionKey>>,
     expiry: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     counters: Counters,
     queue_sequence: u64,
@@ -316,6 +317,12 @@ impl FleetMemoryState {
             self.leases.insert(key.clone());
         } else {
             self.leases.remove(key);
+        }
+        if let Some(place) = &new.placement {
+            self.directory
+                .entry(key.tenant_id.clone())
+                .or_default()
+                .insert(place.entry().key().session_id().clone(), key.clone());
         }
         self.counters = namespace;
         self.records.insert(key.clone(), new);
@@ -952,6 +959,31 @@ impl MemoryGatewayActionStore {
             .lock()
             .map_err(|_| Error::LockUnavailable)?;
         let now = self.fleet_now(&mut state)?;
+        if let Some((tenant, after, ceiling)) = &cursor.directory {
+            let Some(rows) = state.fleet.directory.get(tenant) else {
+                return GatewaySessionAdmissionPage::new(Vec::new(), cursor, true, 0);
+            };
+            let ceiling = ceiling.as_ref().or_else(|| rows.keys().next_back());
+            let mut keys: Vec<_> = rows
+                .range((
+                    after.as_ref().map_or(Unbounded, Excluded),
+                    ceiling.map_or(Unbounded, std::ops::Bound::Included),
+                ))
+                .take(limit + 1)
+                .collect();
+            let complete = keys.len() <= limit;
+            keys.truncate(limit);
+            let next = GatewaySessionAdmissionCursor::directory(
+                tenant.clone(),
+                keys.last().map(|(session, _)| (*session).clone()),
+                ceiling.cloned(),
+            );
+            let admissions = keys
+                .iter()
+                .map(|(_, key)| state.fleet.row(key))
+                .collect::<Result<Vec<_>, _>>()?;
+            return GatewaySessionAdmissionPage::new(admissions, next, complete, keys.len());
+        }
         let start = cursor
             .after
             .clone()

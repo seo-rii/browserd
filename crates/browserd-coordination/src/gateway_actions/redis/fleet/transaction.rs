@@ -219,6 +219,62 @@ local result={'ok'};for _,row in ipairs(rows) do result[#result+1]=row end;retur
         }
         Ok(result.into_iter().skip(1).collect())
     }
+    pub async fn directory_members(
+        &self,
+        tenant: &TenantId,
+        after: Option<&SessionId>,
+        ceiling: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<(Vec<SessionId>, Option<SessionId>), GatewayActionCoordinationError> {
+        let lower = after.map_or_else(|| "-".to_owned(), |value| format!("({value}"));
+        let upper = ceiling.map_or_else(String::new, ToString::to_string);
+        let result = self
+            .run(
+                r#"
+local kind=redis.call('TYPE',KEYS[3])['ok']
+if kind~='none' and (kind~='zset' or redis.call('PTTL',KEYS[3])~=-1) then return {'invalid'} end
+local ceiling=ARGV[4]
+if ceiling=='' then ceiling=redis.call('ZREVRANGE',KEYS[3],0,0)[1] or '' end
+local result={'ok',ceiling}
+if ceiling~='' then
+ local rows=redis.call('ZRANGEBYLEX',KEYS[3],ARGV[3],'['..ceiling,'LIMIT',0,ARGV[5])
+ for _,row in ipairs(rows) do
+  if redis.call('ZSCORE',KEYS[3],row)~='0' then return {'invalid'} end
+  result[#result+1]=row
+ end
+end
+return result
+"#,
+                vec![lower, upper, limit.to_string()],
+                false,
+                Some(self.store.fleet_index(&format!("sessions:{tenant}"))),
+            )
+            .await?;
+        if result.first().map(String::as_str) != Some("ok")
+            || result.len() < 2
+            || result.len() > limit + 2
+        {
+            return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+        }
+        let parse = |value: &String| {
+            value
+                .parse::<SessionId>()
+                .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)
+        };
+        let end = result
+            .get(1)
+            .filter(|value| !value.is_empty())
+            .map(parse)
+            .transpose()?;
+        Ok((
+            result[2..]
+                .iter()
+                .map(parse)
+                .collect::<Result<Vec<_>, _>>()?,
+            end,
+        ))
+    }
+
     pub fn authority(
         &mut self,
         authority: &GatewaySessionPlacementAuthority,
