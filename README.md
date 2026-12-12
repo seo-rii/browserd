@@ -553,10 +553,28 @@ runtime assets outside the prohibited home paths, plus an approved seccomp input
 
 ## Initial release scope and packaging
 
-The initial distribution runs on one Linux host with one worker and
-`dedicated_process` sessions. Fleet scheduling and multi-worker routing remain
-future work; the broader architecture in SPEC does not imply those capabilities
-are present in this release.
+The packaged deployment targets one Linux host with one worker and
+`dedicated_process` sessions. Use the following limits when interpreting a
+release manifest.
+
+| Mode | Implementation and deployment | Evidence needed |
+| --- | --- | --- |
+| Dedicated Kitesurf | Default engine on the single host | Bundle-specific smoke fixture |
+| Dedicated Chromium | Available for explicit engine selection | Pinned artifact, kernel and soak reports |
+| Shared Chromium contexts | Opt-in experimental pool | Local fixtures only |
+| Multiple workers | Opt-in fleet inventory, routing and leases | Requires separate deployment qualification |
+| Multiple gateways | Requires affinity for ephemeral grants | Test routing, failover and fresh issuance in the target topology |
+
+### Gateway affinity and replacement
+
+Route download-token issuance and consumption to the same gateway process.
+Keep viewer-ticket issuance, cookie exchange and WebSocket upgrade on that
+process too. Use a routing cookie or an equivalent load-balancer rule established
+before issuance. A matching worker, shared Redis and shared PostgreSQL do not
+transfer a one-time grant. When a gateway restarts or loses affinity, obtain a
+fresh grant through the authenticated issuance route. A failed attempt on a
+different gateway leaves the original grant usable at its issuer until expiry
+or consumption. Never replay a consumed grant.
 
 `scripts/package_release.py` produces a deterministic gzip/tar archive containing
 the service binaries and offline action migration tool, built TypeScript SDK, Python wheel, viewer assets, deployment

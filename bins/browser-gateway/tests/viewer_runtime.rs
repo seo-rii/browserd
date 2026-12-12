@@ -477,3 +477,43 @@ fn runtime_issues_one_time_viewer_ticket_only_for_current_tenant_and_incarnation
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn viewer_ticket_is_single_use_and_local_to_the_issuer() {
+    let new_gateway =
+        || GatewayViewer::new(Duration::from_secs(30), ["https://viewer.test"], 8).expect("viewer");
+    let issuer = new_gateway();
+    let session = SessionId::new();
+    let ticket = issuer
+        .issue(
+            TenantId::new(),
+            session.clone(),
+            PlacementFence {
+                worker_epoch: 3,
+                placement_version: 4,
+                session_incarnation: 5,
+            },
+            ViewerScopes::new(true, true, false),
+            Duration::from_secs(30),
+        )
+        .expect("issue");
+    let secret = issuer.present_viewer_ticket(&ticket).expect("presentation");
+    assert!(
+        new_gateway()
+            .consume_ticket(&session, "https://viewer.test", &secret)
+            .await
+            .is_err()
+    );
+    assert!(
+        issuer
+            .consume_ticket(&session, "https://viewer.test", &secret)
+            .await
+            .is_ok()
+    );
+    assert!(
+        issuer
+            .consume_ticket(&session, "https://viewer.test", &secret)
+            .await
+            .is_err()
+    );
+}
