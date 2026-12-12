@@ -46,6 +46,10 @@ pub(super) struct FleetMemoryState {
     queue_tenants: BTreeSet<TenantId>,
     workers: BTreeMap<WorkerId, WorkerState>,
     placements: BTreeMap<(TenantId, SessionId), GatewaySessionAdmissionKey>,
+    leases: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
+    cleanup: BTreeSet<GatewaySessionAdmissionKey>,
+    retired: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
+    directory: BTreeMap<TenantId, BTreeMap<SessionId, GatewaySessionAdmissionKey>>,
     expiry: BTreeSet<(u64, GatewaySessionAdmissionKey)>,
     counters: Counters,
     queue_sequence: u64,
@@ -308,6 +312,31 @@ impl FleetMemoryState {
         } else {
             self.queue_tenants.insert(key.tenant_id.clone());
         }
+        if let Some(place) = old.and_then(|old| old.placement()) {
+            self.leases
+                .remove(&(place.expires_at_millis(), key.clone()));
+        }
+        if matches!(
+            new.state,
+            GatewaySessionAdmissionState::Active | GatewaySessionAdmissionState::Closing
+        ) && let Some(place) = new.placement()
+        {
+            self.leases.insert((place.expires_at_millis(), key.clone()));
+        }
+        if !new.pending_cleanup().is_empty() || new.pending_create_projection() {
+            self.cleanup.insert(key.clone());
+        } else {
+            self.cleanup.remove(key);
+        }
+        if let Some(at) = new.reclaimable_since() {
+            self.retired.insert((at, key.clone()));
+        }
+        if let Some(place) = &new.placement {
+            self.directory
+                .entry(key.tenant_id.clone())
+                .or_default()
+                .insert(place.entry().key().session_id().clone(), key.clone());
+        }
         self.counters = namespace;
         self.records.insert(key.clone(), new);
         Ok(())
@@ -325,6 +354,51 @@ impl FleetMemoryState {
         }
         Ok(row.clone())
     }
+    fn reclaim_retired(&mut self, now: u64, retention: Duration) -> Result<(), Error> {
+        let retention =
+            u64::try_from(retention.as_millis()).map_err(|_| Error::RetentionTimestampOverflow)?;
+        for _ in 0..16 {
+            let Some((at, key)) = self.retired.first().cloned() else {
+                break;
+            };
+            if at.saturating_add(retention) > now {
+                break;
+            }
+            let row = self.row(&key)?;
+            if row.reclaimable_since() != Some(at) {
+                return Err(Error::CorruptState);
+            }
+            let tenant = self
+                .tenants
+                .get_mut(&key.tenant_id)
+                .ok_or(Error::CorruptState)?;
+            let local = tenant
+                .counters
+                .records
+                .checked_sub(1)
+                .ok_or(Error::CorruptState)?;
+            let global = self
+                .counters
+                .records
+                .checked_sub(1)
+                .ok_or(Error::CorruptState)?;
+            tenant.counters.records = local;
+            self.counters.records = global;
+            self.retired.remove(&(at, key.clone()));
+            if let Some(place) = row.placement() {
+                let session = place.entry().key().session_id();
+                if let Some(directory) = self.directory.get_mut(&key.tenant_id) {
+                    directory.remove(session);
+                }
+                self.placements
+                    .remove(&(key.tenant_id.clone(), session.clone()));
+            }
+            // Keep operation_owners as a compact guard against resurrection.
+            self.records.remove(&key);
+        }
+        Ok(())
+    }
+
     fn expire_one(
         &mut self,
         config: &GatewayFleetAdmissionConfig,
@@ -411,6 +485,7 @@ impl MemoryGatewayActionStore {
             .lock()
             .map_err(|_| Error::LockUnavailable)?;
         let now = self.fleet_now(&mut state)?;
+        state.fleet.reclaim_retired(now, self.config.retention())?;
         if let Some(old) = state.fleet.records.get(&request.key) {
             if old.request != request {
                 return Err(Error::AdmissionConflict);
@@ -421,9 +496,11 @@ impl MemoryGatewayActionStore {
             .fleet
             .operation_owners
             .contains_key(&request.key.operation_id)
-            || millis(request.admission_deadline)? <= now
         {
             return Err(Error::AdmissionConflict);
+        }
+        if millis(request.admission_deadline)? <= now {
+            return Err(Error::AdmissionDeadlineElapsed);
         }
         let sequence = state
             .fleet
@@ -925,6 +1002,20 @@ impl MemoryGatewayActionStore {
         state.fleet.replace(config, Some(&old), new.clone())?;
         Ok(new)
     }
+    pub(super) fn memory_ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), Error> {
+        let config = self.fleet_config()?;
+        let mut state = self
+            .database
+            .gateway_actions
+            .lock()
+            .map_err(|_| Error::LockUnavailable)?;
+        let old = state.fleet.row(reservation.key())?;
+        let new = old.ack_cleanup(reservation)?;
+        state.fleet.replace(config, Some(&old), new)
+    }
     pub(super) fn memory_scan_session_admissions(
         &self,
         cursor: GatewaySessionAdmissionCursor,
@@ -941,17 +1032,80 @@ impl MemoryGatewayActionStore {
             .lock()
             .map_err(|_| Error::LockUnavailable)?;
         let now = self.fleet_now(&mut state)?;
+        if cursor.cleanup {
+            state.fleet.reclaim_retired(now, self.config.retention())?;
+        }
+        if let Some((tenant, after, ceiling)) = &cursor.directory {
+            let Some(rows) = state.fleet.directory.get(tenant) else {
+                return GatewaySessionAdmissionPage::new(Vec::new(), cursor, true, 0);
+            };
+            let ceiling = ceiling.as_ref().or_else(|| rows.keys().next_back());
+            let mut keys: Vec<_> = rows
+                .range((
+                    after.as_ref().map_or(Unbounded, Excluded),
+                    ceiling.map_or(Unbounded, std::ops::Bound::Included),
+                ))
+                .take(limit + 1)
+                .collect();
+            let complete = keys.len() <= limit;
+            keys.truncate(limit);
+            let next = GatewaySessionAdmissionCursor::directory(
+                tenant.clone(),
+                keys.last().map(|(session, _)| (*session).clone()),
+                ceiling.cloned(),
+            );
+            let admissions = keys
+                .iter()
+                .map(|(_, key)| state.fleet.row(key))
+                .collect::<Result<Vec<_>, _>>()?;
+            return GatewaySessionAdmissionPage::new(admissions, next, complete, keys.len());
+        }
         let start = cursor
             .after
+            .clone()
             .map(|(tenant, operation)| GatewaySessionAdmissionKey::new(tenant, operation));
         let bound = start.as_ref().map_or(Unbounded, Excluded);
-        let keys: Vec<_> = state
-            .fleet
-            .records
-            .range((bound, Unbounded))
-            .take(limit)
-            .map(|(key, _)| key.clone())
-            .collect();
+        let mut window = None;
+        let mut keys: Vec<_> = if cursor.cleanup {
+            state
+                .fleet
+                .cleanup
+                .range((bound, Unbounded))
+                .take(limit + 1)
+                .cloned()
+                .collect()
+        } else if cursor.leases {
+            let entries = &state.fleet.leases;
+            // Freeze the top of the page walk so renewals cannot keep moving it forward.
+            let end = cursor
+                .lease_window
+                .map(|(_, end)| end)
+                .or_else(|| entries.last().map(|(at, _)| *at))
+                .unwrap_or_default();
+            let lower = cursor
+                .lease_window
+                .zip(start.clone())
+                .map(|((at, _), key)| (at, key));
+            let keys: Vec<_> = entries
+                .range((lower.as_ref().map_or(Unbounded, Excluded), Unbounded))
+                .take_while(|(at, _)| *at <= end)
+                .take(limit + 1)
+                .collect();
+            if keys.len() > limit {
+                window = Some((keys[limit - 1].0, end));
+            }
+            keys.into_iter().map(|(_, key)| key.clone()).collect()
+        } else {
+            state
+                .fleet
+                .records
+                .range((bound, Unbounded))
+                .take(limit + 1)
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        let complete = keys.len() <= limit;
+        keys.truncate(limit);
         let mut admissions = Vec::new();
         for key in &keys {
             state.fleet.expire_one(config, key, now)?;
@@ -965,16 +1119,12 @@ impl MemoryGatewayActionStore {
                     | GatewaySessionAdmissionState::Closing
                     | GatewaySessionAdmissionState::Expired
             ) || row.pending_create_projection
+                || (cursor.cleanup && !row.pending_cleanup().is_empty())
             {
                 admissions.push(row);
             }
         }
-        let complete = keys.len() < limit;
-        let next = if complete {
-            GatewaySessionAdmissionCursor::default()
-        } else {
-            GatewaySessionAdmissionCursor::after(keys.last().ok_or(Error::CorruptState)?)
-        };
+        let next = cursor.advance(if complete { None } else { keys.last() }, window);
         GatewaySessionAdmissionPage::new(admissions, next, complete, keys.len())
     }
     pub(super) fn memory_ack_session_create_projection(

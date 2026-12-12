@@ -544,6 +544,39 @@ async fn heavy_head_waits_for_credit_without_light_jobs_overtaking_its_fifo() {
 }
 
 #[tokio::test]
+async fn recorded_reservation_expiry_requires_cleanup_ack_before_reclamation() {
+    let f = Fixture::new(2, 1, vec![]);
+    f.observe().await;
+    let reserved = f.reserve(TenantId::new()).await;
+    let recorded = f
+        .store
+        .record_session_reservation(&reserved, f.reservation_proof(&reserved, 1))
+        .await
+        .unwrap();
+    let token = recorded.reservation().unwrap();
+    let key = recorded.request().key();
+    f.clock.set(START + 30_000);
+    let expired = f.store.get_session_admission(key).await.unwrap().unwrap();
+    assert_eq!(expired.state(), GatewaySessionAdmissionState::Expired);
+    assert_eq!(expired.pending_cleanup(), std::slice::from_ref(token));
+    f.clock.set(START + 30_000 + 86_401_000);
+    let pending = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .unwrap();
+    assert_eq!(pending.admissions(), std::slice::from_ref(&expired));
+    f.store.ack_session_cleanup(token).await.unwrap();
+    let settled = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .unwrap();
+    assert_eq!(settled.examined(), 0);
+    assert!(f.store.get_session_admission(key).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn reserved_expires_once_but_armed_unknown_holds_quota_until_positive_cleanup() {
     let f = Fixture::new(4, 1, vec![]);
     f.observe().await;
@@ -558,6 +591,7 @@ async fn reserved_expires_once_but_armed_unknown_holds_quota_until_positive_clea
         .unwrap();
     assert_eq!(expired.state(), GatewaySessionAdmissionState::Expired);
     assert_eq!(expired.reservation(), first.reservation());
+    assert!(expired.pending_cleanup().is_empty());
     assert_eq!(
         f.store
             .get_session_admission(first.request().key())
@@ -1693,4 +1727,201 @@ fn actor_mutation_timeout_and_client_disconnect_do_not_drop_an_admitted_job() {
     let observed = restarted.get_session_admission(&key).unwrap().unwrap();
     assert_eq!(observed.state(), GatewaySessionAdmissionState::Queued);
     assert_eq!(observed.revision(), 1);
+}
+
+#[tokio::test]
+async fn elapsed_admission_deadline_distinguishes_absent_and_retained_operations() {
+    let f = Fixture::new(2, 1, vec![]);
+    f.observe().await;
+    let reserved = f.reserve(TenantId::new()).await;
+    let armed = f.arm(&reserved).await;
+    let absent = f.request(TenantId::new());
+    f.clock.set(START + 300_001);
+    assert_eq!(
+        f.store.enqueue_session_admission(absent).await.unwrap_err(),
+        GatewayActionCoordinationError::AdmissionDeadlineElapsed
+    );
+    assert_eq!(
+        f.store
+            .enqueue_session_admission(armed.request().clone())
+            .await
+            .unwrap(),
+        armed
+    );
+}
+
+#[tokio::test]
+async fn lease_scan_ignores_queued_history_and_ends_on_an_exact_page() {
+    let f = Fixture::new(8, 8, vec![]);
+    f.observe().await;
+    let (active, _) = f.active(TenantId::new()).await;
+    let queued_tenant = TenantId::new();
+    for _ in 0..160 {
+        f.store
+            .enqueue_session_admission(f.request(queued_tenant.clone()))
+            .await
+            .unwrap();
+    }
+    let page = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::leases(), 1)
+        .await
+        .unwrap();
+    assert!(page.is_complete());
+    assert_eq!(page.examined(), 1);
+    assert_eq!(page.admissions(), &[active]);
+    assert_eq!(page.next_cursor(), &GatewaySessionAdmissionCursor::leases());
+}
+
+#[tokio::test]
+async fn released_cleanup_obligation_survives_restart_until_exact_ack() {
+    let f = Fixture::new(8, 8, vec![]);
+    f.observe().await;
+    let (active, authority) = f.active(TenantId::new()).await;
+    let projected = f
+        .store
+        .ack_session_create_projection(&active)
+        .await
+        .unwrap();
+    let reservation = projected.reservation().unwrap().clone();
+    f.store
+        .release_session_reservation(
+            &projected,
+            GatewaySessionCleanupProof::ContextDisposed {
+                reservation: reservation.clone(),
+                entry: authority.entry().clone(),
+                capacity_revision: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let store = MemoryGatewayActionStore::attach(f.database.clone(), StoreConfig::default())
+        .with_fleet_admission_clock(f.clock.clone())
+        .with_fleet_admission_config(f.config.clone())
+        .unwrap();
+    let page = store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.admissions()[0].pending_cleanup(),
+        std::slice::from_ref(&reservation)
+    );
+    store.ack_session_cleanup(&reservation).await.unwrap();
+    store.ack_session_cleanup(&reservation).await.unwrap();
+    assert_eq!(
+        store
+            .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+            .await
+            .unwrap()
+            .examined(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn retired_capacity_returns_only_after_retention_without_resurrecting_keys() {
+    let f = Fixture::new(2, 2, vec![]);
+    let tenant = TenantId::new();
+    let mut raw = serde_json::to_value(&f.config).unwrap();
+    raw["limits"]["namespace_records"] = 2.into();
+    raw["limits"]["namespace_queued"] = 2.into();
+    raw["default_tenant_policy"]["retained_operations"] = 2.into();
+    raw["default_tenant_policy"]["queued_operations"] = 2.into();
+    let config: GatewayFleetAdmissionConfig = serde_json::from_value(raw).unwrap();
+    let store = MemoryGatewayActionStore::default()
+        .with_fleet_admission_clock(f.clock.clone())
+        .with_fleet_admission_config(config)
+        .unwrap();
+    let old = f.request(tenant.clone());
+    store.enqueue_session_admission(old.clone()).await.unwrap();
+    store
+        .enqueue_session_admission(f.request(tenant.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .enqueue_session_admission(f.request(tenant.clone()))
+            .await
+            .unwrap_err(),
+        GatewayActionCoordinationError::AdmissionCapacity
+    );
+    f.clock.set(START + 300_001);
+    let expired = store
+        .scan_session_admissions(Default::default(), 2)
+        .await
+        .unwrap();
+    assert!(
+        expired
+            .admissions()
+            .iter()
+            .all(|row| row.state() == GatewaySessionAdmissionState::Expired)
+    );
+    f.clock.set(START + 300_002 + 86_400_000);
+    store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 2)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_session_admission(old.key())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.enqueue_session_admission(old).await.unwrap_err(),
+        GatewayActionCoordinationError::AdmissionConflict
+    );
+    let now = f.clock.current();
+    let fresh = GatewaySessionAdmissionRequest::new(
+        GatewaySessionAdmissionKey::new(tenant, OperationId::new()),
+        PrincipalId::new(),
+        [7; 32],
+        [1; 32],
+        [2; 32],
+        GatewaySessionIsolation::SharedContext,
+        units(1),
+        now,
+        now + chrono::Duration::seconds(30),
+    )
+    .unwrap();
+    store.enqueue_session_admission(fresh).await.unwrap();
+}
+
+#[tokio::test]
+async fn lease_cursor_prioritizes_earliest_expiry_across_pages() {
+    let f = Fixture::new(8, 8, vec![]);
+    f.observe().await;
+    let (first, _) = f.active(TenantId::new()).await;
+    f.clock.set(START + 1_000);
+    let reserved = f.reserve(TenantId::new()).await;
+    let recorded = f
+        .store
+        .record_session_reservation(&reserved, f.reservation_proof(&reserved, 2))
+        .await
+        .unwrap();
+    let armed = f
+        .store
+        .arm_session_create(&recorded, &DispatchLeaseToken::new(), TTL)
+        .await
+        .unwrap();
+    f.store
+        .commit_session_placement(&armed, f.ready_proof(&armed))
+        .await
+        .unwrap();
+    let page = f
+        .store
+        .scan_session_admissions(GatewaySessionAdmissionCursor::leases(), 1)
+        .await
+        .unwrap();
+    assert!(!page.is_complete());
+    assert_eq!(page.admissions(), &[first]);
+    let next = f
+        .store
+        .scan_session_admissions(page.next_cursor().clone(), 1)
+        .await
+        .unwrap();
+    assert!(next.is_complete());
+    assert_eq!(next.admissions()[0].request().key(), armed.request().key());
 }

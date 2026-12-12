@@ -87,6 +87,10 @@ pub(super) enum FleetCommand {
         response:
             SyncSender<Result<GatewaySessionAdmissionSnapshot, GatewayActionCoordinationError>>,
     },
+    AckSessionCleanup {
+        reservation: Box<GatewaySessionReservation>,
+        response: SyncSender<Result<(), GatewayActionCoordinationError>>,
+    },
     ScanSessionAdmissions {
         cursor: GatewaySessionAdmissionCursor,
         limit: usize,
@@ -201,6 +205,12 @@ impl FleetCommand {
                 response,
             } => {
                 let _ = response.send(store.release_session_reservation(&expected, *proof).await);
+            }
+            Self::AckSessionCleanup {
+                reservation,
+                response,
+            } => {
+                let _ = response.send(store.ack_session_cleanup(&reservation).await);
             }
             Self::ScanSessionAdmissions {
                 cursor,
@@ -446,6 +456,20 @@ impl GatewayActionBlockingClient {
                 Command::Fleet(Box::new(FleetCommand::ReleaseSessionReservation {
                     expected: Box::new(expected.clone()),
                     proof: Box::new(proof),
+                    response,
+                }))
+            },
+            ResponsePolicy::Mutation,
+        )
+    }
+    pub fn ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        self.submit(
+            |response| {
+                Command::Fleet(Box::new(FleetCommand::AckSessionCleanup {
+                    reservation: Box::new(reservation.clone()),
                     response,
                 }))
             },

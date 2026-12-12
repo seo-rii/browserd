@@ -905,6 +905,25 @@ impl SessionMutation {
 }
 
 impl RedisGatewayActionStore {
+    /// Read the durable format marker without running a delivery or maintenance pass.
+    pub async fn probe_coordination(&self) -> Result<(), GatewayActionCoordinationError> {
+        let marker = self.recovery_format_key();
+        let state: Option<String> = self
+            .execute(move |mut connection| async move {
+                redis::cmd("HGET")
+                    .arg(marker)
+                    .arg("state")
+                    .query_async(&mut connection)
+                    .await
+            })
+            .await?;
+        if state.as_deref() == Some("ready") {
+            Ok(())
+        } else {
+            Err(GatewayActionCoordinationError::InvalidRedisResponse)
+        }
+    }
+
     pub async fn connect(
         config: RedisGatewayActionConfig,
     ) -> Result<Self, GatewayActionCoordinationError> {
@@ -2170,6 +2189,12 @@ return {'ok'}
         proof: GatewaySessionCleanupProof,
     ) -> Result<GatewaySessionAdmissionSnapshot, GatewayActionCoordinationError> {
         self.fleet_release(expected, proof).await
+    }
+    async fn ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        self.fleet_ack_cleanup(reservation).await
     }
     async fn scan_session_admissions(
         &self,

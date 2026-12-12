@@ -196,6 +196,7 @@ struct ActionWorker {
     mode: EnqueueMode,
     enqueue_count: AtomicUsize,
     request_count: AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
     enqueued: Mutex<Vec<EnqueuedAction>>,
     pending_entered: mpsc::Sender<()>,
     pending_gate: Arc<ReleaseGate>,
@@ -228,6 +229,37 @@ impl GatewayWorkerClient for ActionWorker {
 
     fn request(&self, request: WorkerRpcRequest) -> Result<WorkerRpcResponse, WorkerRpcError> {
         self.request_count.fetch_add(1, Ordering::AcqRel);
+        if let WorkerRpcRequest::InspectSession {
+            expected_worker_id,
+            fence,
+        } = request
+        {
+            if !self.closed.load(Ordering::Acquire) {
+                return Err(WorkerRpcError::InvalidRequest);
+            }
+            return Ok(WorkerRpcResponse::SessionOwnership(
+                browserd_worker::WorkerSessionOwnershipReceipt {
+                    worker_id: expected_worker_id,
+                    session: browserd_worker::WorkerSessionReceipt {
+                        backend: browserd_core::SessionBackend::Chromium,
+                        fence,
+                        primary_page_id: self.page_id.clone(),
+                        lifecycle: browserd_worker::WorkerSessionLifecycle::Closed,
+                    },
+                },
+            ));
+        }
+        if let WorkerRpcRequest::CloseSession { fence, .. } = request {
+            self.closed.store(true, Ordering::Release);
+            return Ok(WorkerRpcResponse::SessionClosed(
+                browserd_worker::WorkerSessionReceipt {
+                    backend: browserd_core::SessionBackend::Chromium,
+                    fence,
+                    primary_page_id: self.page_id.clone(),
+                    lifecycle: browserd_worker::WorkerSessionLifecycle::Closed,
+                },
+            ));
+        }
         let WorkerRpcRequest::ResolveAction {
             fence,
             action_id,
@@ -355,6 +387,7 @@ impl Fixture {
             mode,
             enqueue_count: AtomicUsize::new(0),
             request_count: AtomicUsize::new(0),
+            closed: Default::default(),
             enqueued: Mutex::new(Vec::new()),
             pending_entered: pending_entered_sender,
             pending_gate: Arc::new(ReleaseGate::default()),
@@ -474,6 +507,7 @@ fn authenticated_principal(tenant_id: TenantId) -> Result<AuthenticatedPrincipal
         BTreeSet::from([
             "session:create".to_owned(),
             "session:read".to_owned(),
+            "session:close".to_owned(),
             "browser:act".to_owned(),
         ]),
         "durable-action-runtime",
@@ -743,6 +777,42 @@ fn unknown_mutation_blocks_new_mutation_without_another_enqueue() -> Result<(), 
     assert_eq!(error.code(), ErrorCode::ReconciliationRequired);
     assert_eq!(fixture.worker.enqueue_count.load(Ordering::Acquire), 1);
     assert_eq!(fixture.worker.request_count.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[test]
+fn closed_session_resolution_is_audit_only_and_idempotent() -> Result<(), Box<dyn Error>> {
+    let f = Fixture::new(EnqueueMode::Timeout)?;
+    let unknown = submit_after_releasing_pending(&f, f.mutating_command(Uuid::new_v4()))?;
+    f.router.execute(
+        &f.principal,
+        ApiRequest::DeleteSession(f.session_id.clone()),
+    )?;
+    let calls = f.worker.request_count.load(Ordering::Acquire);
+    let resolve = |basis: &str| {
+        f.router.execute(
+            &f.principal,
+            ApiRequest::ResolveAction(ActionResolveRequest {
+                session_id: f.session_id.clone(),
+                action_id: unknown.action_id().clone(),
+                body: ActionResolveBody {
+                    resolution: ResolutionRequestKind::ConfirmedNotExecuted,
+                    basis: basis.to_owned(),
+                    note: None,
+                },
+            }),
+        )
+    };
+    let first = action_snapshot(resolve("independent check")?)?;
+    assert!(first.resolution().is_some());
+    assert_eq!(
+        first.resolution(),
+        action_snapshot(resolve("independent check")?)?.resolution()
+    );
+    assert!(
+        matches!(resolve("conflicting evidence"), Err(error) if error.code() == ErrorCode::ActionResolutionInvalid)
+    );
+    assert_eq!(f.worker.request_count.load(Ordering::Acquire), calls);
     Ok(())
 }
 

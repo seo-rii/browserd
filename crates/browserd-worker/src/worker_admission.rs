@@ -192,6 +192,35 @@ pub struct WorkerReservationToken {
     pub worker_reservation_nonce: LeaseId,
     pub debit_sequence: u64,
 }
+/// Terminal cleanup can outlive the gateway's create intent and its request body.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReservationCleanupIdentity {
+    pub tenant_id: TenantId,
+    pub operation_id: browserd_core::OperationId,
+    pub worker_id: WorkerId,
+    pub worker_epoch: u64,
+    pub boot_nonce: LeaseId,
+    pub reservation_id: LeaseId,
+    pub worker_reservation_nonce: LeaseId,
+    pub debit_sequence: u64,
+}
+
+impl From<&WorkerReservationToken> for WorkerReservationCleanupIdentity {
+    fn from(token: &WorkerReservationToken) -> Self {
+        Self {
+            tenant_id: token.request.request.tenant_id.clone(),
+            operation_id: token.request.request.operation_id.clone(),
+            worker_id: token.worker_id.clone(),
+            worker_epoch: token.request.request.expected_worker_epoch,
+            boot_nonce: token.request.expected_worker_boot_nonce.clone(),
+            reservation_id: token.request.reservation_id.clone(),
+            worker_reservation_nonce: token.worker_reservation_nonce.clone(),
+            debit_sequence: token.debit_sequence,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerReservationPhase {
@@ -786,6 +815,39 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
         // An error after arming is uncertainty: keep the exact debit and inspect only.
         self.reservation_receipt_locked(&mut worker, token, ready)
     }
+    pub fn ack_session_cleanup(
+        &self,
+        peer: &AuthenticatedPeer,
+        identity: WorkerReservationCleanupIdentity,
+    ) -> Result<WorkerReservationCleanupIdentity, WorkerError> {
+        self.authorize(peer)?;
+        let mut worker = self.lock_worker()?;
+        if identity.worker_id != self.config.worker_id
+            || identity.worker_epoch != self.config.worker_epoch
+            || identity.boot_nonce != worker.admission.boot_nonce
+            || identity.debit_sequence == 0
+        {
+            return Err(WorkerError::InvalidConfiguration);
+        }
+        self.refresh_admissions(&mut worker, Instant::now())?;
+        if let Some(record) = worker.admission.records.get_mut(&identity.reservation_id) {
+            if WorkerReservationCleanupIdentity::from(&record.token) != identity
+                || !matches!(
+                    record.phase,
+                    WorkerReservationPhase::Cancelled
+                        | WorkerReservationPhase::Expired
+                        | WorkerReservationPhase::Released
+                )
+            {
+                return Err(WorkerError::InvalidConfiguration);
+            }
+            record.cleanup_acknowledged = true;
+        }
+        // On the exact boot, absence is also final: the previous ACK and the retention
+        // floor may both have elapsed before a gateway could retry its lost reply.
+        Ok(identity)
+    }
+
     pub fn ack_session_reservation(
         &self,
         peer: &AuthenticatedPeer,

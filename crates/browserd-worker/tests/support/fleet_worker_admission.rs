@@ -339,6 +339,14 @@ fn commit_transfers_one_slot_and_replay_never_recreates_then_exact_cleanup_relea
     assert_eq!(closed.phase, WorkerReservationPhase::Released);
     assert_eq!(closed.capacity.raw_free.contexts, 1);
     assert_eq!(f.driver.inner.closed.load(Ordering::SeqCst), 1);
+    let identity = browserd_worker::WorkerReservationCleanupIdentity::from(&reserved.token);
+    let mut wrong = identity.clone();
+    wrong.worker_reservation_nonce = LeaseId::new();
+    assert!(f.worker.ack_session_cleanup(&f.peer, wrong).is_err());
+    assert_eq!(
+        checked(f.worker.ack_session_cleanup(&f.peer, identity.clone()))?,
+        identity
+    );
     checked(f.worker.ack_session_reservation(&f.peer, &reserved.token))?;
     Ok(())
 }

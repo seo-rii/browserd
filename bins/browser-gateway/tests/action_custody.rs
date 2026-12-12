@@ -355,6 +355,20 @@ impl Fixture {
         session: SessionId,
         incarnation: u64,
     ) -> GatewayActionSnapshot {
+        self.seed_with_budget(
+            unknown,
+            session,
+            incarnation,
+            browserd_actions::ActionResultBudget::Standard,
+        )
+    }
+    fn seed_with_budget(
+        &self,
+        unknown: bool,
+        session: SessionId,
+        incarnation: u64,
+        budget: browserd_actions::ActionResultBudget,
+    ) -> GatewayActionSnapshot {
         let tenant = self.tenant.clone();
         let id = ActionId::new();
         let placement = GatewayActionPlacement::new(
@@ -372,10 +386,15 @@ impl Fixture {
                         id.clone(),
                         id.to_string(),
                         CanonicalRequestHash::new([17; 32]),
-                        ActionKind::Mutating,
+                        if budget == browserd_actions::ActionResultBudget::Snapshot {
+                            ActionKind::ReadOnly
+                        } else {
+                            ActionKind::Mutating
+                        },
                         placement.clone(),
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .with_result_budget(budget),
                     Utc::now(),
                 )
                 .await
@@ -479,6 +498,43 @@ impl Fixture {
     }
     fn recover(&self) {
         assert_eq!(self.gateway(3).reconcile_pending_actions(7).unwrap(), 1);
+    }
+}
+
+#[test]
+fn recovery_uses_the_admitted_snapshot_budget_with_and_without_custody() {
+    let max = browserd_actions::MAX_SNAPSHOT_RESULT_CONTENT_BYTES;
+    for with_custody in [true, false] {
+        for size in [65_537, max, max + 1] {
+            let fixture = Fixture::new();
+            let action = fixture.seed_with_budget(
+                false,
+                SessionId::new(),
+                5,
+                browserd_actions::ActionResultBudget::Snapshot,
+            );
+            let body = serde_json::to_vec(&"a".repeat(size - 2)).unwrap();
+            let detail = TerminalDetail::Succeeded(ResultDigest::new(Sha256::digest(&body).into()));
+            {
+                let mut receipts = fixture.worker.receipts.lock().unwrap();
+                let receipt = receipts.get_mut(action.action_id()).unwrap();
+                receipt.result = Some(body.clone());
+                receipt.terminal_detail = Some(detail);
+                receipt.custody =
+                    with_custody.then(|| Box::new(fixture.custody(&action, detail, None)));
+            }
+            let recovered = fixture.gateway(3).reconcile_pending_actions(7).unwrap();
+            assert_eq!(recovered, usize::from(size <= max));
+            let stored = fixture.stored(&action);
+            assert_eq!(
+                stored.result_content(),
+                (size <= max).then_some(body.as_slice())
+            );
+            assert_eq!(
+                fixture.pending().entries().len(),
+                usize::from(size <= max && with_custody)
+            );
+        }
     }
 }
 

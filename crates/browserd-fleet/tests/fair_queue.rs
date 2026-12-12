@@ -279,3 +279,38 @@ fn stale_claim_cannot_complete_a_later_dequeue_generation() -> Result<(), &'stat
     assert_eq!(queue.enqueue(original, QueueTime::new(1)), Ok(()));
     Ok(())
 }
+
+#[test]
+fn costly_heads_advance_without_spurious_empty_and_expired_tails_leave_capacity()
+-> Result<(), &'static str> {
+    let mut queue = FairQueue::new(1, 2, 3);
+    let first = TenantId::new();
+    let second = TenantId::new();
+    for tenant in [first.clone(), second.clone()] {
+        let cost = if tenant == first {
+            u32::MAX
+        } else {
+            u32::MAX - 1
+        };
+        assert_eq!(
+            queue.enqueue(operation(tenant, cost, 100), QueueTime::new(0)),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        queue.enqueue(operation(first.clone(), 1, 5), QueueTime::new(0)),
+        Ok(())
+    );
+    let winner = queue
+        .dequeue(QueueTime::new(5))
+        .ok_or("a costly head must be eligible")?;
+    assert_eq!(winner.tenant_id(), &second);
+    assert_eq!(queue.expired_count(), 1);
+    assert_eq!(
+        queue.enqueue(operation(first.clone(), 1, 99), QueueTime::new(6)),
+        Ok(())
+    );
+    let next = queue.dequeue(QueueTime::new(6)).ok_or("remaining head")?;
+    assert_eq!(next.tenant_id(), &first);
+    Ok(())
+}

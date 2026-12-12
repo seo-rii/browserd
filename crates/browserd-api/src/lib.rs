@@ -2544,6 +2544,20 @@ pub trait RuntimeApiBackend: Send + Sync {
         false
     }
 
+    /// Read an existing worker receipt after the admission deadline. Implementations must
+    /// never allocate a new session here. Missing evidence leaves the outcome uncertain.
+    fn inspect_create_session(
+        &self,
+        _authority: &CreateAuthority,
+        _dispatch: &SessionCreateDispatch,
+        _request: &SessionCreateRequest,
+    ) -> RuntimeCreateResult {
+        RuntimeCreateResult::OutcomeUnknown(ApiError::new(
+            ErrorCode::WorkerUnavailable,
+            "create receipt lookup unavailable",
+        ))
+    }
+
     /// Invoked only after the exact durable create operation positively records success.
     fn create_projection_committed(
         &self,
@@ -2722,6 +2736,27 @@ pub struct DurableApiRouter<B> {
 }
 
 struct DispatchSlotGuard(Arc<AtomicUsize>);
+
+impl DispatchSlotGuard {
+    fn try_acquire(slots: &Arc<AtomicUsize>) -> Option<Self> {
+        slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < 64).then_some(current + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(slots)))
+    }
+}
+
+#[test]
+fn exhausted_dispatch_capacity_does_not_consume_another_slot() {
+    let slots = Arc::new(AtomicUsize::new(63));
+    let last = DispatchSlotGuard::try_acquire(&slots);
+    assert!(last.is_some());
+    assert!(DispatchSlotGuard::try_acquire(&slots).is_none());
+    drop(last);
+    assert_eq!(slots.load(Ordering::Acquire), 63);
+}
 
 impl Drop for DispatchSlotGuard {
     fn drop(&mut self) {
@@ -2925,6 +2960,11 @@ where
                     OperationMutation::transition(CreateOperationState::Reserving)
                 }
                 CreateOperationState::Reserving | CreateOperationState::Creating => {
+                    // A saturated gateway leaves the durable operation immediately available
+                    // for another dispatcher. Keep the local permit through lease recovery.
+                    let Some(_slot) = DispatchSlotGuard::try_acquire(&self.dispatch_slots) else {
+                        return Ok(snapshot);
+                    };
                     let token = DispatchLeaseToken::new();
                     match self.coordination.acquire_dispatch_lease(
                         snapshot.tenant_id(),
@@ -2992,21 +3032,11 @@ where
         snapshot: DurableOperationSnapshot,
         dispatch_token: DispatchLeaseToken,
     ) -> Result<DurableOperationSnapshot, ApiError> {
-        let dispatch_slots = Arc::clone(&self.dispatch_slots);
-        dispatch_slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < 64).then_some(current + 1)
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    ErrorCode::WorkerUnavailable,
-                    "runtime create capacity exhausted",
-                )
-            })?;
-        let _slot = DispatchSlotGuard(dispatch_slots);
-        if !self.runtime.manages_create_admission()
-            && Utc::now() >= snapshot.intent().admission_deadline()
-        {
+        let expired = !self.runtime.manages_create_admission()
+            && Utc::now() >= snapshot.intent().admission_deadline();
+        // Generation one cannot have reached the worker yet. A later owner has no such
+        // proof, even when the original lease lasted longer than the admission window.
+        if expired && snapshot.dispatch_generation() == 1 {
             return self
                 .coordination
                 .compare_and_set(
@@ -3089,7 +3119,13 @@ where
                     "dispatch lease renewer unavailable",
                 )
             })?;
-        let runtime_result = match self.runtime.create_session(&authority, &dispatch, &body) {
+        let result = if expired {
+            self.runtime
+                .inspect_create_session(&authority, &dispatch, &body)
+        } else {
+            self.runtime.create_session(&authority, &dispatch, &body)
+        };
+        let runtime_result = match result {
             RuntimeCreateResult::Succeeded(session)
                 if session.backend != body.backend.unwrap_or_default() =>
             {
@@ -3267,15 +3303,27 @@ where
     }
 
     pub fn reconcile_pending(&self, limit: usize) -> Result<Vec<OperationEnvelope>, ApiError> {
-        self.coordination
+        let pending = self
+            .coordination
             .scan_reconcilable(limit, Utc::now())
-            .map_err(Self::map_coordination_error)?
-            .into_iter()
-            .map(|snapshot| {
-                self.drive_pending(snapshot)
-                    .and_then(|snapshot| self.operation_envelope(snapshot))
-            })
-            .collect()
+            .map_err(Self::map_coordination_error)?;
+        let mut operations = Vec::with_capacity(pending.len());
+        let mut first_failure = None;
+        for snapshot in pending {
+            match self
+                .drive_pending(snapshot)
+                .and_then(|snapshot| self.operation_envelope(snapshot))
+            {
+                Ok(operation) => operations.push(operation),
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+        match first_failure {
+            Some(error) => Err(error),
+            None => Ok(operations),
+        }
     }
 
     pub fn cancel_operation_for_tenant(

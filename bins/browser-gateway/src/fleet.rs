@@ -63,20 +63,41 @@ impl<C> GatewayFleetInventory<C> {
     }
 }
 
+#[derive(Default)]
+struct FleetObservations {
+    cursor: usize,
+    in_flight: std::collections::BTreeSet<WorkerId>,
+    ready: BTreeMap<WorkerId, std::time::Instant>,
+}
+
+struct RecentRenewal {
+    revision: u64,
+    started: std::time::Instant,
+}
+
 pub(super) struct GatewayFleet<C> {
     inventory: GatewayFleetInventory<C>,
     creates: CoordinationBlockingClient,
     cursor: Mutex<GatewaySessionAdmissionCursor>,
-    worker_cursor: Mutex<usize>,
+    cleanup_cursor: Mutex<GatewaySessionAdmissionCursor>,
+    observations: Mutex<FleetObservations>,
+    recent_renewals: Mutex<BTreeMap<(TenantId, SessionId), RecentRenewal>>,
     control_cursor: Mutex<usize>,
     running: AtomicBool,
+    scheduler_rounds: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GatewayFleetPass {
     pub workers_observed: usize,
     pub admissions_examined: usize,
+    pub leases_checked: usize,
     pub leases_renewed: usize,
+    pub leases_coalesced: usize,
+    pub leases_failed: usize,
+    pub leases_expiring: usize,
+    pub closes_attempted: usize,
+    pub closes_failed: usize,
 }
 
 pub(super) struct ServingWorker<C> {
@@ -121,10 +142,13 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         self.fleet = Some(Arc::new(GatewayFleet {
             inventory,
             creates,
-            cursor: Mutex::new(GatewaySessionAdmissionCursor::default()),
-            worker_cursor: Mutex::new(0),
+            cursor: Mutex::new(GatewaySessionAdmissionCursor::leases()),
+            cleanup_cursor: Mutex::new(GatewaySessionAdmissionCursor::cleanup()),
+            observations: Mutex::default(),
+            recent_renewals: Mutex::default(),
             control_cursor: Mutex::new(0),
             running: AtomicBool::new(false),
+            scheduler_rounds: std::sync::atomic::AtomicUsize::new(0),
         }));
         self
     }
@@ -226,7 +250,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let Some(authority) = self.placement_authority(tenant, session)? else {
             return Ok(None);
         };
-        let authority = self.renew_fleet_authority(&authority)?;
+        let (authority, _) = self.renew_fleet_authority(&authority)?;
         if authority.status() != GatewaySessionPlacementStatus::Ready {
             return Err(unavailable());
         }

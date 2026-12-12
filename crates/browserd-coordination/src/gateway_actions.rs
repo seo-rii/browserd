@@ -1321,6 +1321,8 @@ pub enum GatewayActionCoordinationError {
     UnsupportedSessionAdmission,
     #[error("session admission configuration or proof is invalid")]
     InvalidSessionAdmission,
+    #[error("admission deadline elapsed before any session admission was recorded")]
+    AdmissionDeadlineElapsed,
     #[error("session admission capacity is exhausted")]
     AdmissionCapacity,
     #[error("session admission identity or state conflicts")]
@@ -1572,6 +1574,12 @@ pub trait GatewayActionCoordination: Send + Sync {
         _expected: &GatewaySessionAdmissionSnapshot,
         _proof: GatewaySessionCleanupProof,
     ) -> Result<GatewaySessionAdmissionSnapshot, GatewayActionCoordinationError> {
+        Err(GatewayActionCoordinationError::UnsupportedSessionAdmission)
+    }
+    async fn ack_session_cleanup(
+        &self,
+        _reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
         Err(GatewayActionCoordinationError::UnsupportedSessionAdmission)
     }
     async fn scan_session_admissions(
@@ -2931,6 +2939,12 @@ impl GatewayActionCoordination for MemoryGatewayActionStore {
         self.memory_release_session_reservation(expected, proof)
     }
 
+    async fn ack_session_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<(), GatewayActionCoordinationError> {
+        self.memory_ack_session_cleanup(reservation)
+    }
     async fn scan_session_admissions(
         &self,
         cursor: GatewaySessionAdmissionCursor,

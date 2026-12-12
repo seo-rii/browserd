@@ -1438,6 +1438,7 @@ pub enum WorkerRpcRequest {
         expected_worker_epoch: u64,
     },
     CreateSession(WorkerCreateSessionRequest),
+    InspectCreateSession(WorkerCreateSessionRequest),
     CapacityStatus {
         expected_worker_epoch: u64,
     },
@@ -1446,6 +1447,7 @@ pub enum WorkerRpcRequest {
     InspectSessionReservation(crate::WorkerReservationToken),
     CancelSessionReservation(crate::WorkerReservationToken),
     AckSessionReservation(crate::WorkerReservationToken),
+    AckSessionCleanup(crate::WorkerReservationCleanupIdentity),
     RenewReservedSession {
         token: crate::WorkerReservationToken,
         renewal_nonce: LeaseId,
@@ -1661,6 +1663,7 @@ pub enum WorkerRpcResponse {
     SessionCreated(WorkerCreateSessionReceipt),
     Capacity(crate::WorkerCapacityReceipt),
     SessionReservation(Box<crate::WorkerReservationReceipt>),
+    SessionCleanupAcknowledged(crate::WorkerReservationCleanupIdentity),
     ReservedSessionRenewed(Box<crate::WorkerReservedSessionRenewReceipt>),
     Session(WorkerSessionReceipt),
     SessionOwnership(WorkerSessionOwnershipReceipt),
@@ -1905,6 +1908,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
     fn bind_operation(
         &self,
         request: &WorkerCreateSessionRequest,
+        inspect_only: bool,
     ) -> Result<Option<WorkerCreateSessionReceipt>, WorkerRpcFailure> {
         let mut bindings = self.operation_bindings.lock().map_err(|_| {
             WorkerRpcFailure::new(
@@ -1937,6 +1941,12 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                     "create operation binding conflicts with an existing request",
                 ))
             };
+        }
+        if inspect_only {
+            return Err(WorkerRpcFailure::new(
+                WorkerRpcFailureCode::NotFound,
+                "create receipt is not retained",
+            ));
         }
         if bindings.len() >= self.operation_binding_capacity {
             return Err(WorkerRpcFailure::new(
@@ -2222,6 +2232,11 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                 .map(Box::new)
                 .map(WorkerRpcResponse::SessionReservation)
                 .map_err(worker_failure),
+            WorkerRpcRequest::AckSessionCleanup(identity) => self
+                .worker
+                .ack_session_cleanup(&self.peer, identity)
+                .map(WorkerRpcResponse::SessionCleanupAcknowledged)
+                .map_err(worker_failure),
             WorkerRpcRequest::AckSessionReservation(token) => self
                 .worker
                 .ack_session_reservation(&self.peer, &token)
@@ -2245,6 +2260,28 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                 .map(Box::new)
                 .map(WorkerRpcResponse::ReservedSessionRenewed)
                 .map_err(worker_failure),
+            WorkerRpcRequest::InspectCreateSession(request) => {
+                if self.worker.config.admission_policy.is_some() || !request.is_valid() {
+                    return Err(WorkerRpcFailure::new(
+                        WorkerRpcFailureCode::InvalidRequest,
+                        "invalid create receipt lookup",
+                    ));
+                }
+                if request.expected_worker_epoch != self.worker.config.worker_epoch {
+                    return Err(WorkerRpcFailure::new(
+                        WorkerRpcFailureCode::FenceMismatch,
+                        "create lookup does not match this worker epoch",
+                    ));
+                }
+                self.bind_operation(&request, true)?
+                    .map(WorkerRpcResponse::SessionCreated)
+                    .ok_or_else(|| {
+                        WorkerRpcFailure::new(
+                            WorkerRpcFailureCode::NotReady,
+                            "create receipt unavailable",
+                        )
+                    })
+            }
             WorkerRpcRequest::CreateSession(request) => {
                 if self.worker.config.admission_policy.is_some() {
                     return Err(worker_failure(WorkerError::InvalidConfiguration));
@@ -2287,7 +2324,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                         format!("session option is not supported by this worker: {unsupported}"),
                     ));
                 }
-                if let Some(receipt) = self.bind_operation(&request)? {
+                if let Some(receipt) = self.bind_operation(&request, false)? {
                     return Ok(WorkerRpcResponse::SessionCreated(receipt));
                 }
                 let binding_key = (request.tenant_id.clone(), request.idempotency_key.clone());

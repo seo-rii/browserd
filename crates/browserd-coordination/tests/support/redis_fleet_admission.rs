@@ -488,7 +488,8 @@ async fn redis_fleet_only_reserved_expiry_releases_capacity_exposed_unknown_stay
         )
         .await
         .expect("arm");
-    let reserved = reserve(&f, TenantId::new()).await;
+    let unrecorded = reserve(&f, TenantId::new()).await;
+    let reserved = record(&f, &unrecorded, 2).await;
     let expires = reserved
         .reservation()
         .expect("res")
@@ -509,6 +510,27 @@ async fn redis_fleet_only_reserved_expiry_releases_capacity_exposed_unknown_stay
         .expect("row");
     assert_eq!(current.state(), GatewaySessionAdmissionState::Expired);
     assert_eq!(current.reservation(), reserved.reservation());
+    let token = reserved.reservation().expect("worker token");
+    assert_eq!(current.pending_cleanup(), std::slice::from_ref(token));
+    let reopened = RedisGatewayActionStore::connect(
+        f.base.config.clone().with_fleet_admission(f.config.clone()),
+    )
+    .await
+    .expect("reopen after provider expiry");
+    let cleanup = reopened
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .expect("pending ACK on restart");
+    assert_eq!(cleanup.admissions(), std::slice::from_ref(&current));
+    reopened.ack_session_cleanup(token).await.expect("ACK");
+    assert_eq!(
+        reopened
+            .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+            .await
+            .expect("settled ACK")
+            .examined(),
+        0
+    );
     assert_eq!(
         f.store
             .get_session_admission(armed.request().key())
@@ -1252,14 +1274,28 @@ async fn redis_fleet_scan_keeps_acknowledged_active_and_closing_after_restart() 
         assert_eq!(found.request().key(), armed.request().key());
         assert_eq!(found.state(), expected_state);
         assert!(!found.pending_create_projection());
-        assert!(!page.is_complete());
-        let end = reopened
-            .scan_session_admissions(page.next_cursor().clone(), 1)
+        assert!(page.is_complete());
+        let leases = reopened
+            .scan_session_admissions(GatewaySessionAdmissionCursor::leases(), 1)
             .await
-            .expect("bounded scan completion");
-        assert_eq!(end.examined(), 0);
-        assert!(end.admissions().is_empty());
-        assert!(end.is_complete());
+            .expect("lease index");
+        assert_eq!(leases.admissions(), page.admissions());
+        let directory = reopened
+            .scan_session_admissions(
+                GatewaySessionAdmissionCursor::directory(
+                    armed.request().key().tenant_id().clone(),
+                    None,
+                    None,
+                ),
+                1,
+            )
+            .await
+            .expect("tenant directory");
+        assert_eq!(directory.admissions(), page.admissions());
+        assert_eq!(
+            directory.next_cursor().directory_ceiling(),
+            Some(authority.entry().key().session_id())
+        );
     }
     let closing = f
         .store
@@ -1291,19 +1327,61 @@ async fn redis_fleet_scan_keeps_acknowledged_active_and_closing_after_restart() 
         .expect("released rows are examined but not maintained");
     assert_eq!(page.examined(), 1);
     assert!(page.admissions().is_empty());
-    assert!(!page.is_complete());
-    let end = reopened
-        .scan_session_admissions(page.next_cursor().clone(), 1)
+    assert!(page.is_complete());
+    let cleanup = reopened
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
         .await
-        .expect("empty filtered page still advances cursor");
-    assert!(end.is_complete());
-    assert_eq!(end.examined(), 0);
+        .expect("pending cleanup on restart");
+    assert_eq!(cleanup.admissions(), std::slice::from_ref(&released));
+    assert_eq!(
+        reopened
+            .scan_session_admissions(GatewaySessionAdmissionCursor::leases(), 1)
+            .await
+            .expect("retired lease")
+            .examined(),
+        0
+    );
     assert_eq!(
         reopened
             .get_session_admission(armed.request().key())
             .await
             .expect("historical release remains readable"),
-        Some(released)
+        Some(released.clone())
+    );
+    reopened
+        .ack_session_cleanup(released.reservation().expect("token"))
+        .await
+        .expect("positive worker ACK");
+    assert_eq!(
+        reopened
+            .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+            .await
+            .expect("settled cleanup")
+            .examined(),
+        0
+    );
+    floor(
+        &f,
+        u64::try_from(Utc::now().timestamp_millis()).expect("timestamp") + 86_401_000,
+    )
+    .await;
+    reopened
+        .scan_session_admissions(GatewaySessionAdmissionCursor::cleanup(), 1)
+        .await
+        .expect("retention pass");
+    assert!(
+        reopened
+            .get_session_admission(armed.request().key())
+            .await
+            .expect("expired record")
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .enqueue_session_admission(armed.request().clone())
+            .await
+            .expect_err("guard against resurrection"),
+        GatewayActionCoordinationError::AdmissionConflict
     );
     delete_fixture(&f.base).await;
 }

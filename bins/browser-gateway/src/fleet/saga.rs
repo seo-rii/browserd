@@ -273,7 +273,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             Err(error)
                 if matches!(
                     error.code(),
-                    ErrorCode::InvalidRequest | ErrorCode::NetworkPolicyDenied
+                    ErrorCode::InvalidRequest
+                        | ErrorCode::NetworkPolicyDenied
+                        | ErrorCode::QueueTimeout
                 ) =>
             {
                 RuntimeCreateResult::ConfirmedFailure(error)
@@ -361,36 +363,20 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 dispatch.admission_deadline(),
             )
             .map_err(action_coordination_api_error)?
-            .with_backend(backend);
+            .with_backend(backend)
+            .with_directory(
+                crate::session_directory::isolation(body.isolation.into()),
+                body.metadata.clone(),
+            )
+            .map_err(action_coordination_api_error)?;
             self.actions
                 .enqueue_session_admission(request)
                 .map_err(action_coordination_api_error)?
         };
         if admission.state() == GatewaySessionAdmissionState::Queued {
-            let ready_workers = self.observe_fleet_workers(32)?;
-            if ready_workers == 0 {
-                return Ok(None);
-            }
-            // Advance bounded virtual DRR rounds without repeating worker observations. The
-            // maximum profile cost is 64 and minimum tenant weight is 1. Stop on the first
-            // reservation, even if another tenant's FIFO head wins this scheduling turn.
-            for _ in 0..64 {
-                if self
-                    .actions
-                    .reserve_next_session(RESERVATION_TTL)
-                    .map_err(action_coordination_api_error)?
-                    .is_some()
-                {
-                    break;
-                }
-            }
-            admission = self
-                .actions
-                .get_session_admission(admission.request().key())
-                .map_err(action_coordination_api_error)?
-                .ok_or_else(unavailable)?;
-        }
-        if admission.state() == GatewaySessionAdmissionState::Queued {
+            // The HTTP caller only records demand. Background scheduling owns worker
+            // discovery and DRR turns. A restart rediscovers demand via create recovery.
+            fleet.scheduler_rounds.store(64, Ordering::Release);
             return Ok(None);
         }
         if matches!(
@@ -632,6 +618,13 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         }
         let reservation = admission.reservation().ok_or_else(unavailable)?;
         self.validate_reservation(reservation, receipt)?;
+        let reservation = reservation
+            .with_cleanup_identity(
+                receipt.token.worker_reservation_nonce.clone(),
+                receipt.token.debit_sequence,
+                receipt.capacity.capacity_revision,
+            )
+            .map_err(action_coordination_api_error)?;
         let proof = if matches!(
             receipt.phase,
             WorkerReservationPhase::Cancelled | WorkerReservationPhase::Expired
@@ -685,30 +678,183 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         self.actions
             .release_session_reservation(admission, proof)
             .map_err(action_coordination_api_error)?;
-        if let Some(peer) = self
-            .fleet
-            .as_ref()
-            .and_then(|f| f.inventory.peers.get(reservation.worker().worker_id()))
-        {
-            // The worker may retire only after the canonical provider cleanup has committed.
-            let _ = peer.client.request(WorkerRpcRequest::AckSessionReservation(
-                receipt.token.clone(),
-            ));
-        }
+        // Only an exact, positive worker reply retires the durable cleanup obligation.
+        // The independent maintenance pass retries after a lost reply or gateway restart.
+        let _ = self.deliver_cleanup_ack(&reservation);
         Ok(true)
     }
 
-    fn publish_fleet_session(
-        &self,
+    fn deliver_cleanup_ack(&self, reservation: &GatewaySessionReservation) -> Result<(), ApiError> {
+        let peer = self
+            .fleet
+            .as_ref()
+            .and_then(|fleet| fleet.inventory.peers.get(reservation.worker().worker_id()))
+            .ok_or_else(unavailable)?;
+        let identity = browserd_worker::WorkerReservationCleanupIdentity {
+            tenant_id: reservation.key().tenant_id().clone(),
+            operation_id: reservation.key().operation_id().clone(),
+            worker_id: reservation.worker().worker_id().clone(),
+            worker_epoch: reservation.worker().worker_epoch(),
+            boot_nonce: reservation.worker().boot_id().clone(),
+            reservation_id: reservation.reservation_id().clone(),
+            worker_reservation_nonce: reservation
+                .worker_reservation_nonce()
+                .ok_or_else(unavailable)?
+                .clone(),
+            debit_sequence: reservation
+                .worker_debit_sequence()
+                .ok_or_else(unavailable)?,
+        };
+        let reply = peer
+            .client
+            .request(WorkerRpcRequest::AckSessionCleanup(identity.clone()))
+            .map_err(worker_api_error)?;
+        if !matches!(reply,WorkerRpcResponse::SessionCleanupAcknowledged(observed) if observed==identity)
+        {
+            return Err(mismatched());
+        }
+        self.actions
+            .ack_session_cleanup(reservation)
+            .map_err(action_coordination_api_error)
+    }
+
+    fn create_projection_confirmed(
+        fleet: &GatewayFleet<C>,
         admission: &GatewaySessionAdmissionSnapshot,
-        body: &SessionCreateRequest,
+    ) -> bool {
+        let Some(placement) = admission.placement() else {
+            return false;
+        };
+        let key = admission.request().key();
+        fleet
+            .creates
+            .get(key.tenant_id(), key.operation_id())
+            .is_ok_and(|op| {
+                op.is_some_and(|op| {
+                    op.state() == browserd_core::CreateOperationState::Succeeded
+                        && op.request_hash().as_bytes()
+                            == admission.request().canonical_request_hash()
+                        && op.result().is_some_and(|result| {
+                            result.session_id() == placement.entry().key().session_id()
+                        })
+                })
+            })
+    }
+
+    /// Cleanup RPCs have a separate cursor and timer so unavailable historical workers
+    /// cannot hold up renewal of active leases.
+    pub fn maintain_fleet_cleanup(&self, limit: usize) -> Result<usize, ApiError> {
+        let Some(fleet) = &self.fleet else {
+            return Ok(0);
+        };
+        let page = {
+            let mut cursor = fleet.cleanup_cursor.lock().map_err(|_| unavailable())?;
+            let page = self
+                .actions
+                .scan_session_admissions(cursor.clone(), limit)
+                .map_err(action_coordination_api_error)?;
+            *cursor = page.next_cursor().clone();
+            page
+        };
+        let mut failed = 0;
+        for admission in page.admissions() {
+            if admission.pending_create_projection()
+                && Self::create_projection_confirmed(fleet, admission)
+                && self
+                    .actions
+                    .ack_session_create_projection(admission)
+                    .is_err()
+            {
+                failed += 1;
+            }
+            for reservation in admission.pending_cleanup() {
+                if self.deliver_cleanup_ack(reservation).is_err() {
+                    failed += 1;
+                }
+            }
+        }
+        Ok(failed)
+    }
+
+    pub(crate) fn list_fleet_sessions(
+        &self,
+        tenant: &TenantId,
+        query: &browserd_api::SessionListQuery,
+    ) -> Result<browserd_api::SessionListPage, ApiError> {
+        let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
+        let cursor = query.cursor_for(tenant)?;
+        let page = self
+            .actions
+            .scan_session_admissions(
+                GatewaySessionAdmissionCursor::directory(
+                    tenant.clone(),
+                    cursor.after().cloned(),
+                    cursor.ceiling().cloned(),
+                ),
+                64,
+            )
+            .map_err(action_coordination_api_error)?;
+        let mut resources = Vec::with_capacity(page.admissions().len());
+        for admission in page.admissions() {
+            let key = admission.request().key();
+            if key.tenant_id() != tenant {
+                return Err(mismatched());
+            }
+            let mut resource = if let Some((backend, requested, metadata)) =
+                admission.request().directory()
+            {
+                Self::fleet_session_resource(
+                    admission,
+                    backend,
+                    public_isolation(requested),
+                    metadata.clone(),
+                )?
+            } else {
+                // Legacy admissions predate the listing projection.
+                let op = fleet
+                    .creates
+                    .get(tenant, key.operation_id())
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                if op.request_hash().as_bytes() != admission.request().canonical_request_hash() {
+                    return Err(mismatched());
+                }
+                let body = SessionCreateRequest::from_admitted_intent(op.intent())?;
+                Self::fleet_session_resource(
+                    admission,
+                    body.backend.unwrap_or_default(),
+                    body.isolation.into(),
+                    body.metadata,
+                )?
+            };
+            resource.lifecycle = match admission.state() {
+                GatewaySessionAdmissionState::Active => SessionLifecycle::Ready,
+                GatewaySessionAdmissionState::Closing => SessionLifecycle::Closing,
+                GatewaySessionAdmissionState::Released => SessionLifecycle::Closed,
+                _ => return Err(mismatched()),
+            };
+            resources.push(resource);
+        }
+        browserd_api::SessionListPage::from_bounded_resources(
+            tenant,
+            query,
+            resources,
+            page.next_cursor().directory_ceiling().cloned(),
+            !page.is_complete(),
+        )
+    }
+
+    fn fleet_session_resource(
+        admission: &GatewaySessionAdmissionSnapshot,
+        backend: browserd_core::SessionBackend,
+        requested_isolation: IsolationProfile,
+        mut metadata: BTreeMap<String, String>,
     ) -> Result<SessionResource, ApiError> {
         let placement = admission.placement().ok_or_else(unavailable)?;
         let proof = admission.ready_proof().ok_or_else(unavailable)?;
-        if proof.backend != body.backend.unwrap_or_default() {
+        if proof.backend != backend {
             return Err(mismatched());
         }
-        let mut metadata = body.metadata.clone();
         metadata.remove("restored_from_checkpoint");
         metadata.remove("recovered_from_session");
         if let Some(restored) = &proof.restored_checkpoint {
@@ -726,10 +872,25 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             id: placement.entry().key().session_id().clone(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: placement.entry().fence().session_incarnation(),
-            requested_isolation: body.isolation.into(),
+            requested_isolation,
             effective_isolation: public_isolation(proof.effective_isolation),
             metadata,
         };
+        Ok(resource)
+    }
+
+    fn publish_fleet_session(
+        &self,
+        admission: &GatewaySessionAdmissionSnapshot,
+        body: &SessionCreateRequest,
+    ) -> Result<SessionResource, ApiError> {
+        let placement = admission.placement().ok_or_else(unavailable)?;
+        let resource = Self::fleet_session_resource(
+            admission,
+            body.backend.unwrap_or_default(),
+            body.isolation.into(),
+            body.metadata.clone(),
+        )?;
         let directory = placement.entry().fence();
         let fence = WorkerSessionFence {
             tenant_id: admission.request().key().tenant_id().clone(),
@@ -897,11 +1058,34 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
     pub(super) fn renew_fleet_authority(
         &self,
         authority: &GatewaySessionPlacementAuthority,
-    ) -> Result<GatewaySessionPlacementAuthority, ApiError> {
+    ) -> Result<(GatewaySessionPlacementAuthority, bool), ApiError> {
         if authority.status() != GatewaySessionPlacementStatus::Ready {
             return Err(unavailable());
         }
         let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
+        let key = (
+            authority.entry().key().tenant_id().clone(),
+            authority.entry().key().session_id().clone(),
+        );
+        let started = std::time::Instant::now();
+        // Only reuse a locally timed, committed renewal for this exact revision. This
+        // window starts before the provider anchors its TTL and never trusts wall clocks.
+        let recent = authority.renewal().is_none()
+            && fleet
+                .recent_renewals
+                .lock()
+                .map_err(|_| unavailable())?
+                .get(&key)
+                .is_some_and(|last| {
+                    last.revision == authority.lease_revision()
+                        && last.started.elapsed() < PLACEMENT_TTL / 2
+                });
+        if recent {
+            self.actions
+                .validate_session_authority(authority.authority())
+                .map_err(action_coordination_api_error)?;
+            return Ok((authority.clone(), false));
+        }
         let admission = self
             .actions
             .get_session_admission(authority.admission_key())
@@ -947,7 +1131,8 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         {
             return Err(mismatched());
         }
-        self.actions
+        let renewed = self
+            .actions
             .finish_session_renewal(
                 &intent,
                 GatewaySessionWorkerRenewalProof {
@@ -957,7 +1142,25 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                     granted_ttl_millis: receipt.granted_ttl_millis,
                 },
             )
-            .map_err(action_coordination_api_error)
+            .map_err(action_coordination_api_error)?;
+        if authority.renewal().is_none() {
+            let mut recent = fleet.recent_renewals.lock().map_err(|_| unavailable())?;
+            if recent.len() >= fleet.inventory.config.limits().namespace_live() {
+                recent.retain(|_, value| value.started.elapsed() < PLACEMENT_TTL / 2);
+            }
+            if recent.len() < fleet.inventory.config.limits().namespace_live()
+                || recent.contains_key(&key)
+            {
+                recent.insert(
+                    key,
+                    RecentRenewal {
+                        revision: renewed.lease_revision(),
+                        started,
+                    },
+                );
+            }
+        }
+        Ok((renewed, true))
     }
 
     pub(crate) fn begin_fleet_close(
@@ -969,6 +1172,22 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .placement_authority(tenant, session)?
             .ok_or_else(unavailable)?;
         if authority.status() == GatewaySessionPlacementStatus::Ready {
+            // A second gateway can list a placement before the creator commits its
+            // result. Closing it now could strand a failed create and its projection.
+            let admission = self
+                .actions
+                .get_session_admission(authority.admission_key())
+                .map_err(action_coordination_api_error)?
+                .ok_or_else(unavailable)?;
+            if admission.pending_create_projection() {
+                let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
+                if !Self::create_projection_confirmed(fleet, &admission) {
+                    return Err(unavailable());
+                }
+                self.actions
+                    .ack_session_create_projection(&admission)
+                    .map_err(action_coordination_api_error)?;
+            }
             self.actions
                 .begin_session_close(&authority)
                 .map_err(action_coordination_api_error)?;
@@ -990,6 +1209,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .map_err(action_coordination_api_error)?
             .ok_or_else(unavailable)?;
         if admission.state() == GatewaySessionAdmissionState::Released {
+            for reservation in admission.pending_cleanup() {
+                self.deliver_cleanup_ack(reservation)?;
+            }
             return Ok(());
         }
         let reservation = admission.reservation().ok_or_else(unavailable)?;
@@ -1025,23 +1247,85 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         Ok(())
     }
 
+    pub fn fleet_schedule_requested(&self) -> bool {
+        self.fleet
+            .as_ref()
+            .is_some_and(|fleet| fleet.scheduler_rounds.load(Ordering::Acquire) > 0)
+    }
+
+    /// One bounded scheduling pass. Only the provider selects and charges a reservation.
+    pub fn schedule_fleet_creates(&self, limit: usize) -> Result<usize, ApiError> {
+        if !(1..=64).contains(&limit) {
+            return Err(ApiError::invalid_request("invalid fleet scheduling limit"));
+        }
+        let Some(fleet) = &self.fleet else {
+            return Ok(0);
+        };
+        if self.fleet_ready_workers()? == 0 {
+            return Ok(0);
+        }
+        let mut assigned = 0;
+        for _ in 0..limit {
+            let _ = fleet
+                .scheduler_rounds
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            if self
+                .actions
+                .reserve_next_session(RESERVATION_TTL)
+                .map_err(action_coordination_api_error)?
+                .is_some()
+            {
+                assigned += 1;
+            } else if assigned != 0 {
+                break;
+            }
+        }
+        Ok(assigned)
+    }
+
+    pub fn fleet_ready_workers(&self) -> Result<usize, ApiError> {
+        let Some(fleet) = &self.fleet else {
+            return Ok(0);
+        };
+        let mut observations = fleet.observations.lock().map_err(|_| unavailable())?;
+        observations
+            .ready
+            .retain(|_, at| at.elapsed() < OBSERVATION_TTL);
+        Ok(observations.ready.len())
+    }
+
     fn observe_fleet_workers(&self, limit: usize) -> Result<usize, ApiError> {
         let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
         let peers: Vec<_> = fleet.inventory.peers.values().collect();
-        let mut cursor = fleet.worker_cursor.lock().map_err(|_| unavailable())?;
-        let mut successes = 0;
-        for offset in 0..limit.min(peers.len()).min(32) {
-            let peer = peers[(*cursor + offset) % peers.len()];
-            if let Ok(receipt) = self.capacity_status(peer)
-                && self.observe_capacity(peer, &receipt).is_ok()
-                && receipt.ready
-                && !receipt.draining
-            {
-                successes += 1;
+        let selected = {
+            let mut observations = fleet.observations.lock().map_err(|_| unavailable())?;
+            let mut selected = Vec::new();
+            for _ in 0..limit.min(peers.len()).min(32) {
+                let peer = peers[observations.cursor];
+                observations.cursor = (observations.cursor + 1) % peers.len();
+                if observations.in_flight.insert(peer.worker_id.clone()) {
+                    selected.push(peer);
+                }
+            }
+            selected
+        };
+        for peer in selected {
+            let started = std::time::Instant::now();
+            let ready = self.capacity_status(peer).is_ok_and(|receipt| {
+                started.elapsed() < OBSERVATION_TTL
+                    && self.observe_capacity(peer, &receipt).is_ok()
+                    && receipt.ready
+                    && !receipt.draining
+            });
+            let mut observations = fleet.observations.lock().map_err(|_| unavailable())?;
+            observations.in_flight.remove(&peer.worker_id);
+            if ready {
+                observations.ready.insert(peer.worker_id.clone(), started);
+            } else {
+                observations.ready.remove(&peer.worker_id);
             }
         }
-        *cursor = (*cursor + limit.min(peers.len()).min(32)) % peers.len();
-        Ok(successes)
+        self.fleet_ready_workers()
     }
 
     /// A bounded lease pass runs independently of create scheduling and worker readiness.
@@ -1078,7 +1362,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let mut cursor = fleet.cursor.lock().map_err(|_| unavailable())?;
         let page = self
             .actions
-            .scan_session_admissions(cursor.clone(), limit.min(16))
+            .scan_session_admissions(cursor.clone(), limit)
             .map_err(action_coordination_api_error)?;
         let mut report = GatewayFleetPass {
             admissions_examined: page.examined(),
@@ -1088,11 +1372,23 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             if let Some(placement) = admission.placement() {
                 if admission.state() == GatewaySessionAdmissionState::Active
                     && placement.status() == GatewaySessionPlacementStatus::Ready
-                    && self.renew_fleet_authority(placement).is_ok()
                 {
-                    report.leases_renewed += 1;
+                    report.leases_checked += 1;
+                    if placement
+                        .expires_at_millis()
+                        .saturating_sub(current_unix_millis()?)
+                        <= 6_000
+                    {
+                        report.leases_expiring += 1;
+                    }
+                    match self.renew_fleet_authority(placement) {
+                        Ok((_, true)) => report.leases_renewed += 1,
+                        Ok((_, false)) => report.leases_coalesced += 1,
+                        Err(_) => report.leases_failed += 1,
+                    }
                 }
                 if admission.state() == GatewaySessionAdmissionState::Closing {
+                    report.closes_attempted += 1;
                     let d = placement.entry().fence();
                     let fence = WorkerSessionFence {
                         tenant_id: placement.entry().key().tenant_id().clone(),
@@ -1102,34 +1398,22 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                         session_incarnation: d.session_incarnation(),
                     };
                     // Close is an exact, idempotent cleanup command; no create/action is replayed.
-                    let _ = self.request_worker(WorkerRpcRequest::CloseSession {
+                    let reply = self.request_worker(WorkerRpcRequest::CloseSession {
                         fence,
                         now_unix_millis: current_unix_millis()?,
                     });
-                    let _ = self.finish_fleet_close(
+                    let closed = self.finish_fleet_close(
                         placement.entry().key().tenant_id(),
                         placement.entry().key().session_id(),
                     );
-                }
-                if admission.pending_create_projection()
-                    && let Ok(Some(operation)) = fleet.creates.get(
-                        admission.request().key().tenant_id(),
-                        admission.request().key().operation_id(),
-                    )
-                    && operation.state() == browserd_core::CreateOperationState::Succeeded
-                    && operation.result().is_some_and(|result| {
-                        result.session_id() == placement.entry().key().session_id()
-                    })
-                {
-                    let _ = self.actions.ack_session_create_projection(admission);
+                    if closed.is_err() || !matches!(reply, Ok(WorkerRpcResponse::SessionClosed(_)))
+                    {
+                        report.closes_failed += 1;
+                    }
                 }
             }
         }
-        *cursor = if page.is_complete() {
-            GatewaySessionAdmissionCursor::default()
-        } else {
-            page.next_cursor().clone()
-        };
+        *cursor = page.next_cursor().clone();
         Ok(report)
     }
 

@@ -25,8 +25,9 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         };
         let placement = durable.placement().directory_fence();
         let fence = custody.fence();
-        if receipt.to_action_snapshot().is_err()
-            || receipt.fence.tenant_id != *durable.tenant_id()
+        // All callers validate the full receipt under the durable claim's result budget
+        // before persisting it. A second conversion here would apply the legacy 64 KiB cap.
+        if receipt.fence.tenant_id != *durable.tenant_id()
             || receipt.fence.session_id != *durable.session_id()
             || receipt.fence.worker_epoch != placement.worker_epoch()
             || receipt.fence.placement_version != placement.placement_version()

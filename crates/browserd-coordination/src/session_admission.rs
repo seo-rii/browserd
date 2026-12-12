@@ -1,5 +1,6 @@
 //! Typed, immutable fleet admission policy and provider-independent transitions.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -530,8 +531,32 @@ impl GatewaySessionAdmissionKey {
 getters!(GatewaySessionAdmissionKey; refs {tenant_id:TenantId,operation_id:OperationId} copies {});
 validated!(GatewaySessionAdmissionRequest {schema_version:u8,
     #[serde(default, skip_serializing_if = "Option::is_none")] backend:Option<SessionBackend>,key:GatewaySessionAdmissionKey,principal_id:PrincipalId,canonical_request_hash:[u8;32],profile_digest:[u8;32],
-    compatibility_digest:[u8;32],isolation:GatewaySessionIsolation,resources:WorkerCapacity,accepted_at:DateTime<Utc>,admission_deadline:DateTime<Utc>});
+    compatibility_digest:[u8;32],isolation:GatewaySessionIsolation,resources:WorkerCapacity,accepted_at:DateTime<Utc>,admission_deadline:DateTime<Utc>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    directory:Option<(GatewaySessionIsolation,BTreeMap<String,String>)>});
 impl GatewaySessionAdmissionRequest {
+    /// Retain only the client-visible listing fields needed after the create intent expires.
+    pub fn with_directory(
+        mut self,
+        requested: GatewaySessionIsolation,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        self.directory = Some((requested, metadata));
+        self.validate()?;
+        Ok(self)
+    }
+    #[must_use]
+    pub fn directory(
+        &self,
+    ) -> Option<(
+        SessionBackend,
+        GatewaySessionIsolation,
+        &BTreeMap<String, String>,
+    )> {
+        self.directory
+            .as_ref()
+            .map(|(requested, metadata)| (self.backend.unwrap_or_default(), *requested, metadata))
+    }
     #[must_use]
     pub fn with_backend(mut self, backend: SessionBackend) -> Self {
         self.backend = Some(backend);
@@ -552,6 +577,7 @@ impl GatewaySessionAdmissionRequest {
         let value = Self {
             schema_version: 1,
             backend: None,
+            directory: None,
             key,
             principal_id,
             canonical_request_hash,
@@ -571,6 +597,23 @@ impl GatewaySessionAdmissionRequest {
             || !digest_valid(&self.profile_digest)
             || !digest_valid(&self.compatibility_digest)
             || !resources_valid(self.resources)
+            || self
+                .directory
+                .as_ref()
+                .is_some_and(|(requested, metadata)| {
+                    !requested.satisfied_by(self.isolation)
+                        || metadata.len() > 32
+                        || metadata.iter().any(|(key, value)| {
+                            !printable(key, 64)
+                                || value.len() > 256
+                                || value.chars().any(char::is_control)
+                        })
+                        || metadata
+                            .iter()
+                            .map(|(key, value)| key.len() + value.len())
+                            .sum::<usize>()
+                            > 4096
+                })
             || millis(self.accepted_at)? >= millis(self.admission_deadline)?
         {
             return Err(Error::InvalidSessionAdmission);
@@ -699,6 +742,26 @@ impl GatewaySessionReservation {
             return Err(Error::InvalidSessionAdmission);
         }
         Ok(())
+    }
+    /// A cancellation can arrive before the initial reservation receipt was recorded.
+    pub fn with_cleanup_identity(
+        &self,
+        nonce: LeaseId,
+        debit: u64,
+        capacity_revision: u64,
+    ) -> Result<Self, Error> {
+        let mut value = self.clone();
+        if let Some(old) = &self.worker_reservation_nonce {
+            if old != &nonce || self.worker_debit_sequence != Some(debit) {
+                return Err(Error::AdmissionConflict);
+            }
+        } else {
+            value.worker_reservation_nonce = Some(nonce);
+            value.worker_debit_sequence = Some(debit);
+            value.worker_capacity_revision = Some(capacity_revision);
+        }
+        value.validate()?;
+        Ok(value)
     }
     pub(crate) fn same_basis(&self, other: &Self) -> bool {
         self.reservation_id == other.reservation_id
@@ -1136,10 +1199,25 @@ impl GatewaySessionCleanupProof {
 }
 
 validated!(GatewaySessionAdmissionSnapshot {request:GatewaySessionAdmissionRequest,revision:u64,queue_sequence:u64,state:GatewaySessionAdmissionState,reservation:Option<GatewaySessionReservation>,placement:Option<GatewaySessionPlacementAuthority>,pending_create_projection:bool,
-    generation:u64,dispatch_lease:Option<Uuid>,activation_ttl_millis:Option<u64>,activation_deadline_millis:Option<u64>,ready_proof:Option<Box<GatewaySessionWorkerReadyProof>>,cleanup_proof:Option<Box<GatewaySessionCleanupProof>>});
+    generation:u64,dispatch_lease:Option<Uuid>,activation_ttl_millis:Option<u64>,activation_deadline_millis:Option<u64>,ready_proof:Option<Box<GatewaySessionWorkerReadyProof>>,cleanup_proof:Option<Box<GatewaySessionCleanupProof>>,
+    #[serde(default, skip_serializing_if="Option::is_none")] retired_at:Option<u64>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")] pending_cleanup: Vec<GatewaySessionReservation>});
 impl GatewaySessionAdmissionSnapshot {
     pub fn validate(&self) -> Result<(), Error> {
         self.request.validate()?;
+        if self.pending_cleanup.len() > 64 {
+            return Err(Error::AdmissionCapacity);
+        }
+        for reservation in &self.pending_cleanup {
+            reservation.validate()?;
+            if reservation.key != self.request.key
+                || reservation.canonical_request_hash != self.request.canonical_request_hash
+                || reservation.generation > self.generation
+                || reservation.worker_reservation_nonce.is_none()
+            {
+                return Err(Error::InvalidSessionAdmission);
+            }
+        }
         if self.revision == 0
             || self.queue_sequence == 0
             || self
@@ -1260,6 +1338,8 @@ impl GatewaySessionAdmissionSnapshot {
             activation_deadline_millis: None,
             ready_proof: None,
             cleanup_proof: None,
+            pending_cleanup: Vec::new(),
+            retired_at: None,
         };
         value.validate()?;
         Ok(value)
@@ -1466,28 +1546,84 @@ impl GatewaySessionAdmissionSnapshot {
 }
 getters!(GatewaySessionAdmissionSnapshot; refs {request:GatewaySessionAdmissionRequest} copies {revision:u64,queue_sequence:u64,state:GatewaySessionAdmissionState,pending_create_projection:bool,generation:u64});
 
-validated!(GatewaySessionAdmissionCursor {schema_version:u8,after:Option<(TenantId,OperationId)>});
+validated!(GatewaySessionAdmissionCursor {
+    schema_version:u8,
+    after:Option<(TenantId,OperationId)>,
+    #[serde(default)] leases:bool,
+    #[serde(default)] lease_window:Option<(u64,u64)>,
+    #[serde(default)] cleanup:bool,
+    #[serde(default)] directory:Option<(TenantId, Option<SessionId>, Option<SessionId>)>,
+});
 impl Default for GatewaySessionAdmissionCursor {
     fn default() -> Self {
         Self {
             schema_version: 1,
             after: None,
+            leases: false,
+            lease_window: None,
+            cleanup: false,
+            directory: None,
         }
     }
 }
 impl GatewaySessionAdmissionCursor {
+    /// Only active and closing placements consume the lease maintenance budget.
+    #[must_use]
+    pub fn leases() -> Self {
+        Self {
+            leases: true,
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub fn cleanup() -> Self {
+        Self {
+            cleanup: true,
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub fn directory(
+        tenant: TenantId,
+        after: Option<SessionId>,
+        ceiling: Option<SessionId>,
+    ) -> Self {
+        Self {
+            directory: Some((tenant, after, ceiling)),
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub fn directory_ceiling(&self) -> Option<&SessionId> {
+        self.directory.as_ref().and_then(|(_, _, end)| end.as_ref())
+    }
     pub fn validate(&self) -> Result<(), Error> {
-        if self.schema_version != 1 {
+        if self.schema_version != 1
+            || (self.leases && self.cleanup)
+            || self.lease_window.is_some() != (self.leases && self.after.is_some())
+            || self.lease_window.is_some_and(|(at, end)| at > end)
+            || self.directory.as_ref().is_some_and(|(_, after, ceiling)| {
+                self.leases
+                    || self.cleanup
+                    || self.after.is_some()
+                    || after
+                        .as_ref()
+                        .is_some_and(|after| ceiling.as_ref().is_none_or(|end| after > end))
+            })
+        {
             Err(Error::InvalidSessionAdmission)
         } else {
             Ok(())
         }
     }
-    pub(crate) fn after(key: &GatewaySessionAdmissionKey) -> Self {
-        Self {
-            schema_version: 1,
-            after: Some((key.tenant_id.clone(), key.operation_id.clone())),
-        }
+    pub(crate) fn advance(
+        mut self,
+        key: Option<&GatewaySessionAdmissionKey>,
+        lease_window: Option<(u64, u64)>,
+    ) -> Self {
+        self.after = key.map(|key| (key.tenant_id.clone(), key.operation_id.clone()));
+        self.lease_window = lease_window;
+        self
     }
 }
 validated!(GatewaySessionAdmissionPage {admissions:Vec<GatewaySessionAdmissionSnapshot>,next_cursor:GatewaySessionAdmissionCursor,complete:bool,examined:usize});
@@ -1558,6 +1694,14 @@ impl GatewaySessionAdmissionSnapshot {
         let mut value = self.clone();
         value.revision = next(self.revision)?;
         value.state = GatewaySessionAdmissionState::Expired;
+        value.retired_at = Some(now);
+        // A gateway can persist the worker receipt and stop before arming the create.
+        // The provider releases capacity now, but the worker still needs an exact ACK.
+        if let Some(token) = &value.reservation
+            && token.worker_reservation_nonce.is_some()
+        {
+            value.pending_cleanup.push(token.clone());
+        }
         value.validate()?;
         Ok(value)
     }
@@ -1578,11 +1722,16 @@ impl GatewaySessionAdmissionSnapshot {
         }
         self.check_expected(expected)?;
         let res = self.reservation.as_ref().ok_or(Error::AdmissionConflict)?;
-        if res != proof.reservation() {
+        if res != proof.reservation()
+            && (res.worker_reservation_nonce.is_some() || !res.same_basis(proof.reservation()))
+        {
             return Err(Error::AdmissionConflict);
         }
         let mut value = self.clone();
         value.revision = next(self.revision)?;
+        if proof.reservation().worker_reservation_nonce.is_some() {
+            value.pending_cleanup.push(proof.reservation().clone());
+        }
         value.cleanup_proof = Some(Box::new(proof.clone()));
         match proof {
             GatewaySessionCleanupProof::NoEffectCancelled { .. } => {
@@ -1623,7 +1772,43 @@ impl GatewaySessionAdmissionSnapshot {
                 }
             }
         }
+        if matches!(
+            value.state,
+            GatewaySessionAdmissionState::Released | GatewaySessionAdmissionState::Expired
+        ) {
+            value.retired_at = Some(now);
+        }
         value.validate()?;
+        Ok(value)
+    }
+
+    pub(crate) fn reclaimable_since(&self) -> Option<u64> {
+        if !matches!(
+            self.state,
+            GatewaySessionAdmissionState::Released | GatewaySessionAdmissionState::Expired
+        ) || self.pending_create_projection
+            || !self.pending_cleanup.is_empty()
+        {
+            return None;
+        }
+        self.retired_at
+    }
+    #[must_use]
+    pub fn pending_cleanup(&self) -> &[GatewaySessionReservation] {
+        &self.pending_cleanup
+    }
+
+    pub(crate) fn ack_cleanup(
+        &self,
+        reservation: &GatewaySessionReservation,
+    ) -> Result<Self, Error> {
+        let mut value = self.clone();
+        value
+            .pending_cleanup
+            .retain(|pending| pending != reservation);
+        if value.pending_cleanup.len() != self.pending_cleanup.len() {
+            value.revision = next(self.revision)?;
+        }
         Ok(value)
     }
     pub(crate) fn ack_projection(&self, expected: &Self) -> Result<Self, Error> {

@@ -689,6 +689,17 @@ struct AmbiguousOnceRuntime {
 }
 
 impl RuntimeApiBackend for AmbiguousOnceRuntime {
+    fn inspect_create_session(
+        &self,
+        _authority: &CreateAuthority,
+        dispatch: &SessionCreateDispatch,
+        _request: &SessionCreateRequest,
+    ) -> RuntimeCreateResult {
+        assert_eq!(dispatch.dispatch_generation(), 2);
+        assert!(Utc::now() >= dispatch.admission_deadline());
+        RuntimeCreateResult::Succeeded(self.session.clone())
+    }
+
     fn create_session(
         &self,
         authority: &CreateAuthority,
@@ -722,12 +733,7 @@ impl RuntimeApiBackend for AmbiguousOnceRuntime {
     }
 }
 
-#[test]
-fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
--> Result<(), Box<dyn Error>> {
-    const RECOVERY_CALLERS: usize = 8;
-    let database = MemoryCoordinationDatabase::default();
-    let coordination = actor(database.clone());
+fn ambiguous_once_runtime() -> Arc<AmbiguousOnceRuntime> {
     let session = SessionResource {
         backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
@@ -737,11 +743,21 @@ fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
         effective_isolation: browserd_core::IsolationProfile::SharedContext,
         metadata: Default::default(),
     };
-    let runtime = Arc::new(AmbiguousOnceRuntime {
+    Arc::new(AmbiguousOnceRuntime {
         calls: Mutex::new(Vec::new()),
         first: AtomicBool::new(true),
-        session: session.clone(),
-    });
+        session,
+    })
+}
+
+#[test]
+fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
+-> Result<(), Box<dyn Error>> {
+    const RECOVERY_CALLERS: usize = 8;
+    let database = MemoryCoordinationDatabase::default();
+    let coordination = actor(database.clone());
+    let runtime = ambiguous_once_runtime();
+    let session = runtime.session.clone();
     let router = Arc::new(DurableApiRouter::with_dispatch_lease_duration(
         Arc::clone(&runtime),
         coordination,
@@ -919,6 +935,75 @@ fn lease_is_renewed_while_a_slow_create_prevents_overlap() -> Result<(), Box<dyn
         ApiResponse::SessionCreate(_)
     ));
     assert_eq!(runtime.max_active.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn expired_create_lease_after_deadline_recovers_only_the_retained_receipt()
+-> Result<(), Box<dyn Error>> {
+    let coordination = actor(MemoryCoordinationDatabase::default());
+    let tenant = TenantId::new();
+    let principal = principal(tenant.clone(), &["session:read"])?;
+    let operation_id = OperationId::new();
+    let accepted = Utc::now() - chrono::Duration::seconds(32);
+    let body = decode_session_create(CREATE_JSON)?;
+    let intent = RecoverableCreateIntent::new(
+        &operation_id,
+        serde_json::to_value(body)?,
+        accepted,
+        accepted + chrono::Duration::seconds(30),
+        serde_json::json!({}),
+    )?;
+    let ClaimOutcome::Created(mut snapshot) = coordination.claim_create(
+        ClaimCreateOperation::new(
+            tenant.clone(),
+            principal.principal_id().clone(),
+            operation_id.clone(),
+            Uuid::new_v4().to_string(),
+            CanonicalRequestHash::new([44; 32]),
+            intent,
+        )?,
+        accepted,
+    )?
+    else {
+        return Err("expected fresh operation".into());
+    };
+    for state in [
+        CreateOperationState::Queued,
+        CreateOperationState::Reserving,
+    ] {
+        snapshot = coordination.compare_and_set(
+            &tenant,
+            &operation_id,
+            snapshot.revision(),
+            snapshot.state(),
+            OperationMutation::transition(state),
+            accepted,
+        )?;
+    }
+    coordination.acquire_dispatch_lease(
+        &tenant,
+        &operation_id,
+        snapshot.revision(),
+        browserd_coordination::DispatchLeaseToken::new(),
+        Duration::from_secs(30),
+        accepted + chrono::Duration::milliseconds(20),
+    )?;
+    let runtime = ambiguous_once_runtime();
+    let router = DurableApiRouter::new(Arc::clone(&runtime), coordination);
+    let ApiResponse::Operation(response) =
+        router.execute(&principal, ApiRequest::GetOperation(operation_id))?
+    else {
+        return Err("expected operation".into());
+    };
+    assert_eq!(response.data().session(), Some(&runtime.session));
+    assert!(
+        runtime
+            .calls
+            .lock()
+            .map_err(|_| "calls poisoned")?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1318,5 +1403,48 @@ fn file_transfer_requirement_pins_chromium_and_survives_a_router_restart()
     );
     assert_eq!(submit(body, &incompatible)?.id(), rejected.id());
     assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn reconciliation_continues_after_ambiguous_create_and_reaches_next_page()
+-> Result<(), Box<dyn Error>> {
+    let coordination = actor(MemoryCoordinationDatabase::default());
+    let tenant = TenantId::new();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for index in 0..65 {
+        let id = OperationId::new();
+        let accepted = now - chrono::Duration::milliseconds(65 - index);
+        let intent = RecoverableCreateIntent::new(
+            &id,
+            serde_json::to_value(decode_session_create(CREATE_JSON)?)?,
+            accepted,
+            accepted + chrono::Duration::seconds(30),
+            serde_json::json!({}),
+        )?;
+        coordination.claim_create(
+            ClaimCreateOperation::new(
+                tenant.clone(),
+                PrincipalId::new(),
+                id.clone(),
+                Uuid::new_v4().to_string(),
+                CanonicalRequestHash::new([44; 32]),
+                intent,
+            )?,
+            accepted,
+        )?;
+        ids.push(id);
+    }
+    let runtime = ambiguous_once_runtime();
+    let router = DurableApiRouter::new(Arc::clone(&runtime), coordination);
+    assert!(router.reconcile_pending(64).is_err());
+    assert_eq!(
+        runtime.calls.lock().map_err(|_| "calls poisoned")?.len(),
+        64
+    );
+    let next = router.reconcile_pending(64)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].id(), &ids[64]);
     Ok(())
 }

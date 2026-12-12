@@ -17,6 +17,7 @@ use crate::{
 pub struct MemoryCoordinationDatabase {
     rows: Arc<Mutex<HashMap<(TenantId, IdempotencyKey), MemoryRow>>>,
     pub(crate) gateway_actions: Arc<Mutex<GatewayActionMemoryState>>,
+    scan_after: Arc<Mutex<crate::CreateRecoveryCursor<OperationId>>>,
 }
 
 #[derive(Clone)]
@@ -276,6 +277,20 @@ impl CreateSessionCoordination for MemoryCreateSessionStore {
             })
             .collect();
         snapshots.sort_by_key(|snapshot| (snapshot.created_at, snapshot.operation_id.clone()));
+        let mut cursor = self
+            .database
+            .scan_after
+            .lock()
+            .map_err(|_| CoordinationError::LockUnavailable)?;
+        if let Some(after) = cursor.as_ref() {
+            snapshots.retain(|snapshot| {
+                (&snapshot.created_at, &snapshot.operation_id) > (&after.0, &after.1)
+            });
+        }
+        *cursor = snapshots
+            .get(limit)
+            .and_then(|_| snapshots.get(limit - 1))
+            .map(|last| (last.created_at, last.operation_id.clone()));
         snapshots.truncate(limit);
         Ok(snapshots)
     }

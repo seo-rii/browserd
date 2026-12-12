@@ -98,6 +98,9 @@ pub use webhooks::{
 pub const MINIMUM_IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MINIMUM_DISPATCH_LEASE_TTL: Duration = Duration::from_millis(1);
 
+/// Resume creation recovery in creation order, breaking ties by operation ID.
+type CreateRecoveryCursor<Id> = Option<(DateTime<Utc>, Id)>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreConfig {
     retention: Duration,
