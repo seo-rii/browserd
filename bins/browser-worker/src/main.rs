@@ -284,6 +284,20 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
         AuditWal::open(&audit_wal_path, audit_policy)
             .map_err(|_| "audit WAL could not be opened".to_owned())?,
     );
+    let archive = env::var_os("BROWSERD_AUDIT_ARCHIVE_DIR").map(PathBuf::from);
+    if let Some(path) = &archive {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|_| "audit archive unavailable".to_owned())?;
+        if !path.is_absolute()
+            || !metadata.is_dir()
+            || metadata.uid() != process_uid
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(
+                "audit archive must be an absolute private service-owned directory".to_owned(),
+            );
+        }
+    }
     let journal_defaults = ActionJournalPoolLimits::default();
     let journal_limits = ActionJournalPoolLimits::new(
         optional_u64_env(
@@ -509,7 +523,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     );
     let mut worker =
         WorkerControlPlane::new(worker_config, Arc::clone(&router), Arc::clone(&router))
-            .with_audit_wal(audit_wal)
+            .with_audit_wal(Arc::clone(&audit_wal))
             .with_privileged_evaluate_policy(privileged_evaluate_policy)
             .with_action_approval_policy(action_approval_policy)
             .with_action_journal_pool(action_journal_pool)
@@ -567,9 +581,37 @@ fn run(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
                 }}
             }
         });
+        let export_shutdown=shutdown.clone();
+        let exporter=tokio::spawn(async move {
+            let mut delay=Duration::ZERO;
+            loop {
+                tokio::select!{
+                    biased;
+                    ()=export_shutdown.cancelled()=>break,
+                    ()=tokio::time::sleep(delay)=>{}
+                }
+                let wal=Arc::clone(&audit_wal);
+                let directory=archive.clone();
+                let pass=tokio::task::spawn_blocking(move || {
+                    if let Ok(remaining)=wal.capacity_remaining() && remaining<8*1024*1024 {
+                        eprintln!("worker audit WAL low capacity, {remaining} bytes remaining");
+                    }
+                    directory.map_or(Ok(0),|path|wal.export_prefix(&path,128))
+                }).await;
+                delay=match pass {
+                    Ok(Ok(128))=>Duration::from_millis(50),
+                    Ok(Ok(_))=>Duration::from_secs(if archive.is_some(){1}else{60}),
+                    _=>{
+                        eprintln!("worker audit export pending, check archive storage and WAL capacity");
+                        Duration::from_secs(10)
+                    }
+                };
+            }
+        });
         let result = service.serve(shutdown.clone()).await;
         shutdown.cancel();
         let _ = safety_task.await;
+        let _ = exporter.await;
         signal.abort();
         result.map_err(|error| format!("production worker runtime failed: {error}"))
     })

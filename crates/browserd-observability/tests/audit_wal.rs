@@ -229,3 +229,32 @@ fn concurrent_duplicate_append_has_one_durable_record() {
     );
     assert_eq!(wal.pending().expect("pending should work").len(), 1);
 }
+
+#[test]
+fn archive_export_recovers_between_publish_and_ack_and_rejects_conflicting_files() {
+    let root = tempdir().expect("root");
+    let archive = root.path().join("archive");
+    std::fs::create_dir(&archive).expect("archive");
+    let path = root.path().join("audit.wal");
+    let policy = AuditWalPolicy::new(1024, 512).expect("policy");
+    let wal = AuditWal::open(&path, policy).expect("wal");
+    for id in ["a", "b", "c"] {
+        wal.append(event(id, true, 180)).expect("append");
+    }
+    let before = std::fs::read(&path).expect("snapshot");
+    assert_eq!(wal.export_prefix(&archive, 2).expect("first batch"), 2);
+    assert_eq!(wal.pending().expect("tail").len(), 1);
+    drop(wal);
+    std::fs::write(&path, &before).expect("simulate interrupted ack");
+    let wal = AuditWal::open(&path, policy).expect("reopen");
+    assert_eq!(wal.export_prefix(&archive, 2).expect("idempotent"), 2);
+    assert_eq!(std::fs::read_dir(&archive).expect("files").count(), 2);
+    std::fs::write(archive.join("00000000000000000003.bdaw"), b"other data").expect("conflict");
+    assert!(wal.export_prefix(&archive, 1).is_err());
+    assert_eq!(wal.pending().expect("kept").len(), 1);
+    assert_eq!(
+        std::fs::read(archive.join("00000000000000000003.bdaw")).expect("old"),
+        b"other data"
+    );
+    wal.append(event("d", true, 350)).expect("space reclaimed");
+}
