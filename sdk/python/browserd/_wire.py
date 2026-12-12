@@ -47,6 +47,8 @@ def array(value: Any, check: Callable[[Any], None]) -> None:
 def session(value: Any) -> None:
     value = obj(value)
     string(value.get("id"))
+    if "reconciliation_action_id" in value:
+        string(value["reconciliation_action_id"])
     if "backend" in value:
         state(value["backend"], {"chromium", "kitesurf"})
     state(value.get("state"), SESSION_STATES)
@@ -90,6 +92,10 @@ def action(value: Any) -> None:
     string(value.get("action_id"))
     state(value.get("status"), ACTION_STATES)
     integer(value.get("session_sequence"), 1)
+    if "resolution" in value or "resolved_at_millis" in value:
+        require(value["status"] == "outcome_unknown")
+        state(value.get("resolution"), {"confirmed_executed", "confirmed_not_executed", "abandoned"})
+        integer(value.get("resolved_at_millis"))
     if value["status"] == "outcome_unknown":
         require(value.get("retryable") is False)
 

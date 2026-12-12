@@ -43,6 +43,7 @@ fn fixture() -> Value {
 
 fn session() -> SessionResource {
     SessionResource {
+        reconciliation_action_id: None,
         backend: browserd_core::SessionBackend::Chromium,
         id: fixture()["ids"]["session"]
             .as_str()
@@ -323,4 +324,62 @@ fn session_delete_only_uses_accepted_while_closure_is_pending() {
         );
         assert_eq!(response.status(), expected);
     }
+}
+
+#[tokio::test]
+async fn polling_exposes_the_barrier_and_resolution_without_private_evidence()
+-> Result<(), Box<dyn Error>> {
+    let mut resource = session();
+    let id = browserd_core::ActionId::new();
+    resource.reconciliation_action_id = Some(id.clone());
+    let value = rendered(
+        ApiResponse::Session(ApiEnvelope::new(resource)),
+        Method::GET,
+        "/v1/sessions/id",
+    )
+    .await;
+    assert_eq!(
+        value["data"]["session"]["reconciliation_action_id"],
+        json!(id)
+    );
+    for resolved in [false, true] {
+        let action = ActionSnapshot::from_facts(ActionSnapshotFacts {
+            action_id: id.clone(),
+            action_sequence: ActionSequence::new(3),
+            idempotency_key: IdempotencyKey::new(Uuid::new_v4().to_string()),
+            canonical_request_hash: ActionHash::new([7; 32]),
+            kind: ActionKind::Mutating,
+            state: ActionState::OutcomeUnknown,
+            dispatch_acknowledged: false,
+            approval_decision: None,
+            terminal_detail: Some(TerminalDetail::OutcomeUnknown(
+                OutcomeUnknownReason::WorkerLost,
+            )),
+            resolution: resolved.then(|| {
+                browserd_actions::ResolutionAnnotation::new(
+                    browserd_actions::ResolutionKind::ConfirmedExecuted,
+                    PrincipalId::new(),
+                    1234,
+                    "private evidence",
+                )
+            }),
+            result_content: None,
+        })?;
+        let value = rendered(
+            ApiResponse::Action(ApiEnvelope::new(action)),
+            Method::GET,
+            "/v1/sessions/id/actions/id",
+        )
+        .await;
+        assert_eq!(value["data"]["status"], "outcome_unknown");
+        assert_eq!(value["data"]["retryable"], false);
+        assert!(!value.to_string().contains("private evidence"));
+        if resolved {
+            assert_eq!(value["data"]["resolution"], "confirmed_executed");
+            assert_eq!(value["data"]["resolved_at_millis"], 1234);
+        } else {
+            assert!(value["data"].get("resolution").is_none());
+        }
+    }
+    Ok(())
 }

@@ -2517,6 +2517,29 @@ return {'ok'}
         self.claim_action_inner(claim, now, Some(authority)).await
     }
 
+    async fn unresolved_mutation(
+        &self,
+        tenant_id: &TenantId,
+        session_id: &SessionId,
+    ) -> Result<Option<ActionId>, GatewayActionCoordinationError> {
+        let key = self.keys(tenant_id, session_id).session;
+        let value: Option<String> = self
+            .execute(move |mut connection| async move {
+                redis::cmd("HGET")
+                    .arg(key)
+                    .arg("unresolved_mutation")
+                    .query_async(&mut connection)
+                    .await
+            })
+            .await?;
+        value
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)
+            })
+            .transpose()
+    }
+
     async fn get_effective_action(
         &self,
         tenant_id: &TenantId,

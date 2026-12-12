@@ -105,6 +105,11 @@ enum Command {
         now: DateTime<Utc>,
         response: SyncSender<Result<GatewayActionClaimOutcome, GatewayActionCoordinationError>>,
     },
+    UnresolvedMutation {
+        tenant_id: TenantId,
+        session_id: SessionId,
+        response: SyncSender<Result<Option<ActionId>, GatewayActionCoordinationError>>,
+    },
     Get {
         tenant_id: TenantId,
         session_id: SessionId,
@@ -394,6 +399,14 @@ impl GatewayActionBlockingClient {
                                 response,
                             } => {
                                 let _ = response.send(store.claim_action(claim, now).await);
+                            }
+                            Command::UnresolvedMutation {
+                                tenant_id,
+                                session_id,
+                                response,
+                            } => {
+                                let _ = response
+                                    .send(store.unresolved_mutation(&tenant_id, &session_id).await);
                             }
                             Command::Get {
                                 tenant_id,
@@ -816,6 +829,21 @@ impl GatewayActionBlockingClient {
                 response,
             },
             ResponsePolicy::Mutation,
+        )
+    }
+
+    pub fn unresolved_mutation(
+        &self,
+        tenant_id: &TenantId,
+        session_id: &SessionId,
+    ) -> Result<Option<ActionId>, GatewayActionCoordinationError> {
+        self.submit(
+            |response| Command::UnresolvedMutation {
+                tenant_id: tenant_id.clone(),
+                session_id: session_id.clone(),
+                response,
+            },
+            ResponsePolicy::Query,
         )
     }
 

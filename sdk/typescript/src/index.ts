@@ -33,14 +33,14 @@ export type ActionType =
 
 export interface Action extends JsonObject { type: ActionType }
 export interface ActionRequest extends JsonObject { action: Action; page_id: string; if_session_incarnation: number; execution_timeout_ms: number }
-export interface ActionResponse extends JsonObject { action_id: string; status: ActionStatus; session_sequence: number; trace_id?: string; retryable?: false }
+export interface ActionResponse extends JsonObject { resolution?: "confirmed_executed" | "confirmed_not_executed" | "abandoned"; resolved_at_millis?: number; action_id: string; status: ActionStatus; session_sequence: number; trace_id?: string; retryable?: false }
 export interface ApiEnvelope<T> { data: T; trace_id: string }
 export type Isolation = "shared_context" | "tenant_dedicated_shard" | "dedicated_process" | "dedicated_worker";
 export type SessionState = "creating" | "ready" | "closing" | "closed" | "failed";
 export type SessionBackend = "chromium" | "kitesurf";
 export type SessionFeature = "navigate" | "screenshot" | "multiple_pages" | "file_transfer" | "fill_secret" | "checkpoint" | "viewer";
 export type SessionCreateBody = JsonObject & { backend?: SessionBackend; requires_file_transfer?: boolean; required_features?: SessionFeature[] };
-export interface SessionResource extends JsonObject { id: string; backend?: SessionBackend; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
+export interface SessionResource extends JsonObject { reconciliation_action_id?: string; id: string; backend?: SessionBackend; state: SessionState; lifecycle: SessionState; incarnation: number; requested_isolation: Isolation; effective_isolation: Isolation; metadata: Record<string, string>; trace_id?: string }
 export interface SessionListPage extends JsonObject { sessions: SessionResource[]; next_page_token: string | null; trace_id?: string }
 export interface PageResource extends JsonObject { id: string; session_id: string; active: boolean; target_incarnation: number; document_epoch: number; url_revision: number; trace_id?: string }
 export interface PageList extends JsonObject { pages: PageResource[]; trace_id?: string }
@@ -195,6 +195,7 @@ function wireArray(value: unknown, check: (item: unknown) => void): void { requi
 function checkSession(value: unknown): void {
   const session = wireObject(value);
   wireString(session.id);
+  if ("reconciliation_action_id" in session) wireString(session.reconciliation_action_id);
   if ("backend" in session) wireState(session.backend, SESSION_BACKENDS);
   wireState(session.state, SESSION_STATES);
   wireState(session.lifecycle, SESSION_STATES);
@@ -234,6 +235,11 @@ function checkAction(value: unknown): void {
   wireString(action.action_id);
   wireState(action.status, ACTION_STATES);
   wireInteger(action.session_sequence, 1);
+  if ("resolution" in action || "resolved_at_millis" in action) {
+    requireWire(action.status === "outcome_unknown");
+    wireState(action.resolution, new Set(["confirmed_executed", "confirmed_not_executed", "abandoned"]));
+    wireInteger(action.resolved_at_millis);
+  }
   if (action.status === "outcome_unknown") requireWire(action.retryable === false);
 }
 function checkArtifact(value: unknown): void {

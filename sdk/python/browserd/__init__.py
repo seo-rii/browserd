@@ -50,6 +50,8 @@ class ActionRequest(TypedDict):
 
 
 class ActionResponse(TypedDict):
+    resolution: NotRequired[Literal["confirmed_executed", "confirmed_not_executed", "abandoned"]]
+    resolved_at_millis: NotRequired[int]
     action_id: str
     status: ActionStatus
     session_sequence: int
@@ -64,6 +66,7 @@ OperationState = Literal["accepted", "queued", "reserving", "creating", "succeed
 
 
 class SessionResource(TypedDict):
+    reconciliation_action_id: NotRequired[str]
     backend: NotRequired[SessionBackend]
     trace_id: NotRequired[str]
     id: str

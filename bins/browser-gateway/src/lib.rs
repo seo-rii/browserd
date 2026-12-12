@@ -2708,6 +2708,7 @@ where
             );
         }
         let mut resource = SessionResource {
+            reconciliation_action_id: None,
             backend: receipt.backend,
             id: receipt.session_id.clone(),
             lifecycle: SessionLifecycle::Ready,
@@ -2945,6 +2946,14 @@ where
                 }
                 self.catalog
                     .upsert(principal.tenant_id().clone(), resource.clone(), Utc::now())?;
+                // Do not cache the action barrier in the lifecycle directory. Its authority
+                // is the action store and a resolution may come from another gateway.
+                if resource.lifecycle == SessionLifecycle::Ready {
+                    resource.reconciliation_action_id = self
+                        .actions
+                        .unresolved_mutation(principal.tenant_id(), &session_id)
+                        .map_err(action_coordination_api_error)?;
+                }
                 Ok(ApiResponse::Session(ApiEnvelope::new(resource)))
             }
             ApiRequest::DeleteSession(session_id) => {

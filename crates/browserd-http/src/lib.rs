@@ -2313,6 +2313,21 @@ pub fn render_api_response(response: ApiResponse, method: Method, path: &str) ->
                 )
                 | None => {}
             }
+            if let Some(resolution) = envelope.data().resolution() {
+                use browserd_actions::ResolutionKind;
+                let kind = match resolution.kind() {
+                    ResolutionKind::ConfirmedExecuted => "confirmed_executed",
+                    ResolutionKind::ConfirmedNotExecuted => "confirmed_not_executed",
+                    ResolutionKind::Abandoned => "abandoned",
+                };
+                // Keep the original outcome and retry policy. Caller identities and
+                // free-form verification evidence remain private.
+                data.insert("resolution".to_owned(), json!(kind));
+                data.insert(
+                    "resolved_at_millis".to_owned(),
+                    json!(resolution.resolved_at_millis()),
+                );
+            }
             // Surface the live result content of a succeeded action as parsed JSON. Absent on
             // durable re-reads, which retain only the integrity digest.
             if let Some(content) = envelope.data().result_content()

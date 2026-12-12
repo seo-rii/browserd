@@ -722,6 +722,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             );
         }
         let resource = SessionResource {
+            reconciliation_action_id: None,
             backend: proof.backend,
             id: placement.entry().key().session_id().clone(),
             lifecycle: SessionLifecycle::Ready,

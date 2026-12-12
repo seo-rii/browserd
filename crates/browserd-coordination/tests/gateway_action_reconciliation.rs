@@ -222,6 +222,22 @@ async fn unknown_mutation() -> UnknownMutation {
 async fn unresolved_mutation_blocks_only_new_mutations_until_fenced_resolution() {
     let fixture = unknown_mutation().await;
 
+    assert_eq!(
+        fixture
+            .store
+            .unresolved_mutation(&fixture.tenant_id, &fixture.session_id)
+            .await
+            .expect("session barrier"),
+        Some(fixture.action_id.clone())
+    );
+    assert_eq!(
+        fixture
+            .store
+            .unresolved_mutation(&TenantId::new(), &fixture.session_id)
+            .await
+            .expect("other tenant"),
+        None
+    );
     let exact_retry = fixture
         .store
         .claim_action(
@@ -333,6 +349,14 @@ async fn unresolved_mutation_blocks_only_new_mutations_until_fenced_resolution()
         )
         .await
         .expect("current placement and revision should resolve the uncertainty");
+    assert_eq!(
+        fixture
+            .store
+            .unresolved_mutation(&fixture.tenant_id, &fixture.session_id)
+            .await
+            .expect("cleared barrier"),
+        None
+    );
     assert_eq!(resolved.resolution(), Some(&annotation));
     assert_eq!(resolved.terminal(), fixture.snapshot.terminal());
     assert_eq!(resolved.revision(), fixture.snapshot.revision() + 1);

@@ -47,6 +47,21 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_polling_distinguishes_action_outcome_from_reconciliation(self):
+        transport = ScriptedTransport([
+            response(200, wire("session", {"reconciliation_action_id": "action-1"})),
+            response(200, wire("action_unknown", {"resolution": "confirmed_executed", "resolved_at_millis": 1234})),
+            response(200, wire("action_unknown", {"resolution": "confirmed_executed"})),
+        ])
+        client = BrowserdClient("https://api.example", transport=transport)
+        self.assertEqual(client.get_session("s")["reconciliation_action_id"], "action-1")
+        result = client.get_action("s", "action-1")
+        self.assertEqual(result["status"], "outcome_unknown")
+        self.assertEqual(result["resolution"], "confirmed_executed")
+        self.assertEqual(result["resolved_at_millis"], 1234)
+        with self.assertRaises(TransportError):
+            client.get_action("s", "action-1")
+
     def test_ambiguous_acceptance_recovers_original_key_without_retry(self):
         transport = ScriptedTransport([response(503, {"error": {
             "code": "worker_unavailable", "message": "request failed", "retryable": False,

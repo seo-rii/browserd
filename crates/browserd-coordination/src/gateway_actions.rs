@@ -1722,6 +1722,15 @@ pub trait GatewayActionCoordination: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<GatewayActionClaimOutcome, GatewayActionCoordinationError>;
 
+    /// Read the same tenant/session barrier used for mutation admission.
+    async fn unresolved_mutation(
+        &self,
+        _tenant_id: &TenantId,
+        _session_id: &SessionId,
+    ) -> Result<Option<ActionId>, GatewayActionCoordinationError> {
+        Err(GatewayActionCoordinationError::UnsupportedActionRecovery)
+    }
+
     async fn get_effective_action(
         &self,
         tenant_id: &TenantId,
@@ -3592,6 +3601,22 @@ impl GatewayActionCoordination for MemoryGatewayActionStore {
             .map_err(|_| GatewayActionCoordinationError::LockUnavailable)?;
         self.reject_legacy_admission(&state)?;
         self.claim_action_locked(&mut state, claim, now)
+    }
+
+    async fn unresolved_mutation(
+        &self,
+        tenant_id: &TenantId,
+        session_id: &SessionId,
+    ) -> Result<Option<ActionId>, GatewayActionCoordinationError> {
+        let state = self
+            .database
+            .gateway_actions
+            .lock()
+            .map_err(|_| GatewayActionCoordinationError::LockUnavailable)?;
+        Ok(state
+            .sessions
+            .get(&(tenant_id.clone(), session_id.clone()))
+            .and_then(|session| session.unresolved_mutation.clone()))
     }
 
     async fn get_effective_action(

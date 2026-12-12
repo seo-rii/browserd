@@ -605,3 +605,18 @@ test("acceptance timeouts return the original key without automatic resubmission
   });
   assert.equal(transport.calls.length, 1);
 });
+
+test("polling exposes reconciliation state without changing the original outcome", async () => {
+  const transport = scripted([
+    jsonResponse(200, wire("session", { reconciliation_action_id: "action-1" })),
+    jsonResponse(200, wire("action_unknown", { resolution: "confirmed_executed", resolved_at_millis: 1234 })),
+    jsonResponse(200, wire("action_unknown", { resolution: "confirmed_executed" })),
+  ]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  assert.equal((await client.getSession("s")).reconciliation_action_id, "action-1");
+  const result = await client.getAction("s", "action-1");
+  assert.equal(result.status, "outcome_unknown");
+  assert.equal(result.resolution, "confirmed_executed");
+  assert.equal(result.resolved_at_millis, 1234);
+  await assert.rejects(client.getAction("s", "action-1"), TransportError);
+});

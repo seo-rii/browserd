@@ -80,6 +80,7 @@ impl RuntimeApiBackend for RecordingRuntime {
     ) -> RuntimeCreateResult {
         self.calls.fetch_add(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
+            reconciliation_action_id: None,
             backend: request.backend.unwrap_or_default(),
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
@@ -610,6 +611,7 @@ fn expired_dispatch_lease_has_one_recovery_owner_and_persists_the_terminal_resul
         CoordinationActorConfig::new(32, 8, Duration::from_secs(1), Duration::from_secs(1))?,
     )?;
     let recovered_session = SessionResource {
+        reconciliation_action_id: None,
         backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
@@ -729,6 +731,7 @@ fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
     let database = MemoryCoordinationDatabase::default();
     let coordination = actor(database.clone());
     let session = SessionResource {
+        reconciliation_action_id: None,
         backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
         lifecycle: SessionLifecycle::Ready,
@@ -866,6 +869,7 @@ impl RuntimeApiBackend for SlowRuntime {
         thread::sleep(Duration::from_millis(500));
         self.active.fetch_sub(1, Ordering::SeqCst);
         RuntimeCreateResult::Succeeded(SessionResource {
+            reconciliation_action_id: None,
             backend: browserd_core::SessionBackend::Chromium,
             id: SessionId::new(),
             lifecycle: SessionLifecycle::Ready,
@@ -1041,6 +1045,7 @@ impl RuntimeApiBackend for DeferredManagedRuntime {
             };
         }
         RuntimeCreateResult::Succeeded(SessionResource {
+            reconciliation_action_id: None,
             backend: browserd_core::SessionBackend::Chromium,
             id: self.session.clone(),
             lifecycle: SessionLifecycle::Ready,

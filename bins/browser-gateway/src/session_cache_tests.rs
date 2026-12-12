@@ -60,6 +60,7 @@ fn record(
         },
         action_placement: placement,
         resource: SessionResource {
+            reconciliation_action_id: None,
             backend: browserd_core::SessionBackend::Chromium,
             id: session,
             lifecycle,

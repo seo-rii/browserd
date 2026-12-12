@@ -1108,6 +1108,8 @@ impl SessionCreateResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionResource {
+    /// Populated on individual session reads when a mutation blocks further writes.
+    pub reconciliation_action_id: Option<ActionId>,
     pub backend: browserd_core::SessionBackend,
     pub id: SessionId,
     pub lifecycle: SessionLifecycle,
@@ -1135,7 +1137,7 @@ impl SessionResource {
             IsolationProfile::DedicatedProcess => "dedicated_process",
             IsolationProfile::DedicatedWorker => "dedicated_worker",
         };
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "id": self.id,
             "backend": self.backend,
             "state": lifecycle,
@@ -1144,7 +1146,11 @@ impl SessionResource {
             "requested_isolation": isolation_name(self.requested_isolation),
             "effective_isolation": isolation_name(self.effective_isolation),
             "metadata": self.metadata,
-        })
+        });
+        if let Some(id) = &self.reconciliation_action_id {
+            value["reconciliation_action_id"] = serde_json::json!(id);
+        }
+        value
     }
 }
 
@@ -3461,6 +3467,7 @@ where
                     })
                 })?;
             Some(SessionResource {
+                reconciliation_action_id: None,
                 backend,
                 id: stored_id,
                 lifecycle,
