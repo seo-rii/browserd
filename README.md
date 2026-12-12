@@ -793,9 +793,11 @@ resource limits, live sessions, queued operations and retained operations. Names
 limits bound retained records, queued/live operations, queued tenants and aggregate
 resources. Admission keeps FIFO order within each tenant and persistent weighted
 deficits; each pass examines at most 64 tenant heads and 32 worker candidates.
-Deficit credit is capped at the maximum cost, 64. The gateway observes one bounded
-worker page and can advance at most 64 virtual fairness rounds per request, so
-a weight-one tenant can admit a cost-64 request within its original deadline.
+Deficit credit is capped at the maximum cost, 64. The gateway returns the queued
+operation after durable admission. An independent worker observer refreshes
+capacity, and the scheduler advances up to eight fairness rounds per half-second
+tick while demand is pending. See [fleet recovery](docs/fleet-recovery.md) for
+polling, maintenance, retention and upgrade details.
 Placement maximizes the smallest free-to-capacity ratio across nonzero resource
 dimensions, including unacknowledged reservation debits. Equal scores rotate
 through the persisted worker cursor; larger inventories rotate bounded pages.
