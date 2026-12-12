@@ -63,6 +63,14 @@ on the same managed Redis namespace. New writers maintain placement, lease,
 cleanup and retention indexes together with their admission changes. Admission
 records can contain additional fields that older strict decoders reject.
 
+New admissions keep the session listing fields in Redis for the lifetime of the
+directory entry. Legacy admissions still need the PostgreSQL create operation to
+reconstruct those fields. The index migration cannot restore a request that has
+already been purged. Keep the original create operation available through the
+active session and its close, as worker token reconstruction for renewal and
+close also uses that request. The compact cleanup acknowledgement can be sent
+after the original operation expires.
+
 On first connection to an existing namespace, the gateway walks retained
 admissions in revision-checked batches of 64 to populate the indexes. It
 persists the migration cursor after each batch. Allow extra startup time for
