@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sessionPage } from "../session-page.mjs";
 
-function session({ onPageState, onActive } = {}) {
+function session({ onPageState, onActive, onNavigate } = {}) {
   const target = { type: "page", url: "about:blank", sessions: new Set(["attached"]), loaderId: "initial",
     frameId: "frame", viewportWidth: 1024, viewportHeight: 768,
     frames: new Map(), navigationHistoryIndex: 0, nextNavigationHistoryId: 2, navigateGeneration: 0 };
@@ -24,6 +24,7 @@ function session({ onPageState, onActive } = {}) {
     target.loaderId = loaderId;
     target.nextNavigationHistoryId++;
     target.frames.set("frame", { loaderId, lifecycle: "load" });
+    onNavigate?.(target);
     return { loaderId, frameId: "frame" };
   }, () => scope, async () => { onActive?.(); return active; });
   return { calls, target, browser: ctx.browser, revoke: () => { active = false; },
@@ -234,4 +235,24 @@ test("a snapshot exceeding the JSON budget leaves its document usable", async ()
   assert.equal(next.nodes[0].name, name);
   assert.equal(pin.issued.get(2), "button");
   assert.equal(rects, 1);
+});
+
+test("navigation and load spend one caller budget and an expired request is never replayed", async t => {
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  for (const timeoutMs of [15_000, 10_000]) {
+    const { call, calls } = session({ onNavigate(target) {
+      now += 7_000;
+      const frame = target.frames.get("frame");
+      frame.lifecycle = "dcl";
+      queueMicrotask(() => { now += 5_000; frame.lifecycle = "load"; });
+    } });
+    const { token } = (await call("inspect")).result;
+    const params = { token, timeoutMs, url: "https://example.com/" };
+    if (timeoutMs === 15_000) assert.equal((await call("navigate", params)).result.ok, true);
+    else await assert.rejects(call("navigate", params), /incomplete/);
+    await assert.rejects(call("navigate", params));
+    assert.equal(calls.length, 1);
+    assert.notEqual((await call("inspect")).result.token, token);
+  }
 });

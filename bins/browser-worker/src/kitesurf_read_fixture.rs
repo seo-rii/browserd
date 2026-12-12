@@ -458,9 +458,11 @@ impl BrowserDriver for KitesurfDriver {
                 }
                 Operation::Read(field) => owner.read_fixture_field(&guard, field).await,
                 Operation::Navigate(url, wait) => {
-                    owner.navigate_session(&guard, Some((&url, wait))).await
+                    owner
+                        .navigate_session_until(&guard, Some((&url, wait)), deadline)
+                        .await
                 }
-                Operation::Reload => owner.navigate_session(&guard, None).await,
+                Operation::Reload => owner.navigate_session_until(&guard, None, deadline).await,
             })
         });
         let value = match result {

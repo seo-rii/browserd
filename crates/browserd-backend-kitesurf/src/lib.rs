@@ -332,6 +332,16 @@ impl KitesurfPage {
         guard: &FixtureReadGuard,
         destination: Option<(&str, &str)>,
     ) -> Result<Value, ObservationError> {
+        self.navigate_session_until(guard, destination, std::time::Instant::now() + DEADLINE)
+            .await
+    }
+
+    pub async fn navigate_session_until(
+        &mut self,
+        guard: &FixtureReadGuard,
+        destination: Option<(&str, &str)>,
+        deadline: std::time::Instant,
+    ) -> Result<Value, ObservationError> {
         let mut params = json!({"targetId":self.target_id, "token":guard.token});
         let method = if let Some((url, wait)) = destination {
             params["url"] = json!(url);
@@ -340,7 +350,9 @@ impl KitesurfPage {
         } else {
             "Kitesurf.reloadBrowserdPage"
         };
-        let result = self.command(method, params, Route::Page).await?;
+        let result = self
+            .command_until(method, params, Route::Page, deadline)
+            .await?;
         if result != json!({"ok":true}) {
             return Err(ObservationError::InvalidResult);
         }
@@ -721,9 +733,25 @@ impl KitesurfPage {
         params: Value,
         route: Route,
     ) -> Result<Value, ObservationError> {
+        self.command_until(method, params, route, std::time::Instant::now() + DEADLINE)
+            .await
+    }
+
+    async fn command_until(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        route: Route,
+        deadline: std::time::Instant,
+    ) -> Result<Value, ObservationError> {
         if let Some(id) = self.pending_node_release.take() {
             match self
-                .send_command("Runtime.releaseObject", json!({"objectId":id}), Route::Page)
+                .send_command(
+                    "Runtime.releaseObject",
+                    json!({"objectId":id}),
+                    Route::Page,
+                    deadline,
+                )
                 .await
             {
                 // A matching rejection also finishes the release request on this connection.
@@ -731,7 +759,19 @@ impl KitesurfPage {
                 Err(error) => return Err(error),
             }
         }
-        self.send_command(method, params, route).await
+        if matches!(
+            method,
+            "Kitesurf.navigateBrowserdPage" | "Kitesurf.reloadBrowserdPage"
+        ) {
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis();
+            if remaining == 0 {
+                return Err(ObservationError::Timeout);
+            }
+            params["timeoutMs"] = json!(remaining.min(300_000));
+        }
+        self.send_command(method, params, route, deadline).await
     }
 
     async fn send_command(
@@ -739,7 +779,11 @@ impl KitesurfPage {
         method: &str,
         params: Value,
         route: Route,
+        deadline: std::time::Instant,
     ) -> Result<Value, ObservationError> {
+        if std::time::Instant::now() >= deadline {
+            return Err(ObservationError::Timeout);
+        }
         // Moving the socket into the future also fences cancellation between send and reply.
         let mut socket = self.socket.take().ok_or(ObservationError::Disconnected)?;
         let id = self.next_id;
@@ -753,7 +797,7 @@ impl KitesurfPage {
             command = command.with_session_id(session);
         }
         let message = serde_json::to_string(&command).map_err(|_| ObservationError::Protocol)?;
-        let result = timeout(DEADLINE, async {
+        let result = tokio::time::timeout_at(deadline.into(), async {
             socket
                 .send(Message::text(message))
                 .await

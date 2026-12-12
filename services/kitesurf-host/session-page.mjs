@@ -26,6 +26,7 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       "Kitesurf.navigateBrowserdPage", "Kitesurf.reloadBrowserdPage"].includes(req.method)) {
       return { handled: false };
     }
+    const started = Date.now();
     const scope = lease();
     if (!scope || !validGeneration(scope.generation) || typeof scope.instanceId !== "string" ||
         typeof scope.leaseId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(scope.leaseId) ||
@@ -97,8 +98,10 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
     }
 
     const navigate = req.method === "Kitesurf.navigateBrowserdPage";
-    const { url, waitUntil = "load" } = req.params;
-    if ((navigate && !allowedPage(url)) || !["load", "domcontentloaded"].includes(waitUntil)) {
+    const { url, waitUntil = "load", timeoutMs = 10_000 } = req.params;
+    const deadline = started + timeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000 || Date.now() >= deadline ||
+        (navigate && !allowedPage(url)) || !["load", "domcontentloaded"].includes(waitUntil)) {
       throw new Error("invalid browserd navigation");
     }
     // Consume once before dispatch. Never retry a navigation after an unknown reply.
@@ -111,16 +114,16 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
           target.frameId !== response.frameId) throw new Error("browserd navigation failed");
       const currentFrame = () => connected() && target.loaderId === response.loaderId &&
         target.frameId === response.frameId ? target.frames.get(response.frameId) : undefined;
-      const deadline = Date.now() + 10_000;
       for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("browserd navigation incomplete");
         const frame = currentFrame();
         if (frame?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
         if (frame.lifecycle === "load" || waitUntil === "domcontentloaded" && frame.lifecycle === "dcl") break;
-        if (Date.now() >= deadline) throw new Error("browserd navigation incomplete");
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 20)));
       }
       await requireActive();
-      if (currentFrame()?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
+      if (Date.now() >= deadline || currentFrame()?.loaderId !== response.loaderId) throw new Error("browserd navigation replaced");
       return { handled: true, result: { ok: true } };
     } finally { dispatching = false; }
   };
