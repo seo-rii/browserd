@@ -733,12 +733,7 @@ impl RuntimeApiBackend for AmbiguousOnceRuntime {
     }
 }
 
-#[test]
-fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
--> Result<(), Box<dyn Error>> {
-    const RECOVERY_CALLERS: usize = 8;
-    let database = MemoryCoordinationDatabase::default();
-    let coordination = actor(database.clone());
+fn ambiguous_once_runtime() -> Arc<AmbiguousOnceRuntime> {
     let session = SessionResource {
         backend: browserd_core::SessionBackend::Chromium,
         id: SessionId::new(),
@@ -748,11 +743,21 @@ fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
         effective_isolation: browserd_core::IsolationProfile::SharedContext,
         metadata: Default::default(),
     };
-    let runtime = Arc::new(AmbiguousOnceRuntime {
+    Arc::new(AmbiguousOnceRuntime {
         calls: Mutex::new(Vec::new()),
         first: AtomicBool::new(true),
-        session: session.clone(),
-    });
+        session,
+    })
+}
+
+#[test]
+fn ambiguous_worker_error_preserves_the_dispatch_lease_for_one_expiry_recovery()
+-> Result<(), Box<dyn Error>> {
+    const RECOVERY_CALLERS: usize = 8;
+    let database = MemoryCoordinationDatabase::default();
+    let coordination = actor(database.clone());
+    let runtime = ambiguous_once_runtime();
+    let session = runtime.session.clone();
     let router = Arc::new(DurableApiRouter::with_dispatch_lease_duration(
         Arc::clone(&runtime),
         coordination,
@@ -984,19 +989,7 @@ fn expired_create_lease_after_deadline_recovers_only_the_retained_receipt()
         Duration::from_secs(30),
         accepted + chrono::Duration::milliseconds(20),
     )?;
-    let runtime = Arc::new(AmbiguousOnceRuntime {
-        calls: Mutex::new(Vec::new()),
-        first: AtomicBool::new(true),
-        session: SessionResource {
-            backend: browserd_core::SessionBackend::Chromium,
-            id: SessionId::new(),
-            lifecycle: SessionLifecycle::Ready,
-            incarnation: 1,
-            requested_isolation: browserd_core::IsolationProfile::SharedContext,
-            effective_isolation: browserd_core::IsolationProfile::SharedContext,
-            metadata: Default::default(),
-        },
-    });
+    let runtime = ambiguous_once_runtime();
     let router = DurableApiRouter::new(Arc::clone(&runtime), coordination);
     let ApiResponse::Operation(response) =
         router.execute(&principal, ApiRequest::GetOperation(operation_id))?
@@ -1443,19 +1436,7 @@ fn reconciliation_continues_after_ambiguous_create_and_reaches_next_page()
         )?;
         ids.push(id);
     }
-    let runtime = Arc::new(AmbiguousOnceRuntime {
-        calls: Mutex::new(Vec::new()),
-        first: AtomicBool::new(true),
-        session: SessionResource {
-            backend: browserd_core::SessionBackend::Chromium,
-            id: SessionId::new(),
-            lifecycle: SessionLifecycle::Ready,
-            incarnation: 1,
-            requested_isolation: browserd_core::IsolationProfile::SharedContext,
-            effective_isolation: browserd_core::IsolationProfile::SharedContext,
-            metadata: Default::default(),
-        },
-    });
+    let runtime = ambiguous_once_runtime();
     let router = DurableApiRouter::new(Arc::clone(&runtime), coordination);
     assert!(router.reconcile_pending(64).is_err());
     assert_eq!(
