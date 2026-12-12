@@ -680,3 +680,102 @@ fn admitted_actor_mutation_survives_timeout_and_last_client_disconnect() {
         .unwrap();
     assert_eq!(snapshot.endpoint_ref().revision(), 1);
 }
+
+#[tokio::test]
+async fn acknowledged_history_does_not_block_the_next_delivery_or_lose_retries() {
+    let f = Fixture::new(WebhookStoreConfig::default());
+    f.registered().await;
+    let mut first = None;
+    for revision in 1..=257 {
+        let event = f.event(revision).await;
+        let lease = cases::claim(&f.store).await;
+        assert_eq!(lease.event_id(), event.event_id());
+        let result = f
+            .store
+            .finish_attempt(
+                &lease,
+                WebhookAttemptOutcome::Delivered { status_code: 200 },
+            )
+            .await
+            .unwrap();
+        first.get_or_insert((lease, result));
+    }
+    let (lease, first_result) = first.unwrap();
+    let repeated = f
+        .store
+        .finish_attempt(
+            &lease,
+            WebhookAttemptOutcome::Delivered { status_code: 200 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated, first_result);
+    assert_eq!(
+        f.store
+            .get_endpoint(&f.tenant)
+            .await
+            .unwrap()
+            .unwrap()
+            .cursor()
+            .position(),
+        257
+    );
+}
+
+#[tokio::test]
+async fn deleting_releases_only_the_live_slot_and_reactivation_rechecks_capacity() {
+    let f = Fixture::new(WebhookStoreConfig::new(1, 128, 4096, 256, 16 * 1024 * 1024, 8).unwrap());
+    let initial = f.registered().await;
+    let binding = cases::binding(&f.tenant, &f.principal, "delete");
+    let deleted = f
+        .store
+        .delete_endpoint(initial.endpoint_ref(), binding.clone())
+        .await
+        .unwrap();
+    let next_tenant = TenantId::new();
+    let second = f
+        .store
+        .put_endpoint(cases::put(
+            &next_tenant,
+            &f.principal,
+            "other",
+            None,
+            "https://receiver.example/two",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store
+            .delete_endpoint(initial.endpoint_ref(), binding)
+            .await
+            .unwrap(),
+        deleted
+    );
+    let recreate = cases::put(
+        &f.tenant,
+        &f.principal,
+        "again",
+        Some(deleted.endpoint_ref().revision()),
+        "https://receiver.example/one",
+    );
+    assert_eq!(
+        f.store.put_endpoint(recreate.clone()).await.unwrap_err(),
+        WebhookStoreError::Capacity
+    );
+    f.store
+        .delete_endpoint(
+            second.endpoint_ref(),
+            cases::binding(&next_tenant, &f.principal, "delete"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store
+            .put_endpoint(recreate)
+            .await
+            .unwrap()
+            .endpoint_ref()
+            .endpoint_id(),
+        initial.endpoint_ref().endpoint_id()
+    );
+}
