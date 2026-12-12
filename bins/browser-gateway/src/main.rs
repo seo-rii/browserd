@@ -234,7 +234,8 @@ async fn main() -> anyhow::Result<()> {
         }
         runtime = runtime.with_fleet(fleet.inventory(clients)?, coordination.clone());
     }
-    let runtime = Arc::new(runtime);
+    let readiness = Arc::new(GatewayReadiness::new());
+    let runtime = Arc::new(runtime.with_progress(Arc::clone(&readiness)));
     let recovery_runtime = Arc::clone(&runtime);
     let managed_fleet = fleet_config.is_some();
     tokio::task::spawn_blocking(move || {
@@ -258,7 +259,6 @@ async fn main() -> anyhow::Result<()> {
         api = api.with_webhooks(webhook_api.clone());
     }
     let api = Arc::new(api);
-    let readiness = Arc::new(GatewayReadiness::new());
     readiness.set_worker_ready(initially_worker_ready);
     readiness.set_coordination_ready(true);
 
@@ -295,7 +295,6 @@ async fn main() -> anyhow::Result<()> {
     // Lease maintenance is separate from slow worker discovery/outbox work. A started pass
     // retains its runtime through cancellation; Skip plus awaiting the pass prevents overlap.
     let fleet_monitor = {
-        let health = Arc::clone(&readiness);
         let runtime = Arc::clone(&runtime);
         let shutdown = shutdown_token.clone();
         tokio::spawn(async move {
@@ -306,9 +305,7 @@ async fn main() -> anyhow::Result<()> {
                 let runtime = Arc::clone(&runtime);
                 let pass = tokio::task::spawn_blocking(move || runtime.maintain_fleet_leases(16));
                 tokio::select! {biased;()=shutdown.cancelled()=>break,result=pass=>{
-                    let report=result.ok().and_then(Result::ok);
-                    if report.is_none(){eprintln!("browser gateway fleet lease maintenance remains pending");}
-                    health.record_fleet(report);
+                    if !matches!(result,Ok(Ok(_))){eprintln!("browser gateway fleet lease maintenance remains pending");}
                 }}
             }
         })

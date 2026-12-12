@@ -338,6 +338,7 @@ pub struct GatewayWorkerRuntime<C> {
     /// Optional durable event outbox (BRD-017). When present, each terminal action transition is
     /// recorded here for at-least-once tenant notification; absent, the runtime behaves as before.
     outbox: Option<EventOutboxBlockingClient>,
+    progress: Option<Arc<GatewayReadiness>>,
     event_scan: Mutex<GatewayEventScanCursor>,
     recovery_scan: Mutex<GatewayActionRecoveryCursor>,
     recovery_running: AtomicBool,
@@ -532,6 +533,7 @@ impl<C> GatewayWorkerRuntime<C> {
             durable_sessions: false,
             safety: None,
             outbox: None,
+            progress: None,
             event_scan: Mutex::new(GatewayEventScanCursor::default()),
             recovery_scan: Mutex::new(GatewayActionRecoveryCursor::default()),
             recovery_running: AtomicBool::new(false),
@@ -550,6 +552,12 @@ impl<C> GatewayWorkerRuntime<C> {
             notification_scan: Mutex::new(notifications::NotificationRelayCursor::default()),
             notification_running: AtomicBool::new(false),
         })
+    }
+
+    #[must_use]
+    pub fn with_progress(mut self, health: Arc<GatewayReadiness>) -> Self {
+        self.progress = Some(health);
+        self
     }
 
     /// Attach the sink for the action store's durable pending-event journal. A sink failure
