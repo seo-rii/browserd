@@ -150,3 +150,7 @@ retrieving stored artifacts works with either engine.
 For an explicit engine, pass `"backend": "kitesurf"` or `"backend": "chromium"`.
 Use Chromium for checkpoints and viewer control. When retrying with the same
 idempotency key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
+
+## Webhook management
+
+Use `getWebhookEndpoint`, `putWebhookEndpoint`, `resumeWebhookEndpoint` and `deleteWebhookEndpoint` to manage the tenant webhook. Supply `expected_revision` when replacing, resuming or deleting an endpoint. Each mutation generates an idempotency key unless you pass one. Reuse the original key and body when recovering an uncertain write. Only PUT returns `signing_secret`. Store it privately and keep it out of logs.

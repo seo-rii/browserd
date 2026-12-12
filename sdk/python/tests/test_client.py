@@ -47,6 +47,36 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_webhook_management_preserves_revision_and_uses_idempotent_writes(self):
+        import uuid
+
+        data = {
+            "id": "test", "url": "https://example.test/", "revision": 1, "status": "active",
+            "failure_count": 0, "cursor": 0, "suspension_reason": None, "gap_observation": None,
+            "signing_key_id": "key", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }
+        envelope = {"data": data, "trace_id": "test"}
+        registered = {**envelope, "data": {**data, "signing_secret": "test-only"}}
+        transport = ScriptedTransport([response(200, wire) for wire in (
+            envelope, registered, envelope, envelope, registered, envelope,
+        )])
+        client = BrowserdClient("https://api.example", transport=transport)
+        self.assertEqual(client.get_webhook_endpoint()["revision"], 1)
+        self.assertIn("signing_secret", client.put_webhook_endpoint({"url": data["url"]}))
+        resume = {"expected_revision": 1, "mode": {"type": "continue"}}
+        client.resume_webhook_endpoint(resume)
+        client.delete_webhook_endpoint({"expected_revision": 2})
+        self.assertEqual([call[0] for call in transport.calls], ["GET", "PUT", "POST", "DELETE"])
+        self.assertTrue(transport.calls[2][1].endswith("/v1/webhook-endpoint/resume"))
+        self.assertEqual(json.loads(transport.calls[2][3]), resume)
+        self.assertEqual(json.loads(transport.calls[3][3]), {"expected_revision": 2})
+        keys = {uuid.UUID(call[2]["Idempotency-Key"]) for call in transport.calls[1:]}
+        self.assertEqual(len(keys), 3)
+        with self.assertRaises(TransportError):
+            client.get_webhook_endpoint()
+        with self.assertRaises(DispatchUncertainError):
+            client.put_webhook_endpoint({"url": data["url"]})
+
     def test_default_transport_exposes_scoped_cookie_to_websocket_client(self):
         from urllib.request import Request
 

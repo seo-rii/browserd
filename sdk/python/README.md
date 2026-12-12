@@ -175,3 +175,7 @@ if not handshake.has_header("Cookie"):
     raise RuntimeError("No viewer cookie matches the secure WebSocket URL")
 # Connect using handshake.full_url and dict(handshake.header_items()).
 ```
+
+## Webhook management
+
+Use `get_webhook_endpoint`, `put_webhook_endpoint`, `resume_webhook_endpoint` and `delete_webhook_endpoint` to manage the tenant webhook. Supply `expected_revision` when replacing, resuming or deleting an endpoint. Each mutation generates an idempotency key unless you pass one. Reuse the original key and body when recovering an uncertain write. Only PUT returns `signing_secret`. Store it privately and keep it out of logs.

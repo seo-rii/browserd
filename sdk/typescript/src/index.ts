@@ -121,6 +121,26 @@ export class EventGapError extends Error {
   }
 }
 
+export interface WebhookEndpoint extends JsonObject {
+  id: string;
+  revision: number;
+  url: string;
+  status: "active" | "suspended" | "deleted";
+  cursor: number;
+  failure_count: number;
+  suspension_reason: "operator" | "consecutive_failures" | "event_gap" | null;
+  gap_observation: { pruned_through: number; tail: number } | null;
+  signing_key_id: string;
+  created_at: string;
+  updated_at: string;
+  trace_id: string;
+}
+
+export type RegisteredWebhook = WebhookEndpoint & { signing_secret: string };
+export type WebhookResumeMode =
+  | { type: "continue" }
+  | { type: "accept_gap_to_tail"; expected_pruned_through: number; expected_tail: number };
+
 export interface ClientOptions {
   baseUrl: string;
   token?: string;
@@ -265,6 +285,20 @@ function decodeSuccess(value: unknown, method: string, path: string): JsonObject
   let result = data;
   if (parts[1] === "operations" || (parts.length === 2 && parts[1] === "sessions" && method === "POST")) {
     result = wireObject(data.operation); checkOperation(result);
+  } else if (parts[1] === "webhook-endpoint") {
+    for (const field of ["id", "url", "signing_key_id", "created_at", "updated_at"]) wireString(data[field]);
+    wireInteger(data.revision, 1);
+    wireInteger(data.cursor, 0);
+    wireInteger(data.failure_count, 0);
+    wireState(data.status, new Set(["active", "suspended", "deleted"]));
+    if (data.suspension_reason !== null) wireState(data.suspension_reason, new Set(["operator", "consecutive_failures", "event_gap"]));
+    if (data.gap_observation !== null) {
+      const gap = wireObject(data.gap_observation);
+      wireInteger(gap.pruned_through, 0);
+      wireInteger(gap.tail, 0);
+    }
+    if (method === "PUT") wireString(data.signing_secret);
+    else requireWire(!Object.hasOwn(data, "signing_secret"));
   } else if (parts[1] === "events") {
     wireArray(data.events, checkEvent); requireWire(typeof data.gap === "boolean"); wireCursor(data.next_cursor);
   } else if (parts[1] === "approvals") {
@@ -325,6 +359,22 @@ export class BrowserdClient {
     this.maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.retryBaseMs = Math.max(0, options.retryBaseMs ?? 100);
     this.customSleep = options.sleep;
+  }
+
+  async getWebhookEndpoint(options: Pick<RequestOptions, "requestId"> = {}): Promise<WebhookEndpoint> {
+    return this.request("GET", "/v1/webhook-endpoint", { replay: "read", ...options });
+  }
+
+  async putWebhookEndpoint(body: { url: string; expected_revision?: number }, options: Omit<RequestOptions, "waitMs"> = {}): Promise<RegisteredWebhook> {
+    return this.request("PUT", "/v1/webhook-endpoint", { body, replay: "pre-dispatch", ...options });
+  }
+
+  async deleteWebhookEndpoint(body: { expected_revision: number }, options: Omit<RequestOptions, "waitMs"> = {}): Promise<WebhookEndpoint> {
+    return this.request("DELETE", "/v1/webhook-endpoint", { body, replay: "pre-dispatch", ...options });
+  }
+
+  async resumeWebhookEndpoint(body: { expected_revision: number; mode: WebhookResumeMode }, options: Omit<RequestOptions, "waitMs"> = {}): Promise<WebhookEndpoint> {
+    return this.request("POST", "/v1/webhook-endpoint/resume", { body, replay: "pre-dispatch", ...options });
   }
 
   async createSession(body: SessionCreateBody, options: Omit<RequestOptions, "waitMs"> = {}): Promise<Operation> {

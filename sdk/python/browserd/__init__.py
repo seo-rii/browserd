@@ -323,6 +323,54 @@ def _urllib_transport(
         )
 
 
+class WebhookGap(TypedDict):
+    pruned_through: int
+    tail: int
+
+
+class WebhookEndpoint(TypedDict):
+    id: str
+    revision: int
+    url: str
+    status: Literal["active", "suspended", "deleted"]
+    cursor: int
+    failure_count: int
+    suspension_reason: Literal["operator", "consecutive_failures", "event_gap"] | None
+    gap_observation: WebhookGap | None
+    signing_key_id: str
+    created_at: str
+    updated_at: str
+    trace_id: str
+
+
+class RegisteredWebhook(WebhookEndpoint):
+    signing_secret: str
+
+
+class WebhookPutBody(TypedDict):
+    url: str
+    expected_revision: NotRequired[int]
+
+
+class WebhookDeleteBody(TypedDict):
+    expected_revision: int
+
+
+class WebhookContinue(TypedDict):
+    type: Literal["continue"]
+
+
+class WebhookAcceptGap(TypedDict):
+    type: Literal["accept_gap_to_tail"]
+    expected_pruned_through: int
+    expected_tail: int
+
+
+class WebhookResumeBody(TypedDict):
+    expected_revision: int
+    mode: WebhookContinue | WebhookAcceptGap
+
+
 class BrowserdClient:
     def __init__(
         self,
@@ -369,6 +417,47 @@ class BrowserdClient:
         self.max_retries = max(0, max_retries)
         self.retry_base = max(0.0, retry_base)
         self.sleep = sleep
+
+    def get_webhook_endpoint(self, *, request_id: str | None = None) -> WebhookEndpoint:
+        return cast(WebhookEndpoint, self._request(
+            "GET", "/v1/webhook-endpoint", replay="read", request_id=request_id,
+        ))
+
+    def put_webhook_endpoint(
+        self,
+        body: WebhookPutBody,
+        *,
+        request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> RegisteredWebhook:
+        return cast(RegisteredWebhook, self._request(
+            "PUT", "/v1/webhook-endpoint", body=body, replay="pre-dispatch",
+            request_id=request_id, idempotency_key=idempotency_key,
+        ))
+
+    def delete_webhook_endpoint(
+        self,
+        body: WebhookDeleteBody,
+        *,
+        request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> WebhookEndpoint:
+        return cast(WebhookEndpoint, self._request(
+            "DELETE", "/v1/webhook-endpoint", body=body, replay="pre-dispatch",
+            request_id=request_id, idempotency_key=idempotency_key,
+        ))
+
+    def resume_webhook_endpoint(
+        self,
+        body: WebhookResumeBody,
+        *,
+        request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> WebhookEndpoint:
+        return cast(WebhookEndpoint, self._request(
+            "POST", "/v1/webhook-endpoint/resume", body=body, replay="pre-dispatch",
+            request_id=request_id, idempotency_key=idempotency_key,
+        ))
 
     def create_session(
         self,
@@ -984,6 +1073,11 @@ class BrowserdClient:
 
 
 __all__ = [
+    "WebhookEndpoint",
+    "RegisteredWebhook",
+    "WebhookPutBody",
+    "WebhookDeleteBody",
+    "WebhookResumeBody",
     "ArtifactState",
     "ViewerTicketIssued",
     "SessionState",

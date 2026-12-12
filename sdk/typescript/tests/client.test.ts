@@ -562,3 +562,29 @@ test("event resume surfaces retention gaps instead of silently skipping state", 
     }
   }, (error: unknown) => error instanceof EventGapError && error.latestCursor === "cur-latest");
 });
+
+test("webhook mutations preserve revisions and only PUT receives a signing secret", async () => {
+  const data = {
+    id: "test", url: "https://example.test/", revision: 1, status: "active", failure_count: 0, cursor: 0,
+    suspension_reason: null, gap_observation: null, signing_key_id: "key",
+    created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+  };
+  const envelope = { data, trace_id: "test" };
+  const registered = { ...envelope, data: { ...data, signing_secret: "test-only" } };
+  const transport = scripted([envelope, registered, envelope, envelope, registered, envelope].map((wire) => jsonResponse(200, wire)));
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  assert.equal((await client.getWebhookEndpoint()).revision, 1);
+  assert.ok((await client.putWebhookEndpoint({ url: data.url })).signing_secret);
+  const resume = { expected_revision: 1, mode: { type: "continue" as const } };
+  await client.resumeWebhookEndpoint(resume);
+  await client.deleteWebhookEndpoint({ expected_revision: 2 });
+  assert.deepEqual(transport.calls.map(({ init }) => init.method), ["GET", "PUT", "POST", "DELETE"]);
+  assert.ok(transport.calls[2].url.endsWith("/v1/webhook-endpoint/resume"));
+  assert.deepEqual(JSON.parse(String(transport.calls[2].init.body)), resume);
+  assert.deepEqual(JSON.parse(String(transport.calls[3].init.body)), { expected_revision: 2 });
+  const keys = transport.calls.slice(1).map(({ init }) => new Headers(init.headers).get("idempotency-key"));
+  assert.ok(keys.every(Boolean));
+  assert.equal(new Set(keys).size, 3);
+  await assert.rejects(client.getWebhookEndpoint(), TransportError);
+  await assert.rejects(client.putWebhookEndpoint({ url: data.url }), DispatchUncertainError);
+});

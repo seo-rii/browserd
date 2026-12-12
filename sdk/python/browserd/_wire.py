@@ -152,6 +152,24 @@ def decode_success(value: Any, method: str, path: str) -> dict[str, Any]:
     if parts[1] == "operations" or (len(parts) == 2 and parts[1] == "sessions" and method == "POST"):
         result = obj(data.get("operation"))
         operation(result)
+    elif parts[1] == "webhook-endpoint":
+        for field in ("id", "url", "signing_key_id", "created_at", "updated_at"):
+            string(data.get(field))
+        integer(data.get("revision"), 1)
+        integer(data.get("cursor"))
+        integer(data.get("failure_count"))
+        state(data.get("status"), {"active", "suspended", "deleted"})
+        require("suspension_reason" in data and "gap_observation" in data)
+        if data["suspension_reason"] is not None:
+            state(data["suspension_reason"], {"operator", "consecutive_failures", "event_gap"})
+        if data["gap_observation"] is not None:
+            gap = obj(data["gap_observation"])
+            integer(gap.get("pruned_through"))
+            integer(gap.get("tail"))
+        if method == "PUT":
+            string(data.get("signing_secret"))
+        else:
+            require("signing_secret" not in data)
     elif parts[1] == "events":
         array(data.get("events"), event)
         require(type(data.get("gap")) is bool and "next_cursor" in data)
