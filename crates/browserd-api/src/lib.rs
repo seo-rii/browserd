@@ -2745,7 +2745,8 @@ impl DispatchSlotGuard {
 #[test]
 fn exhausted_dispatch_capacity_does_not_consume_another_slot() {
     let slots = Arc::new(AtomicUsize::new(63));
-    let last = DispatchSlotGuard::try_acquire(&slots).expect("final slot");
+    let last = DispatchSlotGuard::try_acquire(&slots);
+    assert!(last.is_some());
     assert!(DispatchSlotGuard::try_acquire(&slots).is_none());
     drop(last);
     assert_eq!(slots.load(Ordering::Acquire), 63);
