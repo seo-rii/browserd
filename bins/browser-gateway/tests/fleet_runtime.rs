@@ -59,6 +59,7 @@ struct Peer {
     capacity_reads: AtomicUsize,
     lost_commit: AtomicBool,
     bad_nonce: AtomicBool,
+    lost_ack: AtomicBool,
 }
 impl Peer {
     fn new(id: &str, free: u64) -> Self {
@@ -92,6 +93,7 @@ impl Peer {
             capacity_reads: AtomicUsize::new(0),
             lost_commit: AtomicBool::new(false),
             bad_nonce: AtomicBool::new(false),
+            lost_ack: AtomicBool::new(false),
         }
     }
     fn set_ready(&self, ready: bool) {
@@ -296,6 +298,15 @@ impl GatewayWorkerClient for Peer {
                         session,
                     },
                 )))
+            }
+            WorkerRpcRequest::AckSessionCleanup(identity) => {
+                if self.lost_ack.swap(false, Ordering::SeqCst) {
+                    return Err(WorkerRpcError::Timeout);
+                }
+                let rows = self.rows.lock().unwrap();
+                let row = rows.get(&identity.reservation_id).unwrap();
+                assert_eq!(WorkerReservationCleanupIdentity::from(&row.token), identity);
+                Ok(WorkerRpcResponse::SessionCleanupAcknowledged(identity))
             }
             WorkerRpcRequest::GetSession { fence } => {
                 self.reads.fetch_add(1, Ordering::SeqCst);
@@ -943,7 +954,19 @@ fn route_failure_after_acceptance_is_not_dispatched_and_replays_after_release() 
             },
         )
         .unwrap();
-    let restarted = f.router(f.runtime());
+    f.peers[1].lost_ack.store(true, Ordering::SeqCst);
+    assert_eq!(f.runtime().maintain_fleet_cleanup(16).unwrap(), 1);
+    let runtime = f.runtime();
+    assert_eq!(runtime.maintain_fleet_cleanup(16).unwrap(), 0);
+    assert!(
+        actions
+            .get_session_admission(place.admission_key())
+            .unwrap()
+            .unwrap()
+            .pending_cleanup()
+            .is_empty()
+    );
+    let restarted = f.router(runtime);
     let ApiResponse::Action(replay) = restarted.execute(&f.principal, command(key)).unwrap() else {
         panic!("expected replay");
     };

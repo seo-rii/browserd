@@ -1451,6 +1451,7 @@ pub enum WorkerRpcRequest {
     InspectSessionReservation(crate::WorkerReservationToken),
     CancelSessionReservation(crate::WorkerReservationToken),
     AckSessionReservation(crate::WorkerReservationToken),
+    AckSessionCleanup(crate::WorkerReservationCleanupIdentity),
     RenewReservedSession {
         token: crate::WorkerReservationToken,
         renewal_nonce: LeaseId,
@@ -1666,6 +1667,7 @@ pub enum WorkerRpcResponse {
     SessionCreated(WorkerCreateSessionReceipt),
     Capacity(crate::WorkerCapacityReceipt),
     SessionReservation(Box<crate::WorkerReservationReceipt>),
+    SessionCleanupAcknowledged(crate::WorkerReservationCleanupIdentity),
     ReservedSessionRenewed(Box<crate::WorkerReservedSessionRenewReceipt>),
     Session(WorkerSessionReceipt),
     SessionOwnership(WorkerSessionOwnershipReceipt),
@@ -2233,6 +2235,11 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlaneRpcHandler<D, S> {
                 .cancel_session_reservation(&self.peer, &token)
                 .map(Box::new)
                 .map(WorkerRpcResponse::SessionReservation)
+                .map_err(worker_failure),
+            WorkerRpcRequest::AckSessionCleanup(identity) => self
+                .worker
+                .ack_session_cleanup(&self.peer, identity)
+                .map(WorkerRpcResponse::SessionCleanupAcknowledged)
                 .map_err(worker_failure),
             WorkerRpcRequest::AckSessionReservation(token) => self
                 .worker

@@ -685,25 +685,29 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .as_ref()
             .and_then(|fleet| fleet.inventory.peers.get(reservation.worker().worker_id()))
             .ok_or_else(unavailable)?;
-        let token = self.reservation_token(reservation)?;
+        let identity = browserd_worker::WorkerReservationCleanupIdentity {
+            tenant_id: reservation.key().tenant_id().clone(),
+            operation_id: reservation.key().operation_id().clone(),
+            worker_id: reservation.worker().worker_id().clone(),
+            worker_epoch: reservation.worker().worker_epoch(),
+            boot_nonce: reservation.worker().boot_id().clone(),
+            reservation_id: reservation.reservation_id().clone(),
+            worker_reservation_nonce: reservation
+                .worker_reservation_nonce()
+                .ok_or_else(unavailable)?
+                .clone(),
+            debit_sequence: reservation
+                .worker_debit_sequence()
+                .ok_or_else(unavailable)?,
+        };
         let reply = peer
             .client
-            .request(WorkerRpcRequest::AckSessionReservation(token.clone()))
+            .request(WorkerRpcRequest::AckSessionCleanup(identity.clone()))
             .map_err(worker_api_error)?;
-        let WorkerRpcResponse::SessionReservation(receipt) = reply else {
-            return Err(unavailable());
-        };
-        if receipt.token != token
-            || !matches!(
-                receipt.phase,
-                WorkerReservationPhase::Cancelled
-                    | WorkerReservationPhase::Expired
-                    | WorkerReservationPhase::Released
-            )
+        if !matches!(reply,WorkerRpcResponse::SessionCleanupAcknowledged(observed) if observed==identity)
         {
             return Err(mismatched());
         }
-        self.validate_reservation(reservation, &receipt)?;
         self.actions
             .ack_session_cleanup(reservation)
             .map_err(action_coordination_api_error)
