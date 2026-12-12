@@ -1545,6 +1545,9 @@ mod kitesurf_reclamation {
             Ok(())
         }
         fn heartbeat(&self) -> Result<(), DependencyError> {
+            if self.admitted.lease_id == "lost" {
+                return Err(DependencyError::Unavailable);
+            }
             Ok(())
         }
         fn terminate(&self, _: &OwnershipFence) -> Result<(), DependencyError> {
@@ -1596,6 +1599,36 @@ mod kitesurf_reclamation {
         });
         let router = router(factory, Arc::new(RejectArtifacts), 1).expect("router");
         (lease, Arc::new(router))
+    }
+
+    #[test]
+    fn lost_lease_fences_its_route_without_failing_daemon_renewal() {
+        let (lease, router) = fixture("lost", Ok(()), None);
+        let scope = &lease.admitted;
+        router
+            .create_context_owned(&scope.tenant_id, &scope.session_id, &scope.fence)
+            .expect("create");
+        SandboxClient::heartbeat(
+            &*router,
+            scope.fence.worker_id(),
+            scope.fence.worker_epoch(),
+        )
+        .expect("daemon renewed");
+        assert!(router.context_retirement_requested(&scope.session_id, &scope.fence));
+        assert_eq!(
+            router.create_page(&scope.session_id),
+            Err(DependencyError::Rejected)
+        );
+        assert_eq!(
+            router.close_context_fenced(&scope.session_id, &scope.fence),
+            Err(DependencyError::OutcomeUncertain)
+        );
+        assert!(router.context_reclamation_pending(&scope.session_id, &scope.fence));
+        *lease.receipt.lock().expect("receipt") = Some(scope.clone());
+        router
+            .close_context_fenced(&scope.session_id, &scope.fence)
+            .expect("retired");
+        assert_eq!(lease.closes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

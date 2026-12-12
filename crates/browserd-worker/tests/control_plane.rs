@@ -56,6 +56,8 @@ type EvaluateBoundaryHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct FakeDriver {
+    retire: Mutex<Option<browserd_core::SessionId>>,
+    reclaiming: AtomicBool,
     action_effects: AtomicUsize,
     evaluate_callbacks: AtomicUsize,
     approved_callbacks: AtomicUsize,
@@ -208,7 +210,31 @@ impl ChromiumDriver for FakeDriver {
         self.create_context(session_id)
     }
 
+    fn context_retirement_requested(
+        &self,
+        id: &browserd_core::SessionId,
+        _: &OwnershipFence,
+    ) -> bool {
+        self.retire
+            .lock()
+            .is_ok_and(|retire| retire.as_ref() == Some(id))
+    }
+    fn context_reclamation_pending(
+        &self,
+        _: &browserd_core::SessionId,
+        _: &OwnershipFence,
+    ) -> bool {
+        self.reclaiming.load(Ordering::SeqCst)
+    }
     fn close_context(&self, _session_id: &browserd_core::SessionId) -> Result<(), DependencyError> {
+        if self.reclaiming.load(Ordering::SeqCst)
+            && self
+                .retire
+                .lock()
+                .is_ok_and(|mut retire| retire.take().is_some())
+        {
+            return Err(DependencyError::OutcomeUncertain);
+        }
         let _gate = self
             .approved_effect_gate
             .lock()
@@ -1853,6 +1879,51 @@ fn unauthenticated_peer_and_drain_are_rejected() {
         ),
         Err(WorkerError::Draining)
     );
+}
+
+#[test]
+fn failed_context_retires_independently_and_retries_its_pending_receipt() -> Result<(), WorkerError>
+{
+    let (worker, peer, driver, _) = ready_worker(2).ok_or(WorkerError::InvalidConfiguration)?;
+    let create = |key, placement| {
+        worker.create_session(
+            &peer,
+            create_command(TenantId::new(), key, placement),
+            SessionTime::new(0),
+        )
+    };
+    let (lost, healthy) = (create("lost", 1)?, create("healthy", 2)?);
+    *driver
+        .retire
+        .lock()
+        .map_err(|_| WorkerError::StateUnavailable)? = Some(lost.session_id.clone());
+    driver.reclaiming.store(true, Ordering::SeqCst);
+    worker.heartbeat(&peer, SessionTime::new(80))?;
+    let state = || {
+        worker
+            .get_session(&peer, &lost.session_id, &lost.fence)
+            .map(|snapshot| snapshot.lifecycle)
+    };
+    assert_eq!(state()?, SessionLifecycle::Closing);
+    assert!(
+        worker
+            .create_page(
+                &peer,
+                &healthy.session_id,
+                &healthy.fence,
+                SessionTime::new(90)
+            )
+            .is_ok()
+    );
+    assert_eq!(worker.expire_due(&peer, SessionTime::new(100)), Ok(1));
+    assert_eq!(state()?, SessionLifecycle::Closed);
+    worker.close_session(
+        &peer,
+        &healthy.session_id,
+        &healthy.fence,
+        SessionTime::new(101),
+    )?;
+    Ok(())
 }
 
 #[test]

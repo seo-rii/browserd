@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -319,6 +320,8 @@ struct RouterState {
 }
 
 struct SessionEntry {
+    renewal_failed: AtomicBool,
+    awaiting_receipt: AtomicBool,
     session_id: SessionId,
     tenant_id: TenantId,
     fence: OwnershipFence,
@@ -456,6 +459,9 @@ where
                 .state
                 .lock()
                 .map_err(|_| DependencyError::Unavailable)?;
+            if entry.renewal_failed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             match &mut *state {
                 EntryState::Active { shard, in_flight } => {
                     *in_flight = in_flight
@@ -632,9 +638,20 @@ where
                                 let _ = self.observe_reclamation(&entry, observation);
                                 return Ok(());
                             }
-                            let Some((shard, _active)) = Self::pin_active(entry)? else {
+                            let Some((shard, active)) = Self::pin_active(entry)? else {
                                 return Ok(());
                             };
+                            if matches!(
+                                shard.engine_instance,
+                                Some(EngineInstance::Kitesurf { .. })
+                            ) {
+                                // The daemon check above covers the common broker. Each
+                                // Kitesurf process has its own route and physical lease.
+                                if shard.lifecycle.heartbeat().is_err() {
+                                    active.entry.renewal_failed.store(true, Ordering::Release);
+                                }
+                                return Ok(());
+                            }
                             let first_for_shard = match shard.engine_instance {
                                 Some(instance) => shards
                                     .lock()
@@ -780,6 +797,8 @@ where
                     return Err(DependencyError::Unavailable);
                 }
                 let entry = Arc::new(SessionEntry {
+                    renewal_failed: AtomicBool::new(false),
+                    awaiting_receipt: AtomicBool::new(false),
                     session_id: session_id.clone(),
                     tenant_id: tenant_id.clone(),
                     fence: fence.clone(),
@@ -977,6 +996,9 @@ where
         let observation = catch_unwind(AssertUnwindSafe(|| {
             pending.lifecycle.observe_kitesurf_reclamation()
         }));
+        // Only an authenticated "not yet" permits a maintenance retry.
+        // A foreign receipt, panic or failed observer cannot grant that status.
+        let waiting = matches!(observation, Ok(Ok(None)));
         if matches!(observation, Ok(Ok(Some(receipt))) if receipt == pending.expected) {
             return self.publish_tombstone(entry);
         }
@@ -987,6 +1009,9 @@ where
         if !matches!(*state, EntryState::Closing) {
             return Err(DependencyError::OutcomeUncertain);
         }
+        // Keep the bit through a successful background observation until the
+        // worker replays close against the exact tombstone to clear its charge.
+        entry.awaiting_receipt.store(waiting, Ordering::Release);
         *state = EntryState::AwaitingReclamation(pending);
         entry.changed.notify_all();
         Err(DependencyError::OutcomeUncertain)
@@ -1332,6 +1357,17 @@ where
         requested: WorkerIsolationProfile,
     ) -> Result<CreatedSessionContext, DependencyError> {
         self.create_owned(tenant, session, fence, options, Some(requested))
+    }
+
+    fn context_retirement_requested(&self, id: &SessionId, fence: &OwnershipFence) -> bool {
+        self.entry(id).is_ok_and(|entry| {
+            entry.fence == *fence && entry.renewal_failed.load(Ordering::Acquire)
+        })
+    }
+    fn context_reclamation_pending(&self, id: &SessionId, fence: &OwnershipFence) -> bool {
+        self.entry(id).is_ok_and(|entry| {
+            entry.fence == *fence && entry.awaiting_receipt.load(Ordering::Acquire)
+        })
     }
 
     fn shard_managed_contexts(&self) -> bool {
