@@ -1966,8 +1966,6 @@ where
                 "a separate resolution note is not supported",
             ));
         }
-        let (record, _admission) =
-            self.admit_session_transition(principal.tenant_id(), &command.session_id)?;
         let resolution = command.body.resolution.into();
         let durable = self
             .actions
@@ -1998,69 +1996,118 @@ where
             current_unix_millis()?,
             command.body.basis.clone(),
         );
-        let (annotation, custody, custody_requirement) = match self
-            .request_worker(WorkerRpcRequest::ResolveAction {
-                fence: record.fence.clone(),
-                action_id: command.action_id.clone(),
-                resolution,
-                resolved_by: principal.principal_id().clone(),
-                basis: command.body.basis,
-                now_unix_millis: requested_annotation.resolved_at_millis(),
-            })
-            .map_err(worker_api_error)?
+        // Terminal sessions cannot admit browser work. Require the same durable placement
+        // and a confirmed end of lifecycle before recording a local audit annotation.
+        let terminal = if let Some(place) =
+            self.placement_authority(principal.tenant_id(), &command.session_id)?
         {
-            WorkerRpcResponse::Action(receipt) => {
-                if receipt.fence != record.fence
-                    || receipt.action_id != command.action_id
-                    || receipt.action_sequence != durable.action_sequence()
-                    || receipt.idempotency_key != durable.idempotency_key()
-                    || receipt.canonical_request_hash != *durable.request_hash().as_bytes()
-                    || receipt.kind != durable.kind()
-                {
-                    return Err(ApiError::new(
-                        ErrorCode::PlacementMismatch,
-                        "worker returned a mismatched resolution receipt",
-                    ));
-                }
-                receipt
-                    .to_action_snapshot_with_result_budget(durable.result_budget())
-                    .map_err(|_| {
+            let placement = place
+                .authority()
+                .action_placement()
+                .map_err(action_coordination_api_error)?;
+            if &placement != durable.placement() {
+                return Err(ApiError::new(
+                    ErrorCode::PlacementMismatch,
+                    "resolution placement changed",
+                ));
+            }
+            self.actions
+                .get_session_admission(place.admission_key())
+                .map_err(action_coordination_api_error)?
+                .is_some_and(|row| {
+                    row.state() == browserd_coordination::GatewaySessionAdmissionState::Released
+                        && row.placement() == Some(&place)
+                })
+        } else {
+            let record = self.session_record(principal.tenant_id(), &command.session_id)?;
+            if &record.action_placement != durable.placement() {
+                return Err(ApiError::new(
+                    ErrorCode::PlacementMismatch,
+                    "resolution placement changed",
+                ));
+            }
+            matches!(
+                record.resource.lifecycle,
+                SessionLifecycle::Closed | SessionLifecycle::Failed
+            )
+        };
+        let _admission;
+        let (annotation, custody, custody_requirement) = if terminal {
+            (requested_annotation, None, None)
+        } else {
+            let (record, permit) =
+                self.admit_session_transition(principal.tenant_id(), &command.session_id)?;
+            _admission = permit;
+            if &record.action_placement != durable.placement() {
+                return Err(ApiError::new(
+                    ErrorCode::PlacementMismatch,
+                    "resolution placement changed",
+                ));
+            }
+            match self
+                .request_worker(WorkerRpcRequest::ResolveAction {
+                    fence: record.fence.clone(),
+                    action_id: command.action_id.clone(),
+                    resolution,
+                    resolved_by: principal.principal_id().clone(),
+                    basis: command.body.basis,
+                    now_unix_millis: requested_annotation.resolved_at_millis(),
+                })
+                .map_err(worker_api_error)?
+            {
+                WorkerRpcResponse::Action(receipt) => {
+                    if receipt.fence != record.fence
+                        || receipt.action_id != command.action_id
+                        || receipt.action_sequence != durable.action_sequence()
+                        || receipt.idempotency_key != durable.idempotency_key()
+                        || receipt.canonical_request_hash != *durable.request_hash().as_bytes()
+                        || receipt.kind != durable.kind()
+                    {
+                        return Err(ApiError::new(
+                            ErrorCode::PlacementMismatch,
+                            "worker returned a mismatched resolution receipt",
+                        ));
+                    }
+                    receipt
+                        .to_action_snapshot_with_result_budget(durable.result_budget())
+                        .map_err(|_| {
+                            ApiError::new(
+                                ErrorCode::Internal,
+                                "worker returned contradictory resolution facts",
+                            )
+                        })?;
+                    let custody = self.validated_terminal_custody(&durable, &receipt)?;
+                    let worker_annotation = receipt.resolution.ok_or_else(|| {
                         ApiError::new(
-                            ErrorCode::Internal,
-                            "worker returned contradictory resolution facts",
+                            ErrorCode::ActionResolutionInvalid,
+                            "worker omitted the durable resolution annotation",
                         )
                     })?;
-                let custody = self.validated_terminal_custody(&durable, &receipt)?;
-                let worker_annotation = receipt.resolution.ok_or_else(|| {
-                    ApiError::new(
-                        ErrorCode::ActionResolutionInvalid,
-                        "worker omitted the durable resolution annotation",
-                    )
-                })?;
-                if worker_annotation.kind() != requested_annotation.kind()
-                    || worker_annotation.resolved_by() != requested_annotation.resolved_by()
-                    || worker_annotation.basis() != requested_annotation.basis()
+                    if worker_annotation.kind() != requested_annotation.kind()
+                        || worker_annotation.resolved_by() != requested_annotation.resolved_by()
+                        || worker_annotation.basis() != requested_annotation.basis()
+                    {
+                        return Err(ApiError::new(
+                            ErrorCode::ActionResolutionInvalid,
+                            "worker resolved the action with different evidence",
+                        ));
+                    }
+                    (worker_annotation, custody, receipt.custody_requirement)
+                }
+                WorkerRpcResponse::Failure(failure)
+                    if failure.code == WorkerRpcFailureCode::NotFound =>
                 {
+                    (requested_annotation, None, None)
+                }
+                WorkerRpcResponse::Failure(failure) => {
+                    return Err(worker_api_error(WorkerRpcError::Remote(failure)));
+                }
+                _ => {
                     return Err(ApiError::new(
-                        ErrorCode::ActionResolutionInvalid,
-                        "worker resolved the action with different evidence",
+                        ErrorCode::Internal,
+                        "worker returned an unexpected resolution response",
                     ));
                 }
-                (worker_annotation, custody, receipt.custody_requirement)
-            }
-            WorkerRpcResponse::Failure(failure)
-                if failure.code == WorkerRpcFailureCode::NotFound =>
-            {
-                (requested_annotation, None, None)
-            }
-            WorkerRpcResponse::Failure(failure) => {
-                return Err(worker_api_error(WorkerRpcError::Remote(failure)));
-            }
-            _ => {
-                return Err(ApiError::new(
-                    ErrorCode::Internal,
-                    "worker returned an unexpected resolution response",
-                ));
             }
         };
         let resolved = match self.actions.resolve_unknown_with_custody(
@@ -2068,7 +2115,7 @@ where
             &command.session_id,
             durable.action_id(),
             durable.revision(),
-            &record.action_placement,
+            durable.placement(),
             annotation.clone(),
             custody,
             custody_requirement,
@@ -2076,7 +2123,11 @@ where
         ) {
             Ok(resolved) => resolved,
             Err(GatewayActionCoordinationError::StaleWrite(current))
-                if current.resolution() == Some(&annotation) =>
+                if current.resolution().is_some_and(|existing| {
+                    existing.kind() == annotation.kind()
+                        && existing.resolved_by() == annotation.resolved_by()
+                        && existing.basis() == annotation.basis()
+                }) =>
             {
                 *current
             }
