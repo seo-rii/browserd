@@ -204,18 +204,33 @@ class PackageTests(unittest.TestCase):
                     "kernel_release": "kernel-a", "machine": "x86_64", "manifest_sha256": "b" * 64,
                     "probes": list(release.validation.KERNEL_PROBES if tier == "kernel" else release.validation.SOAK_PROBES if tier == "soak" else []),
                     "commands": [{"exit_code": 0, "duration_seconds": 72 * 3600 if tier == "soak" else 1}]} for tier in release.TIERS]
-        result = release.qualification(reports, source, "b" * 64, True)
+        self.assertFalse(release.qualification(reports, source, "b" * 64, True, "e" * 64)["qualified"])
+        smoke = dict(reports[0], tier="kitesurf", probes=list(release.KITESURF_CHECKS),
+                     commands=[{"name": release.KITESURF_CASE, "exit_code": 0}], manifest_sha256="e" * 64)
+        reports.append(smoke)
+        self.assertFalse(release.qualification(reports, source, "b" * 64, True, "f" * 64)["qualified"])
+        for invalid in (dict(smoke, probes=["navigate"]), dict(smoke, commands=[]), dict(smoke, machine="other")):
+            self.assertFalse(release.qualification(reports[:-1] + [invalid], source, "b" * 64, True, "e" * 64)["qualified"])
+        result = release.qualification(reports, source, "b" * 64, True, "e" * 64)
         self.assertTrue(result["qualified"])
         for changed in [reports[:-1], [dict(item, source_dirty=True) for item in reports],
                         [dict(item, source_revision="c" * 40) for item in reports],
                         [dict(item, manifest_sha256="d" * 64) for item in reports],
                         [dict(item, status="blocked") for item in reports]]:
-            self.assertFalse(release.qualification(changed, source, "b" * 64, True)["qualified"])
+            self.assertFalse(release.qualification(changed, source, "b" * 64, True, "e" * 64)["qualified"])
         changed = [dict(item, kernel_release="kernel-b") if item["tier"] == "soak" else item for item in reports]
-        self.assertFalse(release.qualification(changed, source, "b" * 64, True)["qualified"])
-        self.assertFalse(release.qualification(reports, source, "b" * 64, False)["qualified"])
+        self.assertFalse(release.qualification(changed, source, "b" * 64, True, "e" * 64)["qualified"])
+        self.assertFalse(release.qualification(reports, source, "b" * 64, False, "e" * 64)["qualified"])
         missing_probes = [dict(item, probes=[]) if item["tier"] == "kernel" else item for item in reports]
-        self.assertFalse(release.qualification(missing_probes, source, "b" * 64, True)["qualified"])
+        self.assertFalse(release.qualification(missing_probes, source, "b" * 64, True, "e" * 64)["qualified"])
+
+    def test_kitesurf_runtime_identity_includes_asset_bytes_and_names(self):
+        entries = {"host/public/index.html": (b"page", 0o444), "workerd": (b"binary", 0o555)}
+        digest = release.kitesurf_digest(entries)
+        self.assertEqual(digest, release.kitesurf_digest(dict(reversed(list(entries.items())))))
+        for name in list(entries):
+            self.assertNotEqual(digest, release.kitesurf_digest(entries | {name: (b"changed", 0o444)}))
+        self.assertNotEqual(digest, release.kitesurf_digest(entries | {"extra": (b"page", 0o444)}))
 
     def test_report_sanitization_does_not_bundle_environment_or_private_logs(self):
         report = {"tier": "fast", "status": "passed", "source_revision": "a" * 40, "source_dirty": False,

@@ -2916,6 +2916,35 @@ fn native_profile_admission_case(privileged_enabled: bool) {
 #[path = "support/shared_context_pool.rs"]
 mod shared_context_pool;
 
+// This smoke fixture only accepts inline screenshots. A fallback to a persistent
+// object is a failed check, never a write into an operator's artifact store.
+struct InlineOnly;
+
+impl RoutedArtifactStore for InlineOnly {
+    fn store(&self, _: &ArtifactStoreRequest) -> Result<ArtifactStoreReceipt, DependencyError> {
+        Err(DependencyError::Rejected)
+    }
+    fn begin_generated(
+        &self,
+        _: &browserd_worker::GeneratedArtifactRequest,
+    ) -> Result<Box<dyn browserd_worker::GeneratedArtifactSink>, DependencyError> {
+        Ok(Box::new(Self))
+    }
+}
+
+#[async_trait]
+impl browserd_worker::GeneratedArtifactSink for InlineOnly {
+    async fn write_chunk(&mut self, _: &[u8]) -> Result<(), DependencyError> {
+        Err(DependencyError::Rejected)
+    }
+    async fn finish(&mut self) -> Result<ArtifactStoreReceipt, DependencyError> {
+        Err(DependencyError::Rejected)
+    }
+    async fn abort(&mut self) -> Result<(), DependencyError> {
+        Ok(())
+    }
+}
+
 #[test]
 #[ignore = "requires a packaged Kitesurf runtime, native broker and controlled HTTP origin"]
 fn dedicated_kitesurf_session_navigates_reads_and_reaps() {
@@ -2993,8 +3022,9 @@ fn run_dedicated_kitesurf_session(locale: &str, timezone: &str) {
     let tenant = TenantId::new();
     let session = SessionId::new();
     let fence = OwnershipFence::new(worker.clone(), epoch, 1, 1);
-    let router = SessionShardRouter::new(worker, epoch, factory, Arc::new(RejectArtifacts), 1)
-        .expect("router");
+    let router = Arc::new(
+        SessionShardRouter::new(worker, epoch, factory, Arc::new(InlineOnly), 1).expect("router"),
+    );
     let mut options = native_session_options();
     options.backend = Some(SessionBackend::Kitesurf);
     options.locale = locale.into();
@@ -3059,6 +3089,62 @@ fn run_dedicated_kitesurf_session(locale: &str, timezone: &str) {
         assert_eq!(run(command), expected);
     }
 
+    let options = browserd_features::ScreenshotOptions {
+        clip: Some(browserd_features::ScreenshotClip {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        }),
+        delivery: browserd_features::CaptureDelivery::Inline,
+        ..Default::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let observation = router
+        .inspect_typed_approval_until(
+            &tenant,
+            &session,
+            Some(&context.primary_page_id),
+            &fence,
+            &WorkerActionCommand::Screenshot {
+                options: options.clone(),
+            },
+            deadline,
+        )
+        .expect("inspect screenshot");
+    let request = browserd_worker::GeneratedArtifactRequest::new(
+        browserd_artifacts::ArtifactKey::new(
+            tenant.clone(),
+            session.clone(),
+            browserd_core::ArtifactId::new(),
+        ),
+        fence.clone(),
+        "image/png",
+        "browserd-screenshot",
+        65536,
+    )
+    .expect("inline capture request");
+    let screenshot = router
+        .execute_typed_capture_until(
+            &observation,
+            browserd_features::CaptureCommand::Screenshot { options },
+            request,
+            router.clone(),
+            deadline,
+            &mut |current| {
+                assert_eq!(&observation, current);
+                Ok(())
+            },
+        )
+        .expect("capture screenshot");
+    let image: Value = serde_json::from_slice(&screenshot.result).expect("screenshot reply");
+    assert!(
+        image["screenshot_inline"]
+            .as_str()
+            .is_some_and(|png| png.starts_with("iVBORw0KGgo"))
+    );
+    assert_eq!(image["capture"]["width"], 32);
+    assert_eq!(image["capture"]["height"], 32);
     let snapshot = run(WorkerActionCommand::Snapshot);
     let handle = |role: &str, name: &str| {
         snapshot["nodes"]

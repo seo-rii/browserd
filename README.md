@@ -569,9 +569,21 @@ archive, as do Python bytecode caches. Packaging refuses any other `deploy/` fil
 until it is classified. A deployment-qualified package requires
 clean committed source, a build performed by the packager and passed reports for
 all five tiers. Kernel and soak reports must match the bundled Chromium artifact
-and the same target kernel and machine.
+and the same target kernel and machine. A separate smoke report must match the
+Kitesurf bundle, kernel, machine and clean revision. It covers dedicated session
+creation, navigation, a snapshot, input, a clipped PNG and process cleanup.
+
+Run the smoke fixture against an isolated native broker and controlled origin
+before packaging. Supply the worker ID, test epoch, policy digest, broker address,
+token file and test URL/title used by `run_dedicated_kitesurf_session` in
+`bins/browser-worker/tests/production_shard_factory.rs`. Keep the runtime and
+evidence outside the checkout. The runner sets the executable and configuration
+from the bundle, checks its identity on both sides of the test and refuses to
+overwrite evidence. Repeat the smoke run after replacing any bundled asset.
 
 ```sh
+python3 scripts/qualify_kitesurf.py --runtime /build/kitesurf-runtime \
+  --output /evidence/kitesurf.json
 python3 scripts/package_release.py --build \
   --chromium-artifact-root /approved/chromium \
   --kitesurf-runtime /build/kitesurf-runtime \
@@ -579,6 +591,7 @@ python3 scripts/package_release.py --build \
   --gate-report /evidence/adapter/report.json \
   --gate-report /evidence/process/report.json \
   --gate-report /evidence/kernel/report.json \
+  --gate-report /evidence/kitesurf.json \
   --gate-report /evidence/soak/report.json \
   --require-qualified --output /releases/browserd.tar.gz
 ```
