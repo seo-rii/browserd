@@ -759,27 +759,16 @@ impl RedisGatewayActionStore {
             )
             .await?;
             let mut selected = None;
-            for tenant_raw in tenants {
-                let tenant: TenantId = tenant_raw
-                    .parse()
-                    .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)?;
+            for (key, member) in tx.queue_heads(tenants).await? {
+                let tenant = key.tenant_id().clone();
                 totals.tenant_cursor = Some(tenant.clone());
                 let field = tenant_field(&tenant);
-                tx.read_rows(std::slice::from_ref(&field), false).await?;
                 let mut usage: TenantTotals = required(tx.row(&field)?)?;
-                let members = tx.range(&queue_index(&tenant), None, 1).await?;
-                let member = required(members.first())?;
-                let (sequence, op) = member
-                    .split_once('|')
-                    .ok_or(GatewayActionCoordinationError::InvalidRedisResponse)?;
-                let key = GatewaySessionAdmissionKey::new(
-                    tenant.clone(),
-                    op.parse()
-                        .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)?,
-                );
-                let mut row = required(tx.admission(&key).await?)?;
-                if row.state() != GatewaySessionAdmissionState::Queued
-                    || format!("{:020}", row.queue_sequence()) != sequence
+                let mut row: GatewaySessionAdmissionSnapshot =
+                    required(tx.row(&admission_field(&key))?)?;
+                if row.request().key() != &key
+                    || row.state() != GatewaySessionAdmissionState::Queued
+                    || queue_member(&row) != member
                 {
                     return Err(GatewayActionCoordinationError::InvalidRedisResponse);
                 }
@@ -795,6 +784,7 @@ impl RedisGatewayActionStore {
                 if millis(row.request().admission_deadline())? <= tx.now {
                     tx.dequeue(&row, &mut usage, &mut totals)?;
                     row = row.expire(tx.now)?;
+                    tx.index_placement(&row);
                     tx.put(admission_field(&key), &row)?;
                     tx.put(field, &usage)?;
                     continue;

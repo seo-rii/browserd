@@ -100,8 +100,9 @@ impl<'a> FleetTransaction<'a> {
         tail: &str,
         args: Vec<String>,
         first: bool,
-        extra_key: Option<String>,
+        extra_keys: impl IntoIterator<Item = String>,
     ) -> Result<Vec<String>, GatewayActionCoordinationError> {
+        let extra_keys: Vec<_> = extra_keys.into_iter().collect();
         let marker = self.store.recovery_format_key();
         let state = self.store.fleet_state_key();
         let digest = encode(&self.store.fleet_config()?.digest())?;
@@ -117,7 +118,7 @@ impl<'a> FleetTransaction<'a> {
                 let script = Script::new(&script);
                 let mut invocation = script.prepare_invoke();
                 invocation.key(marker).key(state);
-                if let Some(key) = extra_key {
+                for key in extra_keys {
                     invocation.key(key);
                 }
                 invocation
@@ -219,6 +220,69 @@ local result={'ok'};for _,row in ipairs(rows) do result[#result+1]=row end;retur
         }
         Ok(result.into_iter().skip(1).collect())
     }
+    /// Capture one head per tenant in the supplied DRR order. All keys are declared to
+    /// Redis, and PREFIX rejects the entire batch if its namespace revision changed.
+    pub async fn queue_heads(
+        &mut self,
+        tenants: Vec<String>,
+    ) -> Result<Vec<(GatewaySessionAdmissionKey, String)>, GatewayActionCoordinationError> {
+        if tenants.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tenants.len() > 64 {
+            return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+        }
+        let tenants = tenants
+            .into_iter()
+            .map(|value| {
+                value
+                    .parse::<TenantId>()
+                    .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let keys = tenants
+            .iter()
+            .map(|tenant| self.store.fleet_index(&queue_index(tenant)))
+            .collect::<Vec<_>>();
+        let result = self
+            .run(
+                r#"
+local heads={'ok'}
+for i=3,#KEYS do
+ local key=KEYS[i]
+ if redis.call('TYPE',key)['ok']~='zset' or redis.call('PTTL',key)~=-1 then return {'invalid'} end
+ local head=redis.call('ZRANGEBYLEX',key,'-','+','LIMIT',0,1)[1]
+ if not head or redis.call('ZSCORE',key,head)~='0' then return {'invalid'} end
+ heads[#heads+1]=head
+end
+return heads
+"#,
+                Vec::new(),
+                false,
+                keys,
+            )
+            .await?;
+        if result.first().map(String::as_str) != Some("ok") || result.len() != tenants.len() + 1 {
+            return Err(GatewayActionCoordinationError::InvalidRedisResponse);
+        }
+        let mut fields = Vec::with_capacity(tenants.len() * 2);
+        let mut heads = Vec::with_capacity(tenants.len());
+        for (tenant, member) in tenants.into_iter().zip(result.into_iter().skip(1)) {
+            let (_, operation) = required(member.split_once('|'))?;
+            let key = GatewaySessionAdmissionKey::new(
+                tenant,
+                operation
+                    .parse()
+                    .map_err(|_| GatewayActionCoordinationError::InvalidRedisResponse)?,
+            );
+            fields.push(tenant_field(key.tenant_id()));
+            fields.push(admission_field(&key));
+            heads.push((key, member));
+        }
+        self.read_rows(&fields, false).await?;
+        Ok(heads)
+    }
+
     pub async fn last_lease_expiry(&self) -> Result<u64, GatewayActionCoordinationError> {
         let response = self
             .run(
