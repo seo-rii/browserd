@@ -17,7 +17,7 @@ use crate::{
 pub struct MemoryCoordinationDatabase {
     rows: Arc<Mutex<HashMap<(TenantId, IdempotencyKey), MemoryRow>>>,
     pub(crate) gateway_actions: Arc<Mutex<GatewayActionMemoryState>>,
-    scan_after: Arc<Mutex<Option<(DateTime<Utc>, OperationId)>>>,
+    scan_after: Arc<Mutex<crate::CreateRecoveryCursor<OperationId>>>,
 }
 
 #[derive(Clone)]

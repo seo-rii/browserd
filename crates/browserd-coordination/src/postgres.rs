@@ -25,7 +25,7 @@ pub struct PostgresCreateSessionStore {
     pool: PgPool,
     config: StoreConfig,
     janitor: Arc<tokio::sync::Semaphore>,
-    scan_after: Arc<tokio::sync::Mutex<Option<(DateTime<Utc>, Uuid)>>>,
+    scan_after: Arc<tokio::sync::Mutex<crate::CreateRecoveryCursor<Uuid>>>,
 }
 
 impl PostgresCreateSessionStore {
