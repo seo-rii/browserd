@@ -645,7 +645,18 @@ impl<D: ChromiumDriver> ChromiumDriver for ActorChromiumDriver<D> {
         page_id: &PageId,
         fence: &OwnershipFence,
     ) -> Result<Option<crate::WorkerViewerFrame>, DependencyError> {
-        self.runtime.driver.viewer_frame(session_id, page_id, fence)
+        self.viewer_frame_after(session_id, page_id, fence, 0)
+    }
+    fn viewer_frame_after(
+        &self,
+        session_id: &SessionId,
+        page_id: &PageId,
+        fence: &OwnershipFence,
+        after_frame_id: u64,
+    ) -> Result<Option<crate::WorkerViewerFrame>, DependencyError> {
+        self.runtime
+            .driver
+            .viewer_frame_after(session_id, page_id, fence, after_frame_id)
     }
     fn viewer_input(
         &self,

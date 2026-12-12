@@ -1436,8 +1436,17 @@ where
         page_id: &PageId,
         fence: &OwnershipFence,
     ) -> Result<Option<browserd_worker::WorkerViewerFrame>, DependencyError> {
+        self.viewer_frame_after(session_id, page_id, fence, 0)
+    }
+    fn viewer_frame_after(
+        &self,
+        session_id: &SessionId,
+        page_id: &PageId,
+        fence: &OwnershipFence,
+        after_frame_id: u64,
+    ) -> Result<Option<browserd_worker::WorkerViewerFrame>, DependencyError> {
         let (driver, _active) = self.routed_fenced_driver(session_id, fence)?;
-        driver.viewer_frame(session_id, page_id, fence)
+        driver.viewer_frame_after(session_id, page_id, fence, after_frame_id)
     }
 
     fn viewer_rebind(

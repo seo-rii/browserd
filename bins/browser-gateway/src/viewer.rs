@@ -543,8 +543,28 @@ impl AttachmentInner {
         {
             return Err(ViewerAttachError::BackendUnavailable);
         }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ViewerAttachError::BackendUnavailable)?;
+        if state.page_id.as_ref() == Some(&snapshot.page_id)
+            && snapshot.frame_transform_id < state.transform_epoch
+        {
+            return Err(ViewerAttachError::StalePlacement);
+        }
+        let duplicate = state.page_id.as_ref() == Some(&snapshot.page_id)
+            && state.transform_epoch == snapshot.frame_transform_id;
         let frame = match snapshot.frame {
             None => None,
+            Some(frame)
+                if duplicate
+                    && frame.page_id == snapshot.page_id
+                    && frame.frame_transform_id == snapshot.frame_transform_id
+                    && frame.frame_id > 0
+                    && frame.frame_id <= state.last_frame_id =>
+            {
+                None
+            }
             Some(frame) => {
                 if frame.page_id != snapshot.page_id
                     || frame.frame_transform_id != snapshot.frame_transform_id
@@ -584,15 +604,6 @@ impl AttachmentInner {
                 ))
             }
         };
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ViewerAttachError::BackendUnavailable)?;
-        if state.page_id.as_ref() == Some(&snapshot.page_id)
-            && snapshot.frame_transform_id < state.transform_epoch
-        {
-            return Err(ViewerAttachError::StalePlacement);
-        }
         let changed = state.control.as_ref() != Some(&snapshot.control)
             || state.page_id.as_ref() != Some(&snapshot.page_id)
             || state.transform_epoch != snapshot.frame_transform_id;

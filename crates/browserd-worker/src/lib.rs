@@ -531,6 +531,17 @@ pub trait BrowserDriver: Send + Sync + 'static {
     ) -> Result<Option<crate::WorkerViewerFrame>, DependencyError> {
         Err(DependencyError::Rejected)
     }
+    /// Implementations owning encoded frames can compare the cursor before cloning.
+    fn viewer_frame_after(
+        &self,
+        session_id: &SessionId,
+        page_id: &PageId,
+        fence: &OwnershipFence,
+        after_frame_id: u64,
+    ) -> Result<Option<crate::WorkerViewerFrame>, DependencyError> {
+        self.viewer_frame(session_id, page_id, fence)
+            .map(|frame| frame.filter(|frame| frame.frame_id > after_frame_id))
+    }
     fn viewer_input(
         &self,
         _session_id: &SessionId,

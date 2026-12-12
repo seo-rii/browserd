@@ -339,10 +339,15 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             .page
             .clone();
         self.viewer_live_page(executor, ownership, Some(&page))?;
-        let frame = self
-            .driver
-            .viewer_frame(&fence.session_id, &page, ownership)
-            .map_err(dependency)?;
+        // Only open and poll deliver image data. Input, heartbeat and ACK responses
+        // need control metadata and must not materialize a second JPEG.
+        let frame = if after_frame_id == u64::MAX {
+            None
+        } else {
+            self.driver
+                .viewer_frame_after(&fence.session_id, &page, ownership, after_frame_id)
+                .map_err(dependency)?
+        };
         if let Some(frame) = &frame {
             if frame.page_id != page
                 || frame.frame_id == 0
@@ -639,14 +644,6 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             }
             ViewerClientMessage::Ack { .. } | ViewerClientMessage::ResizeViewOnly { .. } => {}
             input => {
-                self.viewer_snapshot(
-                    &executor,
-                    fence,
-                    &ownership,
-                    viewer,
-                    &request.connection_id,
-                    u64::MAX,
-                )?;
                 let (epoch, sequence, input_page, transform) = input
                     .input_meta()
                     .ok_or(WorkerError::InvalidConfiguration)?;
@@ -703,7 +700,7 @@ impl<D: BrowserDriver, S: SandboxClient> WorkerControlPlane<D, S> {
             &ownership,
             viewer,
             &request.connection_id,
-            0,
+            u64::MAX,
         )
     }
 

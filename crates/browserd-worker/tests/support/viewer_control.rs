@@ -132,6 +132,7 @@ fn viewer_control_serializes_with_agent_and_discards_stale_or_replayed_input()
         controlled.control.controller,
         WorkerViewerController::ThisConnection
     );
+    assert!(controlled.frame.is_none());
     let epoch = controlled.control.lease_epoch;
     let input = |sequence, transform| serde_json::json!({"type":"insert_text","lease_epoch":epoch,"input_sequence":sequence,"page_id":created.primary_page_id,"frame_transform_id":transform,"text":"한글"});
     assert!(

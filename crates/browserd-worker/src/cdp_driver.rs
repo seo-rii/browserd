@@ -1048,6 +1048,15 @@ impl ChromiumDriver for CdpChromiumDriver {
         page_id: &PageId,
         fence: &OwnershipFence,
     ) -> Result<Option<crate::WorkerViewerFrame>, DependencyError> {
+        self.viewer_frame_after(session_id, page_id, fence, 0)
+    }
+    fn viewer_frame_after(
+        &self,
+        session_id: &SessionId,
+        page_id: &PageId,
+        fence: &OwnershipFence,
+        after_frame_id: u64,
+    ) -> Result<Option<crate::WorkerViewerFrame>, DependencyError> {
         let _effect = self
             .effect_gate
             .lock()
@@ -1058,7 +1067,7 @@ impl ChromiumDriver for CdpChromiumDriver {
                 session_id.clone(),
                 page_id.clone(),
                 fence.clone(),
-                crate::chromium_owner::viewer::ViewerOperation::Frame,
+                crate::chromium_owner::viewer::ViewerOperation::Frame { after_frame_id },
             )
             .map_err(map_owner_error)?;
         Ok(frame)
