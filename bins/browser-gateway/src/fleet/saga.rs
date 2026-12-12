@@ -363,7 +363,12 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 dispatch.admission_deadline(),
             )
             .map_err(action_coordination_api_error)?
-            .with_backend(backend);
+            .with_backend(backend)
+            .with_directory(
+                crate::session_directory::isolation(body.isolation.into()),
+                body.metadata.clone(),
+            )
+            .map_err(action_coordination_api_error)?;
             self.actions
                 .enqueue_session_admission(request)
                 .map_err(action_coordination_api_error)?
@@ -789,16 +794,33 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             if key.tenant_id() != tenant {
                 return Err(mismatched());
             }
-            let op = fleet
-                .creates
-                .get(tenant, key.operation_id())
-                .map_err(|_| unavailable())?
-                .ok_or_else(unavailable)?;
-            if op.request_hash().as_bytes() != admission.request().canonical_request_hash() {
-                return Err(mismatched());
-            }
-            let body = SessionCreateRequest::from_admitted_intent(op.intent())?;
-            let mut resource = Self::fleet_session_resource(admission, &body)?;
+            let mut resource = if let Some((backend, requested, metadata)) =
+                admission.request().directory()
+            {
+                Self::fleet_session_resource(
+                    admission,
+                    backend,
+                    public_isolation(requested),
+                    metadata.clone(),
+                )?
+            } else {
+                // Legacy admissions predate the listing projection.
+                let op = fleet
+                    .creates
+                    .get(tenant, key.operation_id())
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                if op.request_hash().as_bytes() != admission.request().canonical_request_hash() {
+                    return Err(mismatched());
+                }
+                let body = SessionCreateRequest::from_admitted_intent(op.intent())?;
+                Self::fleet_session_resource(
+                    admission,
+                    body.backend.unwrap_or_default(),
+                    body.isolation.into(),
+                    body.metadata,
+                )?
+            };
             resource.lifecycle = match admission.state() {
                 GatewaySessionAdmissionState::Active => SessionLifecycle::Ready,
                 GatewaySessionAdmissionState::Closing => SessionLifecycle::Closing,
@@ -818,14 +840,15 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
 
     fn fleet_session_resource(
         admission: &GatewaySessionAdmissionSnapshot,
-        body: &SessionCreateRequest,
+        backend: browserd_core::SessionBackend,
+        requested_isolation: IsolationProfile,
+        mut metadata: BTreeMap<String, String>,
     ) -> Result<SessionResource, ApiError> {
         let placement = admission.placement().ok_or_else(unavailable)?;
         let proof = admission.ready_proof().ok_or_else(unavailable)?;
-        if proof.backend != body.backend.unwrap_or_default() {
+        if proof.backend != backend {
             return Err(mismatched());
         }
-        let mut metadata = body.metadata.clone();
         metadata.remove("restored_from_checkpoint");
         metadata.remove("recovered_from_session");
         if let Some(restored) = &proof.restored_checkpoint {
@@ -843,7 +866,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             id: placement.entry().key().session_id().clone(),
             lifecycle: SessionLifecycle::Ready,
             incarnation: placement.entry().fence().session_incarnation(),
-            requested_isolation: body.isolation.into(),
+            requested_isolation,
             effective_isolation: public_isolation(proof.effective_isolation),
             metadata,
         };
@@ -856,7 +879,12 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         body: &SessionCreateRequest,
     ) -> Result<SessionResource, ApiError> {
         let placement = admission.placement().ok_or_else(unavailable)?;
-        let resource = Self::fleet_session_resource(admission, body)?;
+        let resource = Self::fleet_session_resource(
+            admission,
+            body.backend.unwrap_or_default(),
+            body.isolation.into(),
+            body.metadata.clone(),
+        )?;
         let directory = placement.entry().fence();
         let fence = WorkerSessionFence {
             tenant_id: admission.request().key().tenant_id().clone(),

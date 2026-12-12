@@ -1,5 +1,6 @@
 //! Typed, immutable fleet admission policy and provider-independent transitions.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -530,8 +531,32 @@ impl GatewaySessionAdmissionKey {
 getters!(GatewaySessionAdmissionKey; refs {tenant_id:TenantId,operation_id:OperationId} copies {});
 validated!(GatewaySessionAdmissionRequest {schema_version:u8,
     #[serde(default, skip_serializing_if = "Option::is_none")] backend:Option<SessionBackend>,key:GatewaySessionAdmissionKey,principal_id:PrincipalId,canonical_request_hash:[u8;32],profile_digest:[u8;32],
-    compatibility_digest:[u8;32],isolation:GatewaySessionIsolation,resources:WorkerCapacity,accepted_at:DateTime<Utc>,admission_deadline:DateTime<Utc>});
+    compatibility_digest:[u8;32],isolation:GatewaySessionIsolation,resources:WorkerCapacity,accepted_at:DateTime<Utc>,admission_deadline:DateTime<Utc>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    directory:Option<(GatewaySessionIsolation,BTreeMap<String,String>)>});
 impl GatewaySessionAdmissionRequest {
+    /// Retain only the client-visible listing fields needed after the create intent expires.
+    pub fn with_directory(
+        mut self,
+        requested: GatewaySessionIsolation,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        self.directory = Some((requested, metadata));
+        self.validate()?;
+        Ok(self)
+    }
+    #[must_use]
+    pub fn directory(
+        &self,
+    ) -> Option<(
+        SessionBackend,
+        GatewaySessionIsolation,
+        &BTreeMap<String, String>,
+    )> {
+        self.directory
+            .as_ref()
+            .map(|(requested, metadata)| (self.backend.unwrap_or_default(), *requested, metadata))
+    }
     #[must_use]
     pub fn with_backend(mut self, backend: SessionBackend) -> Self {
         self.backend = Some(backend);
@@ -552,6 +577,7 @@ impl GatewaySessionAdmissionRequest {
         let value = Self {
             schema_version: 1,
             backend: None,
+            directory: None,
             key,
             principal_id,
             canonical_request_hash,
@@ -571,6 +597,23 @@ impl GatewaySessionAdmissionRequest {
             || !digest_valid(&self.profile_digest)
             || !digest_valid(&self.compatibility_digest)
             || !resources_valid(self.resources)
+            || self
+                .directory
+                .as_ref()
+                .is_some_and(|(requested, metadata)| {
+                    !requested.satisfied_by(self.isolation)
+                        || metadata.len() > 32
+                        || metadata.iter().any(|(key, value)| {
+                            !printable(key, 64)
+                                || value.len() > 256
+                                || value.chars().any(char::is_control)
+                        })
+                        || metadata
+                            .iter()
+                            .map(|(key, value)| key.len() + value.len())
+                            .sum::<usize>()
+                            > 4096
+                })
             || millis(self.accepted_at)? >= millis(self.admission_deadline)?
         {
             return Err(Error::InvalidSessionAdmission);

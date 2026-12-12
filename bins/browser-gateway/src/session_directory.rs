@@ -5,7 +5,7 @@ use browserd_coordination::{
     GatewaySessionIsolation as Isolation,
 };
 
-fn isolation(value: IsolationProfile) -> Isolation {
+pub(super) fn isolation(value: IsolationProfile) -> Isolation {
     match value {
         IsolationProfile::SharedContext => Isolation::SharedContext,
         IsolationProfile::TenantDedicatedShard => Isolation::TenantDedicatedShard,

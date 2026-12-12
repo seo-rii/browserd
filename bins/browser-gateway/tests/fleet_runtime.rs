@@ -972,3 +972,28 @@ fn route_failure_after_acceptance_is_not_dispatched_and_replays_after_release() 
     };
     assert_eq!(replay.data().action_id(), &first);
 }
+
+#[test]
+fn listing_preserves_public_metadata_when_the_postgres_create_intent_is_gone() {
+    let f = Fixture::new();
+    let api = f.router(f.runtime());
+    let mut body: serde_json::Value = serde_json::from_str(BODY).unwrap();
+    body["metadata"]["run"] = "listing".into();
+    let result = f.create_with_body(&api, &Uuid::new_v4().to_string(), &body.to_string());
+    let session = result.session().unwrap().clone();
+    f.pg.purge_expired(chrono::Utc::now() + chrono::Duration::hours(25))
+        .unwrap();
+    assert!(
+        f.pg.get(f.principal.tenant_id(), result.id())
+            .unwrap()
+            .is_none()
+    );
+    let api = f.router(f.runtime());
+    let ApiResponse::Sessions(page) = api
+        .execute(&f.principal, ApiRequest::ListSessions(Default::default()))
+        .unwrap()
+    else {
+        panic!("expected session listing");
+    };
+    assert_eq!(page.data().items(), &[session]);
+}
