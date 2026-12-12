@@ -491,7 +491,7 @@ impl Fixture {
 
     fn create_with_body(
         &self,
-        router: &DurableApiRouter<GatewayWorkerRuntime<Peer>>,
+        router: &impl ApiService,
         key: &str,
         body: &str,
     ) -> browserd_api::OperationEnvelope {
@@ -971,6 +971,73 @@ fn route_failure_after_acceptance_is_not_dispatched_and_replays_after_release() 
         panic!("expected replay");
     };
     assert_eq!(replay.data().action_id(), &first);
+}
+
+#[test]
+fn another_gateway_cannot_close_a_placement_before_create_success_is_durable() {
+    use browserd_api::{
+        ApiError, CreateAuthority, RuntimeApiBackend, RuntimeCreateResult, SessionCreateDispatch,
+        SessionCreateRequest,
+    };
+
+    struct InterruptedCreate {
+        creator: Arc<GatewayWorkerRuntime<Peer>>,
+        observer: Arc<GatewayWorkerRuntime<Peer>>,
+        principal: AuthenticatedPrincipal,
+    }
+    impl RuntimeApiBackend for InterruptedCreate {
+        fn manages_create_admission(&self) -> bool {
+            true
+        }
+
+        fn create_session(
+            &self,
+            authority: &CreateAuthority,
+            dispatch: &SessionCreateDispatch,
+            request: &SessionCreateRequest,
+        ) -> RuntimeCreateResult {
+            let outcome = self.creator.create_session(authority, dispatch, request);
+            // Interleave the second gateway exactly between Redis placement and PG success.
+            if let RuntimeCreateResult::Succeeded(session) = &outcome {
+                let response = self.observer.execute_runtime(
+                    &self.principal,
+                    ApiRequest::DeleteSession(session.id.clone()),
+                );
+                assert!(
+                    matches!(response, Err(error) if error.code() == browserd_core::ErrorCode::WorkerUnavailable)
+                );
+            }
+            outcome
+        }
+
+        fn execute_runtime(
+            &self,
+            principal: &AuthenticatedPrincipal,
+            request: ApiRequest,
+        ) -> Result<ApiResponse, ApiError> {
+            self.creator.execute_runtime(principal, request)
+        }
+    }
+
+    let f = Fixture::new();
+    let observer = f.runtime();
+    let runtime = Arc::new(InterruptedCreate {
+        creator: f.runtime(),
+        observer: observer.clone(),
+        principal: f.principal.clone(),
+    });
+    let api = DurableApiRouter::new(runtime, f.pg.clone());
+    let op = f.create_with_body(&api, &Uuid::new_v4().to_string(), BODY);
+    assert_eq!(op.state(), CreateOperationState::Succeeded);
+    // The wrapper also simulates a lost projection callback after PG commits.
+    assert_eq!(observer.maintain_fleet_cleanup(16).unwrap(), 0);
+    let actions =
+        GatewayActionBlockingClient::spawn(f.store.clone(), CoordinationActorConfig::default())
+            .unwrap();
+    let key = GatewaySessionAdmissionKey::new(f.principal.tenant_id().clone(), op.id().clone());
+    let row = actions.get_session_admission(&key).unwrap().unwrap();
+    assert_eq!(row.state(), GatewaySessionAdmissionState::Active);
+    assert!(!row.pending_create_projection());
 }
 
 #[test]

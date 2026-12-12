@@ -718,6 +718,29 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .map_err(action_coordination_api_error)
     }
 
+    fn create_projection_confirmed(
+        fleet: &GatewayFleet<C>,
+        admission: &GatewaySessionAdmissionSnapshot,
+    ) -> bool {
+        let Some(placement) = admission.placement() else {
+            return false;
+        };
+        let key = admission.request().key();
+        fleet
+            .creates
+            .get(key.tenant_id(), key.operation_id())
+            .is_ok_and(|op| {
+                op.is_some_and(|op| {
+                    op.state() == browserd_core::CreateOperationState::Succeeded
+                        && op.request_hash().as_bytes()
+                            == admission.request().canonical_request_hash()
+                        && op.result().is_some_and(|result| {
+                            result.session_id() == placement.entry().key().session_id()
+                        })
+                })
+            })
+    }
+
     /// Cleanup RPCs have a separate cursor and timer so unavailable historical workers
     /// cannot hold up renewal of active leases.
     pub fn maintain_fleet_cleanup(&self, limit: usize) -> Result<usize, ApiError> {
@@ -736,30 +759,13 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         let mut failed = 0;
         for admission in page.admissions() {
             if admission.pending_create_projection()
-                && let Some(placement) = admission.placement()
+                && Self::create_projection_confirmed(fleet, admission)
+                && self
+                    .actions
+                    .ack_session_create_projection(admission)
+                    .is_err()
             {
-                let confirmed = fleet
-                    .creates
-                    .get(
-                        admission.request().key().tenant_id(),
-                        admission.request().key().operation_id(),
-                    )
-                    .is_ok_and(|op| {
-                        op.is_some_and(|op| {
-                            op.state() == browserd_core::CreateOperationState::Succeeded
-                                && op.result().is_some_and(|result| {
-                                    result.session_id() == placement.entry().key().session_id()
-                                })
-                        })
-                    });
-                if confirmed
-                    && self
-                        .actions
-                        .ack_session_create_projection(admission)
-                        .is_err()
-                {
-                    failed += 1;
-                }
+                failed += 1;
             }
             for reservation in admission.pending_cleanup() {
                 if self.deliver_cleanup_ack(reservation).is_err() {
@@ -1166,6 +1172,22 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
             .placement_authority(tenant, session)?
             .ok_or_else(unavailable)?;
         if authority.status() == GatewaySessionPlacementStatus::Ready {
+            // A second gateway can list a placement before the creator commits its
+            // result. Closing it now could strand a failed create and its projection.
+            let admission = self
+                .actions
+                .get_session_admission(authority.admission_key())
+                .map_err(action_coordination_api_error)?
+                .ok_or_else(unavailable)?;
+            if admission.pending_create_projection() {
+                let fleet = self.fleet.as_ref().ok_or_else(unavailable)?;
+                if !Self::create_projection_confirmed(fleet, &admission) {
+                    return Err(unavailable());
+                }
+                self.actions
+                    .ack_session_create_projection(&admission)
+                    .map_err(action_coordination_api_error)?;
+            }
             self.actions
                 .begin_session_close(&authority)
                 .map_err(action_coordination_api_error)?;
