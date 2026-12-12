@@ -6,6 +6,8 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
+from http.cookiejar import CookieJar
 from typing import Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -295,6 +297,8 @@ def _urllib_transport(
     headers: Mapping[str, str],
     body: bytes | None,
     timeout: float,
+    *,
+    viewer_cookie_jar: CookieJar,
 ) -> Response:
     request = Request(url, data=body, headers=dict(headers), method=method)
     # A redirect can reissue a write or change its method. Token consumption is also single-use.
@@ -303,6 +307,9 @@ def _urllib_transport(
         open_request = build_opener(_NoRedirect).open
     try:
         with open_request(request, timeout=timeout) as opened:
+            if method == "POST" and url.endswith("/viewer-ticket") and 200 <= opened.status < 300:
+                # The WebSocket client consumes the ticket. Never attach it to API requests.
+                viewer_cookie_jar.extract_cookies(opened, request)
             return Response(
                 status=opened.status,
                 headers=dict(opened.headers.items()),
@@ -354,7 +361,10 @@ class BrowserdClient:
             )
         )
         self.token = token
-        self.transport = transport or _urllib_transport
+        self.viewer_cookie_jar = CookieJar()
+        self.transport = transport or partial(
+            _urllib_transport, viewer_cookie_jar=self.viewer_cookie_jar
+        )
         self.timeout = max(0.001, timeout)
         self.max_retries = max(0, max_retries)
         self.retry_base = max(0.0, retry_base)

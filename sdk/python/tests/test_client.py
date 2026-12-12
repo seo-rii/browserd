@@ -47,6 +47,40 @@ def wire(name, changes=None, trace_id=None):
 
 
 class ClientTests(unittest.TestCase):
+    def test_default_transport_exposes_scoped_cookie_to_websocket_client(self):
+        from urllib.request import Request
+
+        class Gateway(BaseHTTPRequestHandler):
+            def do_POST(peer):
+                peer.send_response(200)
+                peer.send_header("Set-Cookie", (
+                    "browserd_viewer_ticket=test-only; Path=/v1/sessions/s/viewer; "
+                    "Secure; HttpOnly; SameSite=Strict"
+                ))
+                peer.end_headers()
+                peer.wfile.write(json.dumps(wire("viewer_ticket")).encode())
+
+            def log_message(peer, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Gateway) as server:
+            thread = Thread(target=server.handle_request)
+            thread.start()
+            client = BrowserdClient(f"http://127.0.0.1:{server.server_port}")
+            try:
+                issued = client.create_viewer_ticket("s", {"session_incarnation": 1, "scopes": {"read": True, "control": False, "admin": False}, "ttl_seconds": 60})
+            finally:
+                thread.join()
+        self.assertNotIn("test-only", str(issued))
+        url = client.viewer_websocket_url("s")
+        for candidate in (url, url.replace("/s/", "/other/"), url.replace("127.0.0.1", "localhost")):
+            request = Request(candidate)
+            client.viewer_cookie_jar.add_cookie_header(request)
+            self.assertFalse(request.has_header("Cookie"))
+        secure = Request(url.replace("ws:", "wss:"))
+        client.viewer_cookie_jar.add_cookie_header(secure)
+        self.assertEqual(secure.get_header("Cookie"), "browserd_viewer_ticket=test-only")
+
     def test_default_transport_stops_at_mutation_redirects(self):
         calls = []
 
@@ -164,7 +198,7 @@ class ClientTests(unittest.TestCase):
             {"resolution": "abandoned", "basis": "caller_choice"},
         )
         client.list_events(cursor="cur/a", limit=25)
-        client.create_viewer_ticket("ses/a", {"scope": "viewer:read"})
+        client.create_viewer_ticket("ses/a", {"session_incarnation": 1, "scopes": {"read": True, "control": False, "admin": False}, "ttl_seconds": 60})
         client.create_artifact_upload("ses/a", {"filename": "file.txt"})
         client.get_artifact("ses/a", "art/a")
         client.create_artifact_download_token("ses/a", "art/a")

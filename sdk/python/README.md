@@ -152,3 +152,26 @@ retrieving stored artifacts works with either engine.
 For an explicit engine, pass `"backend": "kitesurf"` or `"backend": "chromium"`.
 Use Chromium for checkpoints and viewer control. When retrying with the same
 idempotency key, keep the request body unchanged. [Session backend selection](../../README.md#session-backend-selection)
+
+## Viewer handshake
+
+Issue a ticket over HTTPS immediately before each handshake. The default
+transport retains the gateway's single-use cookie in `client.viewer_cookie_jar`.
+A custom transport must handle its own cookies. Pass the matching Cookie header
+to your WebSocket library for the exact WSS URL, with the allowed Origin and
+redirects disabled. Keep cookies and handshake headers out of logs.
+
+```python
+from urllib.request import Request
+
+client.create_viewer_ticket(session_id, {
+    "session_incarnation": session_incarnation,
+    "scopes": {"read": True, "control": False, "admin": False},
+    "ttl_seconds": 60,
+})
+handshake = Request(client.viewer_websocket_url(session_id))
+client.viewer_cookie_jar.add_cookie_header(handshake)
+if not handshake.has_header("Cookie"):
+    raise RuntimeError("No viewer cookie matches the secure WebSocket URL")
+# Connect using handshake.full_url and dict(handshake.header_items()).
+```
