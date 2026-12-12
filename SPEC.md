@@ -1776,10 +1776,11 @@ POST /v1/sessions/{session_id}/actions/{action_id}/resolve
 ```json
 {
   "resolution": "confirmed_executed",
-  "basis": "post_read_verification",
-  "note": "주문 내역 페이지에서 주문 번호 확인"
+  "basis": "post_read_verification"
 }
 ```
+
+v1은 별도 `note`를 저장하지 않는다. 검증 근거는 `basis`에 작성한다.
 
 `resolution` 값:
 

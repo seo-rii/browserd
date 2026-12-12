@@ -3115,6 +3115,16 @@ where
             ApiRequest::DecideApproval { approval_id, body } => {
                 self.decide_approval(principal, approval_id, body)
             }
+            ApiRequest::ReconnectSession(_) | ApiRequest::TransferSession(_) => Err(
+                ApiError::invalid_request("session ownership operation is unsupported")
+                    .with_failure_metadata(
+                        false,
+                        std::collections::BTreeMap::from([(
+                            "reason".into(),
+                            "unsupported_operation".into(),
+                        )]),
+                    ),
+            ),
             _ => Err(ApiError::new(
                 ErrorCode::WorkerUnavailable,
                 "runtime endpoint is not available",

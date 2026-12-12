@@ -163,3 +163,10 @@ body to require an engine that supports both features. An explicit incompatible
 describes engine support for workflow requirements. Local installation, policy,
 access grants and individual action options can impose additional limits.
 Retries must retain the same requirements and idempotency key.
+
+## Gateway support
+
+The bundled gateway rejects session reconnect and ownership transfer with
+`invalid_request` and `details.reason = "unsupported_operation"`. Do not retry
+these calls. For action resolution, supply `resolution` and `basis`. The v1
+gateway rejects a separate `note` string.

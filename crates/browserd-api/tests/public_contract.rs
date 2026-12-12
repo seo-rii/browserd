@@ -95,6 +95,17 @@ fn resolution_basis_admission_rejects_what_terminal_custody_rejects() {
             },
         })
     };
+    assert!(
+        decode_action_resolve(
+            r#"{"resolution":"confirmed_executed","basis":"verified","note":"not persisted"}"#
+        )
+        .is_err()
+    );
+    let mut with_note = resolve("verified");
+    if let ApiRequest::ResolveAction(command) = &mut with_note {
+        command.body.note = Some("not persisted".into());
+    }
+    assert!(with_note.validate().is_err());
     let body = |basis: &str| {
         serde_json::json!({"resolution": "confirmed_executed", "basis": basis}).to_string()
     };

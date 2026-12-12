@@ -796,15 +796,26 @@ impl From<ResolutionRequestKind> for ResolutionKind {
 pub struct ActionResolveBody {
     pub resolution: ResolutionRequestKind,
     pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl ActionResolveBody {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.note.is_some() {
+            return Err(ApiError::invalid_request("resolution note is unsupported"));
+        }
+        if !ResolutionAnnotation::is_valid_basis(&self.basis) {
+            return Err(ApiError::invalid_request("resolution basis is invalid"));
+        }
+        Ok(())
+    }
 }
 
 pub fn decode_action_resolve(json: &str) -> Result<ActionResolveBody, ApiError> {
     let request: ActionResolveBody = serde_json::from_str(json)
         .map_err(|_| ApiError::invalid_request("invalid action resolution body"))?;
-    if !ResolutionAnnotation::is_valid_basis(&request.basis) {
-        return Err(ApiError::invalid_request("resolution basis is invalid"));
-    }
+    request.validate()?;
     Ok(request)
 }
 
@@ -2477,11 +2488,7 @@ impl ApiRequest {
                 public_approval_id(*approval_id)?;
                 body.validate()?;
             }
-            Self::ResolveAction(command) => {
-                if !ResolutionAnnotation::is_valid_basis(&command.body.basis) {
-                    return Err(ApiError::invalid_request("resolution basis is invalid"));
-                }
-            }
+            Self::ResolveAction(command) => command.body.validate()?,
             Self::ResumeEvents {
                 last_event_id,
                 limit,
