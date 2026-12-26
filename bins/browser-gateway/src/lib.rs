@@ -451,6 +451,26 @@ const MAX_SESSION_PAGES: usize = 8;
 const MAX_SESSION_ADMISSION_WAITERS: usize = 32;
 const ACTION_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
+/// Visit every independent entry in an already validated, bounded page. The scan
+/// position only schedules work. Each failed entry stays in its durable source
+/// until a later pass confirms it, including after a restart or a lost reply.
+fn visit_recovery_page<T>(
+    entries: &[T],
+    mut visit: impl FnMut(&T) -> Result<bool, ApiError>,
+) -> Result<usize, ApiError> {
+    let mut completed = 0;
+    let mut first_error = None;
+    for entry in entries {
+        match visit(entry) {
+            Ok(done) => completed += usize::from(done),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(completed), Err)
+}
+
 impl<C> GatewayWorkerRuntime<C> {
     /// Reclaim terminal session-listing entries whose last write is older than `retention`
     /// (BRD-018), keeping the listing catalog bounded under session churn while a recently-closed
@@ -677,24 +697,20 @@ impl<C> GatewayWorkerRuntime<C> {
             .actions
             .scan_event_sessions(cursor.clone(), limit)
             .map_err(action_coordination_api_error)?;
-        let mut relayed = 0;
-        for session in page.sessions() {
+        let relayed = visit_recovery_page(page.sessions(), |session| {
             if let Some(loss) = session.loss_claim() {
                 self.actions
                     .materialize_session_loss(loss, 1, Utc::now())
                     .map_err(action_coordination_api_error)?;
             }
-            relayed +=
-                usize::from(self.relay_terminal_event(session.tenant_id(), session.session_id())?);
-        }
-        // Keep the previous cursor on any error. A repeated page only encounters exact
-        // journal retries, and every unacknowledged entry remains discoverable after restart.
+            self.relay_terminal_event(session.tenant_id(), session.session_id())
+        });
         *cursor = if page.is_complete() {
             GatewayEventScanCursor::default()
         } else {
             page.next_cursor().clone()
         };
-        Ok(relayed)
+        relayed
     }
 
     /// Opportunistic delivery reduces latency; the production monitor owns recovery.

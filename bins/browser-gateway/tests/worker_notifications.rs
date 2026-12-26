@@ -195,10 +195,16 @@ impl GatewayWorkerClient for Worker {
                     let source = pending
                         .get_mut(&ack.scope().family())
                         .ok_or(WorkerRpcError::InvalidRequest)?;
-                    if source.front().map(NotificationCommit::ack).as_ref() != Some(ack.as_ref()) {
+                    // A family can contain independent journals. Only the oldest commit
+                    // of the matching source can be acknowledged.
+                    let index = source
+                        .iter()
+                        .position(|commit| commit.scope() == ack.scope())
+                        .ok_or(WorkerRpcError::InvalidRequest)?;
+                    if source[index].ack() != *ack {
                         return Err(WorkerRpcError::InvalidRequest);
                     }
-                    source.pop_front();
+                    source.remove(index);
                     receipts.push((*ack).clone());
                 }
                 if fault == LOSE_ACK_AFTER {
@@ -535,6 +541,66 @@ fn independent_families_rotate_after_failure_and_do_not_require_a_live_session()
         1
     );
     assert_eq!(events(&sink, &tenant).len(), 2);
+    assert_eq!(worker.browser_effects.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn lost_import_reply_preserves_one_source_without_blocking_the_rest_of_its_family() {
+    let tenant = TenantId::new();
+    let family = NotificationSourceFamily::ActionJournal;
+    let [first, second, third] =
+        std::array::from_fn(|_| commit(&tenant, "notification-worker", family, 1));
+    let worker = Arc::new(Worker::new(
+        "notification-worker",
+        vec![first.clone(), second.clone(), third.clone()],
+    ));
+    worker.scripted.lock().expect("scripts").insert(
+        family,
+        VecDeque::from([
+            (
+                None,
+                WorkerNotificationPage {
+                    commits: vec![first.clone(), second.clone()],
+                    cursor: Some("second".to_owned()),
+                    examined: 2,
+                    is_complete: false,
+                },
+            ),
+            (
+                Some("second".to_owned()),
+                WorkerNotificationPage {
+                    commits: vec![third.clone()],
+                    cursor: None,
+                    examined: 1,
+                    is_complete: true,
+                },
+            ),
+        ]),
+    );
+    let sink = memory_sink();
+    sink.mode.store(LOSE_SINK_REPLY, Ordering::SeqCst);
+    let runtime = gateway(worker.clone(), sink.clone());
+    assert!(runtime.reconcile_worker_notifications(2).is_err());
+    assert_eq!(*worker.receipts.lock().expect("ACKs"), [second.ack()]);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            assert_eq!(
+                runtime
+                    .reconcile_worker_notifications(2)
+                    .expect("other family"),
+                0
+            );
+        }
+        assert_eq!(
+            runtime.reconcile_worker_notifications(2).expect("journal"),
+            1
+        );
+    }
+    assert_eq!(
+        *worker.receipts.lock().expect("ACKs"),
+        [second.ack(), third.ack(), first.ack()]
+    );
+    assert_eq!(events(&sink, &tenant).len(), 3);
     assert_eq!(worker.browser_effects.load(Ordering::SeqCst), 0);
 }
 

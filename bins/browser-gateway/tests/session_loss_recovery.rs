@@ -25,10 +25,10 @@ use browserd_coordination::{
     ClaimGatewayAction, CoordinationActorConfig, DirectoryFence, EventCursor, EventOutbox,
     EventOutboxBlockingClient, EventOutboxError, GatewayActionClaimOutcome,
     GatewayActionCoordination, GatewayActionCoordinationError, GatewayActionPlacement,
-    GatewayActionRecoveryCursor, GatewayActionSnapshot, GatewayEventProjection,
-    GatewayEventScanCursor, GatewayEventScanPage, MemoryEventOutbox, MemoryGatewayActionStore,
-    OutboxAppend, OutboxEvent, OutboxEventKind, OutboxPage, SessionLossClaim, SessionLossOutcome,
-    SessionLossReceipt,
+    GatewayActionRecoveryCursor, GatewayActionRecoveryPage, GatewayActionSnapshot,
+    GatewayEventProjection, GatewayEventScanCursor, GatewayEventScanPage, MemoryEventOutbox,
+    MemoryGatewayActionStore, OutboxAppend, OutboxEvent, OutboxEventKind, OutboxPage,
+    SessionLossClaim, SessionLossOutcome, SessionLossReceipt,
 };
 use browserd_core::{
     ActionId, ErrorCode, PageId, PrincipalId, SessionId, SessionLifecycle, TenantId, WorkerId,
@@ -493,6 +493,13 @@ impl GatewayActionCoordination for FaultStore {
     ) -> Result<GatewayEventScanPage, GatewayActionCoordinationError> {
         self.inner.scan_event_sessions(cursor, limit).await
     }
+    async fn scan_pending_actions(
+        &self,
+        cursor: GatewayActionRecoveryCursor,
+        limit: usize,
+    ) -> Result<GatewayActionRecoveryPage, GatewayActionCoordinationError> {
+        self.inner.scan_pending_actions(cursor, limit).await
+    }
     async fn peek_event_projection(
         &self,
         tenant_id: &TenantId,
@@ -714,10 +721,19 @@ impl Fixture {
         )
     }
     fn seed(&self, key: &str, armed: bool, terminal: bool) -> GatewayActionSnapshot {
+        self.seed_session(self.worker.session.clone(), key, armed, terminal)
+    }
+    fn seed_session(
+        &self,
+        session: SessionId,
+        key: &str,
+        armed: bool,
+        terminal: bool,
+    ) -> GatewayActionSnapshot {
         self.executor.block_on(async {
             let claim = ClaimGatewayAction::new(
                 self.principal.tenant_id().clone(),
-                self.worker.session.clone(),
+                session,
                 ActionId::new(),
                 key,
                 CanonicalRequestHash::new([key.as_bytes()[0]; 32]),
@@ -858,6 +874,34 @@ fn lifecycle(response: ApiResponse) -> SessionLifecycle {
         ApiResponse::Session(value) | ApiResponse::SessionClosed(value) => value.data().lifecycle,
         _ => panic!("session resource expected"),
     }
+}
+
+#[test]
+fn lost_session_commit_reply_does_not_block_recovery_of_other_actions_in_the_scan() {
+    let fixture = Fixture::new();
+    let mut actions = ["first", "second", "third"]
+        .map(|key| fixture.seed_session(SessionId::new(), key, false, false));
+    actions.sort_by(|a, b| a.session_id().cmp(b.session_id()));
+    fixture.mode(ReadMode::Lifecycle(WorkerSessionLifecycle::Closed));
+    fixture
+        .store
+        .lose_ensure_reply
+        .store(true, Ordering::SeqCst);
+
+    assert!(fixture.gateway.reconcile_pending_actions(2).is_err());
+    assert!(fixture.row(&actions[1]).terminal().is_some());
+    assert!(fixture.row(&actions[2]).terminal().is_none());
+    assert_eq!(
+        fixture
+            .gateway
+            .reconcile_pending_actions(2)
+            .expect("next page"),
+        1
+    );
+    assert!(fixture.row(&actions[2]).terminal().is_some());
+    fixture.gateway.reconcile_pending_actions(2).expect("wrap");
+    assert!(fixture.row(&actions[0]).terminal().is_some());
+    assert_eq!(fixture.worker.enqueued.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -28,8 +28,8 @@ fn unavailable() -> ApiError {
 }
 
 impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
-    /// One peer/family page per pass. Failed peers rotate too, while their source
-    /// cursor remains unchanged until every imported commit is positively ACKed.
+    /// One peer/family page per pass. Rotate after each validated page even if
+    /// one source stays pending. Validation enforces one head per source.
     pub fn reconcile_worker_notifications(&self, limit: usize) -> Result<usize, ApiError> {
         if !(1..=browserd_worker::MAX_NOTIFICATION_SCOPES_PER_PAGE).contains(&limit) {
             return Err(ApiError::invalid_request(
@@ -81,8 +81,7 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         if !page.is_complete && page.cursor == cursor {
             return Err(unavailable());
         }
-        let mut imported = 0;
-        for commit in &page.commits {
+        let imported = visit_recovery_page(&page.commits, |commit| {
             let expected = commit.ack();
             let ack = outbox
                 .append_notification_commit(commit.clone(), Utc::now())
@@ -104,14 +103,14 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                     worker_epoch,
                     ack,
                 } if observed == worker_id && worker_epoch == serving.epoch && *ack == expected => {
-                    imported += 1
+                    Ok(true)
                 }
                 WorkerRpcResponse::Failure(failure) => {
-                    return Err(worker_api_error(WorkerRpcError::Remote(failure)));
+                    Err(worker_api_error(WorkerRpcError::Remote(failure)))
                 }
-                _ => return Err(unavailable()),
+                _ => Err(unavailable()),
             }
-        }
+        });
         let mut scan = self.notification_scan.lock().map_err(|_| unavailable())?;
         let key = (worker_id, family);
         if page.is_complete {
@@ -119,6 +118,6 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
         } else if let Some(cursor) = page.cursor {
             scan.sources.insert(key, cursor);
         }
-        Ok(imported)
+        imported
     }
 }
