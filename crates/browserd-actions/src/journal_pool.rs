@@ -611,10 +611,11 @@ impl ActionJournalPool {
             if state.poisoned {
                 return Err(err("journal pool admission is closed"));
             }
+            use std::ops::Bound::{Excluded, Unbounded};
+            let lower = cursor.map_or(Unbounded, Excluded);
             state
                 .records
-                .iter()
-                .filter(|(id, _)| cursor.is_none_or(|c| *id > c))
+                .range((lower, Unbounded))
                 .take(max_sessions)
                 .map(|(id, record)| (id.clone(), record.manifest.clone()))
                 .collect::<Vec<_>>()
@@ -630,36 +631,35 @@ impl ActionJournalPool {
             if Instant::now() >= deadline {
                 break;
             }
-            page.cursor = Some(session);
-            page.examined += 1;
-            let Some(manifest) = manifest else {
-                continue;
-            };
-            if !manifest.notifications_enabled
-                || manifest.delete_intent
-                || tenant.is_some_and(|t| manifest.scope.tenant_id() != t)
-            {
-                continue;
-            }
-            self.with_entries(&manifest.scope, |entries| {
-                validate_notification_manifest(&manifest, entries)?;
-                let after = manifest
-                    .notification_ack
-                    .as_ref()
-                    .map_or(0, NotificationAck::source_sequence);
-                if let Some(commit) = entries
-                    .iter()
-                    .filter_map(JournalEntry::notifications)
-                    .find(|c| c.source_sequence() > after)
-                {
+            if let Some(manifest) = manifest.filter(|manifest| {
+                manifest.notifications_enabled
+                    && !manifest.delete_intent
+                    && tenant.is_none_or(|t| manifest.scope.tenant_id() == t)
+            }) {
+                let head = self.with_entries(&manifest.scope, |entries| {
+                    validate_notification_manifest(&manifest, entries)?;
+                    let after = manifest
+                        .notification_ack
+                        .as_ref()
+                        .map_or(0, NotificationAck::source_sequence);
+                    Ok(entries
+                        .iter()
+                        .filter_map(JournalEntry::notifications)
+                        .find(|c| c.source_sequence() > after)
+                        .cloned())
+                })?;
+                if let Some(commit) = head {
+                    // Leave this source first in the next page if its whole
+                    // commit (e.g. state change plus approval) cannot fit.
                     if descriptors + commit.descriptors().len() > MAX_NOTIFICATION_DESCRIPTORS {
-                        return Ok(());
+                        break;
                     }
                     descriptors += commit.descriptors().len();
-                    page.commits.push(commit.clone());
+                    page.commits.push(commit);
                 }
-                Ok(())
-            })?;
+            }
+            page.cursor = Some(session);
+            page.examined += 1;
             if descriptors == MAX_NOTIFICATION_DESCRIPTORS {
                 break;
             }
@@ -667,8 +667,8 @@ impl ActionJournalPool {
         page.is_complete = self
             .state()?
             .records
-            .keys()
-            .all(|key| page.cursor.as_ref().is_some_and(|c| key <= c));
+            .last_key_value()
+            .is_none_or(|(key, _)| page.cursor.as_ref().is_some_and(|c| key <= c));
         Ok(page)
     }
 
