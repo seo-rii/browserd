@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from functools import partial
 from http.cookiejar import CookieJar
-from typing import Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
+from typing import Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, TypeVar, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -342,11 +342,39 @@ def _urllib_transport(
                 body=opened.read(),
             )
     except HTTPError as error:
-        return Response(
-            status=error.code,
-            headers=dict(error.headers.items()) if error.headers else {},
-            body=error.read(),
-        )
+        with error:
+            return Response(
+                status=error.code,
+                headers=dict(error.headers.items()) if error.headers else {},
+                body=error.read(),
+            )
+
+
+def _page_limit(limit: int) -> int:
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("page limit must be an integer from 1 to 100")
+    return limit
+
+
+_Item = TypeVar("_Item")
+
+
+def _iter_items(
+    cursor: str | None,
+    fetch: Callable[[str | None, str], tuple[list[_Item], str | None]],
+) -> Iterator[_Item]:
+    seen: set[str] = set()
+    while True:
+        if cursor is not None:
+            seen.add(cursor)
+        request_id = str(uuid.uuid4())
+        items, cursor = fetch(cursor, request_id)
+        if cursor is not None and cursor in seen:
+            raise TransportError(request_id, ValueError("repeated pagination cursor"))
+        yield from items
+        # A filtered page can be empty even when the directory scan has more rows.
+        if cursor is None:
+            return
 
 
 class WebhookGap(TypedDict):
@@ -544,12 +572,30 @@ class BrowserdClient:
                 lifecycle=lifecycle,
                 isolation=isolation,
                 metadata_key=metadata_key,
-                limit=limit,
+                limit=_page_limit(limit) if limit is not None else None,
                 page_token=page_token,
             ),
             replay="read",
             request_id=request_id,
         ))
+
+    def iter_sessions(
+        self,
+        *,
+        lifecycle: str | None = None,
+        isolation: str | None = None,
+        metadata_key: str | None = None,
+        limit: int | None = None,
+        page_token: str | None = None,
+    ) -> Iterator[SessionResource]:
+        def fetch(token: str | None, request_id: str) -> tuple[list[SessionResource], str | None]:
+            page = self.list_sessions(
+                lifecycle=lifecycle, isolation=isolation, metadata_key=metadata_key,
+                limit=limit, page_token=token, request_id=request_id,
+            )
+            return page["sessions"], page["next_page_token"]
+
+        return _iter_items(page_token, fetch)
 
     def get_session(
         self, session_id: str, *, request_id: str | None = None
@@ -738,12 +784,16 @@ class BrowserdClient:
         limit: int | None = None,
         request_id: str | None = None,
     ) -> EventPage:
-        return cast(EventPage, self._request(
+        request_id = request_id or str(uuid.uuid4())
+        page = cast(EventPage, self._request(
             "GET",
-            self._query("/v1/events", cursor=cursor, limit=limit),
+            self._query("/v1/events", cursor=cursor, limit=_page_limit(limit) if limit is not None else None),
             replay="read",
             request_id=request_id,
         ))
+        if not page["gap"] and page["events"] and page["next_cursor"] in (None, cursor):
+            raise TransportError(request_id, ValueError("event cursor did not advance"))
+        return page
 
     def create_viewer_ticket(
         self,
@@ -803,20 +853,29 @@ class BrowserdClient:
         limit: int = 50,
         request_id: str | None = None,
     ) -> ArtifactListPage:
-        if not session_id or session_id in {".", ".."}:
-            raise ValueError("session_id must be a nonempty identifier, not a dot path segment")
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise ValueError("artifact limit must be an integer from 1 to 100")
         return cast(ArtifactListPage, self._request(
             "GET",
             self._query(
                 f"/v1/sessions/{self._segment(session_id)}/artifacts",
                 after=after,
-                limit=limit,
+                limit=_page_limit(limit),
             ),
             replay="read",
             request_id=request_id,
         ))
+
+    def iter_artifacts(
+        self,
+        session_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Iterator[ArtifactMetadata]:
+        def fetch(cursor: str | None, request_id: str) -> tuple[list[ArtifactMetadata], str | None]:
+            page = self.list_artifacts(session_id, after=cursor, limit=limit, request_id=request_id)
+            return page["artifacts"], page["next_cursor"]
+
+        return _iter_items(after, fetch)
 
     def create_artifact_download_token(
         self,
@@ -845,8 +904,6 @@ class BrowserdClient:
         request_id: str | None = None,
     ) -> bytes:
         """Consume one download token and return the complete artifact in memory."""
-        if any(part in {"", ".", ".."} for part in (session_id, artifact_id)):
-            raise ValueError("invalid artifact path")
         return cast(bytes, self._request(
             "GET",
             f"/v1/sessions/{self._segment(session_id)}/artifacts/{self._segment(artifact_id)}/content",
@@ -870,12 +927,29 @@ class BrowserdClient:
                 "/v1/approvals",
                 state=state,
                 session_id=session_id,
-                limit=limit,
+                limit=_page_limit(limit) if limit is not None else None,
                 page_token=page_token,
             ),
             replay="read",
             request_id=request_id,
         ))
+
+    def iter_approvals(
+        self,
+        *,
+        state: str | None = None,
+        session_id: str | None = None,
+        limit: int | None = None,
+        page_token: str | None = None,
+    ) -> Iterator[Approval]:
+        def fetch(token: str | None, request_id: str) -> tuple[list[Approval], str | None]:
+            page = self.list_approvals(
+                state=state, session_id=session_id, limit=limit,
+                page_token=token, request_id=request_id,
+            )
+            return page["approvals"], page["next_page_token"]
+
+        return _iter_items(page_token, fetch)
 
     def get_approval(
         self, approval_id: str, *, request_id: str | None = None
@@ -971,6 +1045,8 @@ class BrowserdClient:
 
     @staticmethod
     def _segment(value: str) -> str:
+        if not isinstance(value, str) or value in {"", ".", ".."}:
+            raise ValueError("expected a nonempty identifier, not a dot path segment")
         return quote(value, safe="")
 
     @staticmethod

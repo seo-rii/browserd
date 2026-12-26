@@ -157,6 +157,60 @@ export interface RequestOptions {
   waitMs?: number;
 }
 
+export interface SessionListOptions {
+  lifecycle?: SessionState;
+  isolation?: Isolation;
+  metadataKey?: string;
+  limit?: number;
+  pageToken?: string;
+  signal?: AbortSignal;
+}
+
+export interface ApprovalListOptions {
+  state?: string;
+  sessionId?: string;
+  limit?: number;
+  pageToken?: string;
+  signal?: AbortSignal;
+}
+
+export interface ArtifactListOptions {
+  after?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+function pageLimit(limit?: number): number | undefined {
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+    throw new RangeError("page limit must be an integer from 1 to 100");
+  }
+  return limit;
+}
+
+async function* iterItems<T>(
+  cursor: string | undefined,
+  signal: AbortSignal | undefined,
+  fetchPage: (cursor: string | undefined, requestId: string) => Promise<[T[], string | null]>,
+): AsyncGenerator<T> {
+  const seen = new Set<string>();
+  for (;;) {
+    signal?.throwIfAborted();
+    if (cursor !== undefined) seen.add(cursor);
+    const requestId = crypto.randomUUID();
+    const [items, next] = await fetchPage(cursor, requestId);
+    if (next !== null && seen.has(next)) {
+      throw new TransportError(requestId, new Error("repeated pagination cursor"));
+    }
+    for (const item of items) {
+      signal?.throwIfAborted();
+      yield item;
+    }
+    // A filtered page can be empty even when the directory scan has more rows.
+    if (next === null) return;
+    cursor = next;
+  }
+}
+
 type ReplayMode = "read" | "pre-dispatch" | "unsafe" | "consume";
 
 const PRE_DISPATCH_CODES = new Set([
@@ -401,14 +455,21 @@ export class BrowserdClient {
     return this.request("DELETE", `/v1/operations/${this.segment(operationId)}`, { replay: "read", ...options });
   }
 
-  async listSessions(options: { lifecycle?: SessionState; isolation?: Isolation; metadataKey?: string; limit?: number; pageToken?: string; requestId?: string } = {}): Promise<SessionListPage> {
+  async listSessions(options: SessionListOptions & { requestId?: string } = {}): Promise<SessionListPage> {
     return this.request("GET", this.withQuery("/v1/sessions", {
       lifecycle: options.lifecycle,
       isolation: options.isolation,
       metadata_key: options.metadataKey,
-      limit: options.limit,
+      limit: pageLimit(options.limit),
       page_token: options.pageToken,
-    }), { replay: "read", requestId: options.requestId });
+    }), { replay: "read", requestId: options.requestId, signal: options.signal });
+  }
+
+  iterSessions({ pageToken, ...filters }: SessionListOptions = {}): AsyncGenerator<SessionResource> {
+    return iterItems(pageToken, filters.signal, async (cursor, requestId) => {
+      const page = await this.listSessions({ ...filters, pageToken: cursor, requestId });
+      return [page.sessions, page.next_page_token];
+    });
   }
 
   async getSession(sessionId: string, options: Pick<RequestOptions, "requestId"> = {}): Promise<SessionResource> {
@@ -460,7 +521,14 @@ export class BrowserdClient {
   }
 
   async listEvents(options: { cursor?: string; limit?: number; requestId?: string; signal?: AbortSignal } = {}): Promise<EventPage> {
-    return this.request("GET", this.withQuery("/v1/events", { cursor: options.cursor, limit: options.limit }), { replay: "read", requestId: options.requestId, signal: options.signal });
+    const { cursor, limit, requestId = crypto.randomUUID(), signal } = options;
+    const page = await this.request<EventPage>("GET", this.withQuery("/v1/events", {
+      cursor, limit: pageLimit(limit),
+    }), { replay: "read", requestId, signal });
+    if (!page.gap && page.events.length && (page.next_cursor === null || page.next_cursor === cursor)) {
+      throw new TransportError(requestId, new Error("event cursor did not advance"));
+    }
+    return page;
   }
 
   async createViewerTicket(sessionId: string, body: JsonObject, options: Pick<RequestOptions, "requestId"> = {}): Promise<ViewerTicketIssued> {
@@ -483,18 +551,18 @@ export class BrowserdClient {
     );
   }
 
-  async listArtifacts(sessionId: string, options: { after?: string; limit?: number; requestId?: string } = {}): Promise<ArtifactListPage> {
-    if (!sessionId || sessionId === "." || sessionId === "..") {
-      throw new TypeError("sessionId must be a nonempty identifier, not a dot path segment");
-    }
-    const limit = options.limit ?? 50;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-      throw new RangeError("artifact limit must be an integer from 1 to 100");
-    }
+  async listArtifacts(sessionId: string, options: ArtifactListOptions & { requestId?: string } = {}): Promise<ArtifactListPage> {
     return this.request<ArtifactListPage>("GET", this.withQuery(
       `/v1/sessions/${this.segment(sessionId)}/artifacts`,
-      { after: options.after, limit },
-    ), { replay: "read", requestId: options.requestId });
+      { after: options.after, limit: pageLimit(options.limit ?? 50) },
+    ), { replay: "read", requestId: options.requestId, signal: options.signal });
+  }
+
+  iterArtifacts(sessionId: string, { after, ...filters }: ArtifactListOptions = {}): AsyncGenerator<ArtifactMetadata> {
+    return iterItems(after, filters.signal, async (cursor, requestId) => {
+      const page = await this.listArtifacts(sessionId, { ...filters, after: cursor, requestId });
+      return [page.artifacts, page.next_cursor];
+    });
   }
 
   async createArtifactDownloadToken(sessionId: string, artifactId: string, options: Pick<RequestOptions, "requestId"> = {}): Promise<ArtifactDownloadToken> {
@@ -508,21 +576,25 @@ export class BrowserdClient {
     downloadToken: string,
     options: { requestId?: string; signal?: AbortSignal } = {},
   ): Promise<Uint8Array> {
-    if ([sessionId, artifactId].some(id => !id || id === "." || id === "..")) {
-      throw new TypeError("invalid artifact path");
-    }
     return this.request("GET", `/v1/sessions/${this.segment(sessionId)}/artifacts/${this.segment(artifactId)}/content`, {
       replay: "consume", downloadToken, requestId: options.requestId, signal: options.signal,
     });
   }
 
-  async listApprovals(options: { state?: string; sessionId?: string; limit?: number; pageToken?: string; requestId?: string } = {}): Promise<ApprovalListPage> {
+  async listApprovals(options: ApprovalListOptions & { requestId?: string } = {}): Promise<ApprovalListPage> {
     return this.request("GET", this.withQuery("/v1/approvals", {
       state: options.state,
       session_id: options.sessionId,
-      limit: options.limit,
+      limit: pageLimit(options.limit),
       page_token: options.pageToken,
-    }), { replay: "read", requestId: options.requestId });
+    }), { replay: "read", requestId: options.requestId, signal: options.signal });
+  }
+
+  iterApprovals({ pageToken, ...filters }: ApprovalListOptions = {}): AsyncGenerator<Approval> {
+    return iterItems(pageToken, filters.signal, async (cursor, requestId) => {
+      const page = await this.listApprovals({ ...filters, pageToken: cursor, requestId });
+      return [page.approvals, page.next_page_token];
+    });
   }
 
   async getApproval(approvalId: string, options: Pick<RequestOptions, "requestId"> = {}): Promise<Approval> {
@@ -601,6 +673,9 @@ export class BrowserdClient {
   }
 
   private segment(value: string): string {
+    if (typeof value !== "string" || !value || value === "." || value === "..") {
+      throw new TypeError("expected a nonempty identifier, not a dot path segment");
+    }
     return encodeURIComponent(value);
   }
 

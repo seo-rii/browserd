@@ -67,6 +67,26 @@ client.create_action(session_id, {
 })
 ```
 
+## Iterate over collections
+
+Use `iter_sessions`, `iter_approvals` or `iter_artifacts` to read one item at a time.
+Each iterator keeps the initial filters, follows continuations across empty pages
+and requests another page only when needed. The `limit` argument sets the page size
+(1 to 100, default 50). Pass `page_token` for sessions or approvals, or `after` for
+artifacts, to resume a previous listing with the same filters.
+
+```python
+for session in client.iter_sessions(lifecycle="ready", metadata_key="run", limit=25):
+    print(session["id"])
+```
+
+Each page has its own request ID, reused on read retries. A repeated continuation
+raises `TransportError` before yielding items from that page. For event polling,
+an empty page may keep the previous cursor. A nonempty page without an advancing
+cursor raises `TransportError` unless the gateway reports a retention gap.
+
+## Artifacts
+
 List session artifacts, including browser downloads after scan and publication, with
 `list_artifacts`. It returns an `ArtifactListPage` containing `artifacts` and `next_cursor`.
 The default page size is 50; `limit` must be an integer from 1 to 100. Pass `next_cursor`

@@ -487,16 +487,96 @@ class ClientTests(unittest.TestCase):
             self.assertNotIn("Idempotency-Key", headers)
         self.assertEqual(transport.calls[0][2]["X-Request-Id"], "req-list")
 
-    def test_invalid_artifact_limits_and_dot_identifiers_never_reach_transport(self):
+    def test_invalid_page_limits_and_dot_identifiers_never_reach_transport(self):
         transport = ScriptedTransport([])
         client = BrowserdClient("https://api.example", transport=transport)
-        for limit in (0, 101, -1, 1.5, float("nan"), float("inf"), True, "50", None):
+        for limit in (0, 101, -1, 1.5, float("nan"), float("inf"), True, "50"):
+            for method in (client.list_sessions, client.list_approvals, client.list_events):
+                with self.subTest(limit=limit, method=method), self.assertRaises(ValueError):
+                    method(limit=limit)
             with self.subTest(limit=limit), self.assertRaises(ValueError):
                 client.list_artifacts("ses-1", limit=limit)
-        for session_id in ("", ".", ".."):
-            with self.subTest(session_id=session_id), self.assertRaises(ValueError):
-                client.list_artifacts(session_id)
+        with self.assertRaises(ValueError):
+            client.list_artifacts("ses-1", limit=None)
+        for identifier in ("", ".", ".."):
+            for method in (client.list_artifacts, client.get_operation, client.close_session,
+                           client.viewer_websocket_url, client.get_approval):
+                with self.subTest(identifier=identifier, method=method), self.assertRaises(ValueError):
+                    method(identifier)
+            for method in (client.close_page, client.get_artifact, client.cancel_action):
+                with self.subTest(identifier=identifier, method=method), self.assertRaises(ValueError):
+                    method("ses-1", identifier)
         self.assertEqual(transport.calls, [])
+
+    def test_session_iterator_skips_empty_filtered_pages_and_preserves_retry_identity(self):
+        token = "opaque &+/="
+        transport = ScriptedTransport([
+            response(200, wire("sessions", {"sessions": [], "next_page_token": token})),
+            OSError("reset"),
+            response(200, wire("sessions")),
+        ])
+        client = BrowserdClient("https://api.example", transport=transport, sleep=lambda _: None)
+        items = client.iter_sessions(lifecycle="ready", isolation="dedicated_process",
+                                     metadata_key="run", limit=1, page_token="start")
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(list(items), wire("sessions")["data"]["sessions"])
+        self.assertEqual(len(transport.calls), 3)
+        for call, expected in zip(transport.calls, ("start", token, token)):
+            self.assertEqual(parse_qs(urlsplit(call[1]).query), {
+                "lifecycle": ["ready"], "isolation": ["dedicated_process"],
+                "metadata_key": ["run"], "limit": ["1"], "page_token": [expected],
+            })
+        ids = [call[2]["X-Request-Id"] for call in transport.calls]
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual(ids[1], ids[2])
+
+    def test_collection_iterators_use_endpoint_cursors_without_prefetching(self):
+        transport = ScriptedTransport([
+            response(200, wire("approvals", {"next_page_token": "next"})),
+            response(200, wire("approvals", {"approvals": [wire("approval")["data"]["approval"]]})),
+            response(200, wire("artifacts", {"artifacts": [{"id": "one", "state": "available"}],
+                                              "next_cursor": "one"})),
+            response(200, wire("artifacts", {"artifacts": [{"id": "two", "state": "available"}]})),
+        ])
+        client = BrowserdClient("https://api.example", transport=transport)
+        approvals = client.iter_approvals(state="pending", session_id="s/a", limit=2)
+        self.assertEqual(list(approvals), [wire("approval")["data"]["approval"]])
+        self.assertEqual(parse_qs(urlsplit(transport.calls[1][1]).query), {
+            "session_id": ["s/a"], "state": ["pending"], "limit": ["2"], "page_token": ["next"],
+        })
+        artifacts = client.iter_artifacts("s/a", after="zero", limit=1)
+        self.assertEqual(next(artifacts)["id"], "one")
+        self.assertEqual(len(transport.calls), 3)
+        self.assertEqual([item["id"] for item in artifacts], ["two"])
+        self.assertEqual(len(transport.calls), 4)
+        for call, expected in zip(transport.calls[2:], ("zero", "one")):
+            url = urlsplit(call[1])
+            self.assertEqual(url.path, "/v1/sessions/s%2Fa/artifacts")
+            self.assertEqual(parse_qs(url.query), {"after": [expected], "limit": ["1"]})
+
+    def test_repeated_continuations_fail_before_yielding_the_cyclic_page(self):
+        transport = ScriptedTransport([
+            response(200, wire("sessions", {"next_page_token": token})) for token in ("b", "a")
+        ])
+        client = BrowserdClient("https://api.example", transport=transport)
+        sessions = client.iter_sessions(page_token="a")
+        self.assertEqual(next(sessions)["id"], FIXTURE["ids"]["session"])
+        with self.assertRaises(TransportError) as error:
+            next(sessions)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(error.exception.request_id, transport.calls[1][2]["X-Request-Id"])
+
+    def test_only_idle_event_pages_may_keep_the_same_cursor(self):
+        for cursor in (None, "old"):
+            transport = ScriptedTransport([
+                response(200, wire("event_page", {"events": [], "next_cursor": cursor})),
+                response(200, wire("event_page", {"next_cursor": cursor})),
+            ])
+            client = BrowserdClient("https://api.example", transport=transport, sleep=lambda _: None)
+            with self.assertRaises(TransportError) as error:
+                next(client.iter_events(cursor="old", max_polls=2))
+            self.assertEqual(len(transport.calls), 2)
+            self.assertEqual(error.exception.request_id, transport.calls[1][2]["X-Request-Id"])
 
     def test_artifact_listing_retries_read_with_same_pagination_and_request_identity(self):
         page: ArtifactListPage = {"artifacts": [], "next_cursor": None}
