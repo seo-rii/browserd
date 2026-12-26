@@ -8,7 +8,9 @@ import uuid
 from dataclasses import dataclass
 from functools import partial
 from http.cookiejar import CookieJar
-from typing import Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, TypeVar, cast
+from typing import (
+    Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypeAlias, TypedDict, TypeVar, cast,
+)
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -16,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from ._wire import decode_success
 
 JsonObject = dict[str, Any]
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 ActionType = Literal[
     "navigate", "reload", "go_back", "go_forward", "click", "double_click", "hover",
     "fill", "fill_secret", "type_text", "press_key", "scroll", "select_option",
@@ -72,14 +75,19 @@ class ActionRequest(TypedDict):
     execution_timeout_ms: int
 
 
-class ActionResponse(TypedDict):
-    resolution: NotRequired[Literal["confirmed_executed", "confirmed_not_executed", "abandoned"]]
-    resolved_at_millis: NotRequired[int]
+class _ActionResponseFields(TypedDict, total=False):
+    result: JsonValue
+    reason: str
+    resolution: Literal["confirmed_executed", "confirmed_not_executed", "abandoned"]
+    resolved_at_millis: int
+    trace_id: str
+    retryable: Literal[False]
+
+
+class ActionResponse(_ActionResponseFields):
     action_id: str
     status: ActionStatus
     session_sequence: int
-    trace_id: NotRequired[str]
-    retryable: NotRequired[Literal[False]]
 
 
 SessionBackend = Literal["chromium", "kitesurf"]
@@ -328,11 +336,12 @@ def _urllib_transport(
 ) -> Response:
     request = Request(url, data=body, headers=dict(headers), method=method)
     # A redirect can reissue a write or change its method. Token consumption is also single-use.
-    open_request = urlopen
-    if method != "GET" or "X-Browserd-Download-Token" in headers:
-        open_request = build_opener(_NoRedirect).open
     try:
-        with open_request(request, timeout=timeout) as opened:
+        if method != "GET" or "X-Browserd-Download-Token" in headers:
+            opened = build_opener(_NoRedirect).open(request, timeout=timeout)
+        else:
+            opened = urlopen(request, timeout=timeout)
+        with opened:
             if method == "POST" and url.endswith("/viewer-ticket") and 200 <= opened.status < 300:
                 # The WebSocket client consumes the ticket. Never attach it to API requests.
                 viewer_cookie_jar.extract_cookies(opened, request)
@@ -1141,8 +1150,9 @@ class BrowserdClient:
                 and isinstance(envelope.get("details"), dict)
                 and isinstance(envelope.get("trace_id"), str) and envelope["trace_id"]
             ):
-                cause = ValueError(f"HTTP {response.status} without a browserd error envelope")
-                raise DispatchUncertainError(request_id, idempotency_key, cause) from cause
+                invalid = ValueError(f"HTTP {response.status} without a browserd error envelope")
+                raise DispatchUncertainError(request_id, idempotency_key, invalid) from invalid
+            details = envelope.get("details")
             error = BrowserdError(
                 status=response.status,
                 code=str(envelope.get("code", "internal")),
@@ -1150,9 +1160,7 @@ class BrowserdClient:
                     envelope.get("message", f"browserd returned HTTP {response.status}")
                 ),
                 retryable=envelope.get("retryable") is True,
-                details=envelope.get("details")
-                if isinstance(envelope.get("details"), dict)
-                else {},
+                details=details if isinstance(details, dict) else {},
                 trace_id=cast(str | None, envelope.get("trace_id")),
                 request_id=self._header(response.headers, "x-request-id") or request_id,
             )
@@ -1203,6 +1211,8 @@ __all__ = [
     "ArtifactListPage",
     "ArtifactMetadata",
     "ActionResponse",
+    "ActionStatus",
+    "JsonValue",
     "Action",
     "ActionRequest",
     "BrowserdClient",

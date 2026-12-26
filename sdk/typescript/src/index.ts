@@ -1,6 +1,7 @@
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export type JsonObject = Record<string, unknown>;
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type OperationState =
   | "accepted"
   | "queued"
@@ -33,7 +34,17 @@ export type ActionType =
 
 export interface Action extends JsonObject { type: ActionType }
 export interface ActionRequest extends JsonObject { action: Action; page_id: string; if_session_incarnation: number; execution_timeout_ms: number }
-export interface ActionResponse extends JsonObject { resolution?: "confirmed_executed" | "confirmed_not_executed" | "abandoned"; resolved_at_millis?: number; action_id: string; status: ActionStatus; session_sequence: number; trace_id?: string; retryable?: false }
+export interface ActionResponse extends JsonObject {
+  action_id: string;
+  status: ActionStatus;
+  session_sequence: number;
+  result?: JsonValue;
+  reason?: string;
+  resolution?: "confirmed_executed" | "confirmed_not_executed" | "abandoned";
+  resolved_at_millis?: number;
+  trace_id?: string;
+  retryable?: false;
+}
 export interface ApiEnvelope<T> { data: T; trace_id: string }
 export type Isolation = "shared_context" | "tenant_dedicated_shard" | "dedicated_process" | "dedicated_worker";
 export type SessionState = "creating" | "ready" | "closing" | "closed" | "failed";
@@ -289,12 +300,17 @@ function checkAction(value: unknown): void {
   wireString(action.action_id);
   wireState(action.status, ACTION_STATES);
   wireInteger(action.session_sequence, 1);
+  if ("result" in action) requireWire(action.status === "succeeded");
+  if ("reason" in action) {
+    requireWire(action.status === "failed_known" || action.status === "outcome_unknown");
+    wireString(action.reason);
+  }
   if ("resolution" in action || "resolved_at_millis" in action) {
     requireWire(action.status === "outcome_unknown");
     wireState(action.resolution, new Set(["confirmed_executed", "confirmed_not_executed", "abandoned"]));
     wireInteger(action.resolved_at_millis);
   }
-  if (action.status === "outcome_unknown") requireWire(action.retryable === false);
+  if (action.status === "outcome_unknown" || "retryable" in action) requireWire(action.retryable === false);
 }
 function checkArtifact(value: unknown): void {
   const artifact = wireObject(value);

@@ -30,6 +30,22 @@ Events use `kind`, `resource` and `summary`; `next_cursor` advances polling and 
 `EventGapError`. Viewer ticket creation returns `ticket_issued` and download authorization
 returns `download_token`.
 
+A succeeded action can include `result` with any JSON value. Check for the key
+before using it because the gateway may retain only the result digest, and
+`None` is a valid JSON null result. A `failed_known` or `outcome_unknown`
+response can include a string `reason`, such as `not_dispatched` or
+`ambiguous_transport_loss`. Use the status to decide how to handle the outcome.
+
+```python
+from browserd import JsonValue
+
+action = client.wait_for_action(session_id, action_id)
+if action["status"] == "succeeded" and "result" in action:
+    result: JsonValue = action["result"]
+    if isinstance(result, dict) and "node_refs" in result:
+        node_refs = result["node_refs"]
+```
+
 A malformed success response raises `TransportError` for reads and
 `DispatchUncertainError` for mutations. It stops polling immediately and is never replayed.
 The shared `sdk/fixtures/http_contract.json` is checked against the Rust HTTP renderer and

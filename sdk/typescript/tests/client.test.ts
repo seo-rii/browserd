@@ -12,6 +12,7 @@ import {
   TransportError,
   type ArtifactListPage,
   type FetchLike,
+  type JsonValue,
 } from "../src/index.ts";
 
 type Call = { url: string; init: RequestInit };
@@ -705,6 +706,47 @@ test("acceptance timeouts return the original key without automatic resubmission
     return true;
   });
   assert.equal(transport.calls.length, 1);
+});
+
+test("action responses retain optional JSON results and failure reasons", async () => {
+  const results: JsonValue[] = [{ url: "https://example.test/here" }, [1, "x"], false, 0, null];
+  const transport = scripted([
+    ...results.map(result => jsonResponse(200, wire("action_queued", { status: "succeeded", result }))),
+    jsonResponse(200, wire("action_queued", { status: "succeeded" })),
+    jsonResponse(200, wire("action_queued", { status: "failed_known" })),
+    jsonResponse(200, wire("action_queued", { status: "failed_known", reason: "not_dispatched" })),
+    jsonResponse(200, wire("action_unknown")),
+  ]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  for (const expected of results) {
+    const action = await client.waitForAction("s", "a", { maxPolls: 1 });
+    const result: JsonValue | undefined = action.result;
+    assert.deepEqual(result, expected);
+  }
+  assert.equal(Object.hasOwn(await client.getAction("s", "a"), "result"), false);
+  assert.equal(Object.hasOwn(await client.getAction("s", "a"), "reason"), false);
+  const reason: string | undefined = (await client.getAction("s", "a")).reason;
+  assert.equal(reason, "not_dispatched");
+  assert.equal((await client.getAction("s", "a")).reason, "ambiguous_transport_loss");
+});
+
+test("malformed action details stop polling and preserve dispatch identity", async () => {
+  for (const fields of [
+    { status: "queued", result: null },
+    { status: "failed_known", reason: 1 },
+    { status: "outcome_unknown", retryable: false, reason: "" },
+    { status: "succeeded", reason: "not_dispatched" },
+    { status: "succeeded", retryable: true },
+  ]) {
+    const invalid = wire("action_queued", fields);
+    const transport = scripted([jsonResponse(200, invalid), jsonResponse(200, invalid)]);
+    const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, sleep: async () => {} });
+    await assert.rejects(client.waitForAction("s", "a", { maxPolls: 2 }), TransportError);
+    await assert.rejects(client.createAction("s", {
+      page_id: "p", if_session_incarnation: 1, execution_timeout_ms: 1000, action: { type: "get_url" },
+    }, { idempotencyKey: "original" }), error => error instanceof DispatchUncertainError && error.idempotencyKey === "original");
+    assert.equal(transport.calls.length, 2);
+  }
 });
 
 test("polling exposes reconciliation state without changing the original outcome", async () => {

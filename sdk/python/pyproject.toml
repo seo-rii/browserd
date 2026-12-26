@@ -11,5 +11,8 @@ dependencies = []
 [tool.setuptools.packages.find]
 include = ["browserd*"]
 
+[tool.setuptools.package-data]
+browserd = ["py.typed"]
+
 [tool.ruff]
 line-length = 100

@@ -56,6 +56,52 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(Action.__required_keys__, {"type"})
         self.assertTrue({"node_ref", "artifact_ids", "secret_ref", "origins"} <= Action.__optional_keys__)
 
+    def test_action_response_retains_optional_json_results_and_failure_reasons(self):
+        from browserd import ActionResponse, JsonValue
+
+        self.assertEqual(ActionResponse.__required_keys__, {"action_id", "status", "session_sequence"})
+        self.assertTrue({"result", "reason", "retryable", "resolution"} <= ActionResponse.__optional_keys__)
+        results: list[JsonValue] = [{"url": "https://example.test/here"}, [1, "x"], False, 0, None]
+        transport = ScriptedTransport([
+            response(200, wire("action_queued", {"status": "succeeded", "result": result}))
+            for result in results
+        ] + [
+            response(200, wire("action_queued", {"status": "succeeded"})),
+            response(200, wire("action_queued", {"status": "failed_known"})),
+            response(200, wire("action_queued", {"status": "failed_known", "reason": "not_dispatched"})),
+            response(200, wire("action_unknown")),
+        ])
+        client = BrowserdClient("https://api.example", transport=transport)
+        for result in results:
+            action = client.wait_for_action("s", "a", max_polls=1)
+            self.assertEqual(action["result"], result)
+        self.assertNotIn("result", client.get_action("s", "a"))
+        self.assertNotIn("reason", client.get_action("s", "a"))
+        self.assertEqual(client.get_action("s", "a")["reason"], "not_dispatched")
+        self.assertEqual(client.get_action("s", "a")["reason"], "ambiguous_transport_loss")
+
+    def test_malformed_action_details_stop_polling_and_preserve_dispatch_identity(self):
+        for fields in [
+            {"status": "queued", "result": None},
+            {"status": "failed_known", "reason": 1},
+            {"status": "outcome_unknown", "retryable": False, "reason": ""},
+            {"status": "succeeded", "reason": "not_dispatched"},
+            {"status": "succeeded", "retryable": True},
+        ]:
+            with self.subTest(fields=fields):
+                invalid = response(200, wire("action_queued", fields))
+                transport = ScriptedTransport([invalid, invalid])
+                client = BrowserdClient("https://api.example", transport=transport, sleep=lambda _: None)
+                with self.assertRaises(TransportError):
+                    client.wait_for_action("s", "a", max_polls=2)
+                with self.assertRaises(DispatchUncertainError) as error:
+                    client.create_action("s", {
+                        "page_id": "p", "if_session_incarnation": 1, "execution_timeout_ms": 1000,
+                        "action": {"type": "get_url"},
+                    }, idempotency_key="original")
+                self.assertEqual(error.exception.idempotency_key, "original")
+                self.assertEqual(len(transport.calls), 2)
+
     def test_polling_distinguishes_action_outcome_from_reconciliation(self):
         transport = ScriptedTransport([
             response(200, wire("session", {"reconciliation_action_id": "action-1"})),
@@ -120,6 +166,8 @@ class ClientTests(unittest.TestCase):
 
         class Gateway(BaseHTTPRequestHandler):
             def do_POST(peer):
+                # Closing with unread POST bytes can reset the connection on Windows.
+                peer.rfile.read(int(peer.headers.get("Content-Length", 0)))
                 peer.send_response(200)
                 peer.send_header("Set-Cookie", (
                     "browserd_viewer_ticket=test-only; Path=/v1/sessions/s/viewer; "

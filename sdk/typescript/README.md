@@ -30,6 +30,22 @@ Events use `kind`, `resource` and `summary`; `next_cursor` advances polling and 
 `EventGapError`. Viewer ticket creation returns `ticket_issued` and download authorization
 returns `download_token`.
 
+A succeeded action can include `result` with any JSON value. Check for
+`undefined` before using it because the gateway may retain only the result
+digest, and `null` is a valid result. A `failed_known` or `outcome_unknown`
+response can include a string `reason`, such as `not_dispatched` or
+`ambiguous_transport_loss`. Use the status to decide how to handle the outcome.
+
+```ts
+const action = await client.waitForAction(sessionId, actionId);
+if (action.status === "succeeded" && action.result !== undefined) {
+  const result = action.result;
+  if (result !== null && typeof result === "object" && !Array.isArray(result)) {
+    const nodeRefs = result.node_refs;
+  }
+}
+```
+
 A malformed success response raises `TransportError` for reads and
 `DispatchUncertainError` for mutations. It stops polling immediately and is never replayed.
 The shared `sdk/fixtures/http_contract.json` is checked against the Rust HTTP renderer and
