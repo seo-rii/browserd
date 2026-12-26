@@ -45,7 +45,7 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
     const canObserve = () => connected() && !dispatching && !target.pendingNavAbort &&
       !target.installingDocument && allowedPage(target.url);
     if (!canObserve()) throw new Error("browserd page unavailable");
-    const valid = pin => canObserve() && !target.blankReady && pin?.target === target && pin.sessionId === req.sessionId &&
+    const valid = pin => canObserve() && !target.blankReady && pin?.target === target && !pin.consumed && pin.sessionId === req.sessionId &&
       pin.loader === target.loaderId && pin.epoch === target.navigateGeneration + 1 &&
       pin.revision === target.nextNavigationHistoryId && pin.index === target.navigationHistoryIndex &&
       pin.url === target.url && pin.page.isLive();
@@ -117,8 +117,9 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
         (navigate && !allowedPage(url)) || !["load", "domcontentloaded"].includes(waitUntil)) {
       throw new Error("invalid browserd navigation");
     }
-    // Consume once before dispatch. Never retry a navigation after an unknown reply.
-    observed = undefined;
+    // Retire the token before dispatch. If navigation fails without replacing the
+    // document, a fresh inspection can still carry over its live node registry.
+    pin.consumed = true;
     dispatching = true;
     try {
       const response = await handlePage(ctx, { id: req.id, sessionId: req.sessionId,

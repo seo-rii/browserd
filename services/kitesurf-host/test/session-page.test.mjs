@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sessionPage } from "../session-page.mjs";
 
-function session({ onPageState, onActive, onNavigate, node } = {}) {
+function session({ onPageState, onActive, onNavigate, onDispatch, node } = {}) {
   const target = { type: "page", url: "about:blank", sessions: new Set(["attached"]), loaderId: "initial",
     frameId: "frame", viewportWidth: 1024, viewportHeight: 768,
     frames: new Map(), navigationHistoryIndex: 0, nextNavigationHistoryId: 2, navigateGeneration: 0 };
@@ -20,6 +20,7 @@ function session({ onPageState, onActive, onNavigate, node } = {}) {
   }) }; };
   const run = sessionPage(view, async (_, request) => {
     calls.push(request);
+    onDispatch?.();
     target.url = request.params.url ?? target.url;
     const loaderId = "document-" + ++target.navigateGeneration;
     target.loaderId = loaderId;
@@ -78,6 +79,31 @@ test("approved session navigates from blank, repins real documents, and fences r
   revoke();
   await assert.rejects(call("inspect"));
   assert.equal(calls.length, 2);
+});
+
+test("a failed navigation spends its token but keeps nodes on the unchanged document", async () => {
+  for (const method of ["navigate", "reload"]) {
+    let fail = true;
+    const { call, calls, inspectNode } = session({
+      node: { nodeType: 1, backendNodeId: 3, localName: "a" },
+      onDispatch() { if (fail) throw new Error("request failed"); },
+    });
+    const { token } = (await call("inspect")).result;
+    await call("snapshot", { token });
+    const url = "https://example.org/";
+    await assert.rejects(call(method, { token, url }), /request failed/);
+    await assert.rejects(call(method, { token, url }), /stale/);
+    assert.equal(calls.length, 1);
+    const next = (await call("inspect")).result.token;
+    assert.notEqual(next, token);
+    await assert.rejects(inspectNode(token), /stale/);
+    assert.equal((await inspectNode(next)).result.role, "a");
+
+    fail = false;
+    await call(method, { token: next, url });
+    const replacement = (await call("inspect")).result.token;
+    await assert.rejects(inspectNode(replacement), /unknown browserd node/);
+  }
 });
 
 test("an in-flight same-URL reload cannot bind the old document to the new loader", async () => {
@@ -275,7 +301,8 @@ test("the session extension loads with only production manifest modules", async 
     assert(!path.includes("fixture"));
     await copyFile(new URL(path, root), join(directory, basename(path)));
   }
-  const extension = await import(join(directory, "session-page.mjs"));
+  const { pathToFileURL } = await import("node:url");
+  const extension = await import(pathToFileURL(join(directory, "session-page.mjs")));
   assert.equal(typeof extension.sessionPage, "function");
 });
 
