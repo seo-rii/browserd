@@ -14,7 +14,7 @@ function session({ onPageState, onActive, onNavigate, onDispatch, node } = {}) {
     isLive: () => target.navigateGeneration === generation, tryCall: { getRect: async () => null },
     call: { nodeAncestors: async () => ({ ancestorIds: [1] }), describeNode: async () => ({ node }), getPageState: async () => {
       const state = { href: target.url, title: "Example" };
-      onPageState?.();
+      onPageState?.(state);
       return state;
     } },
   }) }; };
@@ -34,6 +34,8 @@ function session({ onPageState, onActive, onNavigate, onDispatch, node } = {}) {
   }));
   return { calls, target, inspectNode: token => run(ctx, { method: "Kitesurf.inspectBrowserdNode",
     id: 2, sessionId: "attached", params: { targetId: "target", token, nodeId: node.backendNodeId } }),
+    readAttribute: token => run(ctx, { method: "Kitesurf.readBrowserdNode", id: 3, sessionId: "attached",
+      params: { targetId: "target", token, nodeId: node.backendNodeId, field: "attribute", name: "data-value" } }),
     browser: ctx.browser, revoke: () => { active = false; },
     call: (method, params, sessionId = "attached") => run(ctx, { method: "Kitesurf." + method + "BrowserdPage",
       id: 1, sessionId, params: { targetId: "target", ...params } }) };
@@ -127,6 +129,26 @@ test("an in-flight same-URL reload cannot bind the old document to the new loade
   assert.notEqual(next.token, first.token);
   assert.equal(next.epoch, first.epoch + 1);
   assert.equal((await call("read", { token: next.token, field: "title" })).result.title, "Example");
+});
+
+test("page and node reads enforce the serialized byte budget without dropping the pin", async () => {
+  const node = { nodeType: 1, backendNodeId: 3, localName: "a", attributes: ["data-value", ""] };
+  let title;
+  const { call, readAttribute } = session({ node, onPageState(state) { state.title = title; } });
+  const { token } = (await call("inspect")).result;
+  await call("snapshot", { token });
+  // Both JSON keys have five characters. Include both the envelope and JSON escaping.
+  for (const text of ["a".repeat(65_524), "가".repeat(21_841) + "x", '"'.repeat(32_762)]) {
+    assert.equal(Buffer.byteLength(JSON.stringify({ title: text })), 65_536);
+    title = node.attributes[1] = text + "a";
+    assert.equal((await call("read", { token, field: "title" })).result.tooLarge, true);
+    assert.equal((await readAttribute(token)).result.tooLarge, true);
+    title = node.attributes[1] = text;
+    assert.equal((await call("read", { token, field: "title" })).result.title, text);
+    assert.equal((await readAttribute(token)).result.value, text);
+  }
+  node.attributes = [];
+  assert.deepEqual((await readAttribute(token)).result, { value: null });
 });
 
 test("a read is discarded if the connection starts closing before its reply", async () => {

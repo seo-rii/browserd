@@ -1,4 +1,4 @@
-import { documentHtml } from "./document.mjs";
+import { documentHtml, inlineRead } from "./document.mjs";
 
 export const documentMethods = new Set(["Kitesurf.snapshotBrowserdPage", "Kitesurf.inspectBrowserdNode",
   "Kitesurf.resolveBrowserdNode", "Kitesurf.readBrowserdNode", "Kitesurf.actBrowserdPage"]);
@@ -136,11 +136,10 @@ export async function documentCommand(ctx, req, pin, live, buildTree, handleInpu
     return { objectId: object.objectId };
   }
   if (field === "html") {
-    const html = await documentHtml(pin.page, nodeId);
-    return html === null ? { tooLarge: true } : { html };
+    return inlineRead("html", await documentHtml(pin.page, nodeId));
   }
   if (field === "attribute" && typeof name === "string" && name.length > 0 && name.length <= 1024) {
-    return { value: attribute(node, name) };
+    return inlineRead("value", attribute(node, name));
   }
   throw new Error("unsupported browserd node read");
 }

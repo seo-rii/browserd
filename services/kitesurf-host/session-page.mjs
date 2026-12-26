@@ -1,6 +1,6 @@
 import { ENGINE_REVISION, SESSION_PROFILE, validGeneration } from "./hooks.mjs";
 import { documentCommand, documentMethods } from "./session-dom.mjs";
-import { documentHtml } from "./document.mjs";
+import { documentHtml, inlineRead } from "./document.mjs";
 
 // A dedicated workerd inherits the session environment before any isolate is created.
 const { locale, timeZone } = new Intl.DateTimeFormat().resolvedOptions();
@@ -100,14 +100,8 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       if (!valid(pin) || state.href !== pin.url) throw new Error("browserd document changed");
       const value = field === "html" ? await documentHtml(pin.page) : field === "url" ? state.href : state.title;
       await requireActive();
-      if (valid(pin) && observed === pin && (field === "html" && value === null ||
-          typeof value === "string" && value.length > 65536)) {
-        return { handled: true, result: { tooLarge: true } };
-      }
-      if (!valid(pin) || observed !== pin || typeof value !== "string") {
-        throw new Error("invalid browserd read result");
-      }
-      return { handled: true, result: { [field]: value } };
+      if (!valid(pin) || observed !== pin) throw new Error("browserd document changed");
+      return { handled: true, result: inlineRead(field, value) };
     }
 
     const navigate = req.method === "Kitesurf.navigateBrowserdPage";
