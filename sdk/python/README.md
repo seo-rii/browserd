@@ -61,6 +61,13 @@ Base URLs must be HTTP(S) and cannot contain credentials, query parameters, or f
 
 Run tests with `PYTHONPATH=. python3 -m unittest discover -s tests -v`.
 
+To test both SDKs against the Rust HTTP router on loopback, run the following
+from the repository root with Python 3.11+ and Node.js 22.18+ on your PATH.
+
+```sh
+cargo test --locked -p browserd-http --test transport sdk_loopback:: -- --ignored --test-threads=2
+```
+
 Query a nested iframe, including an out-of-process iframe, with `frame_path`.
 Each CSS selector in the path must match exactly one frame element in the current
 document. The final `selector` queries that frame's document and returns opaque
