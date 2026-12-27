@@ -582,15 +582,14 @@ async fn respond_healthy_version(writer: &mut Sender, version: &Value) {
     .await;
 }
 
-#[derive(Clone, Copy)]
 enum CleanupProbe {
     ForcedClose,
     HealthyThenDriftedHealth,
     DisposeOnly,
     Clean,
     OrphanTarget,
-    DelayedDispose(Duration),
-    DelayedVerify(Duration),
+    HoldDispose(mpsc::SyncSender<()>),
+    HoldVerify(mpsc::SyncSender<()>),
 }
 
 async fn run_scripted_protocol(
@@ -786,8 +785,8 @@ async fn run_scripted_protocol_with_pipes(
             cleanup_probe,
             CleanupProbe::DisposeOnly
                 | CleanupProbe::Clean
-                | CleanupProbe::DelayedDispose(_)
-                | CleanupProbe::DelayedVerify(_)
+                | CleanupProbe::HoldDispose(_)
+                | CleanupProbe::HoldVerify(_)
         ) {
             let destroyed = serde_json::to_vec(&json!({
                 "method": "Target.targetDestroyed",
@@ -803,8 +802,9 @@ async fn run_scripted_protocol_with_pipes(
                 .await
                 .expect("CDP target-destroyed terminator should be writable");
         }
-        if let CleanupProbe::DelayedDispose(delay) = cleanup_probe {
-            tokio::time::sleep(delay).await;
+        if let CleanupProbe::HoldDispose(reached) = &cleanup_probe {
+            reached.send(()).expect("disposal probe should be waiting");
+            return std::future::pending().await;
         }
         respond(&mut writer, &dispose, json!({})).await;
         if matches!(cleanup_probe, CleanupProbe::DisposeOnly) {
@@ -818,8 +818,11 @@ async fn run_scripted_protocol_with_pipes(
         }
         let targets = read_command(&mut reader).await;
         assert_eq!(targets["method"], "Target.getTargets");
-        if let CleanupProbe::DelayedVerify(delay) = cleanup_probe {
-            tokio::time::sleep(delay).await;
+        if let CleanupProbe::HoldVerify(reached) = &cleanup_probe {
+            reached
+                .send(())
+                .expect("verification probe should be waiting");
+            return std::future::pending().await;
         }
         let target_infos = match cleanup_probe {
             CleanupProbe::OrphanTarget => json!([{
@@ -827,9 +830,10 @@ async fn run_scripted_protocol_with_pipes(
                 "browserContextId": "context-production",
                 "type": "page",
             }]),
-            CleanupProbe::Clean
-            | CleanupProbe::DelayedDispose(_)
-            | CleanupProbe::DelayedVerify(_) => json!([]),
+            CleanupProbe::Clean => json!([]),
+            CleanupProbe::HoldDispose(_) | CleanupProbe::HoldVerify(_) => {
+                unreachable!("the held command never receives a reply")
+            }
             CleanupProbe::ForcedClose
             | CleanupProbe::HealthyThenDriftedHealth
             | CleanupProbe::DisposeOnly => {
@@ -879,10 +883,7 @@ async fn run_scripted_protocol_with_pipes(
             );
             return;
         }
-        if matches!(
-            cleanup_probe,
-            CleanupProbe::Clean | CleanupProbe::DelayedDispose(_) | CleanupProbe::DelayedVerify(_)
-        ) {
+        if matches!(cleanup_probe, CleanupProbe::Clean) {
             let contexts = read_command(&mut reader).await;
             assert_eq!(contexts["method"], "Target.getBrowserContexts");
             respond(&mut writer, &contexts, json!({"browserContextIds": []})).await;
@@ -1108,13 +1109,27 @@ fn readiness_timeout_tombstones_a_create_that_never_acknowledges_cancellation() 
 
 #[test]
 fn readiness_deadline_also_bounds_context_disposal() {
+    assert_readiness_deadline(
+        "production-readiness-dispose-deadline",
+        CleanupProbe::HoldDispose,
+    );
+}
+
+#[test]
+fn readiness_deadline_also_bounds_orphan_verification() {
+    assert_readiness_deadline(
+        "production-readiness-verification-deadline",
+        CleanupProbe::HoldVerify,
+    );
+}
+
+fn assert_readiness_deadline(worker: &str, probe: fn(mpsc::SyncSender<()>) -> CleanupProbe) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .expect("test runtime should build");
-    let worker_id = WorkerId::new("production-readiness-dispose-deadline")
-        .expect("worker identity should be valid");
+    let worker_id = WorkerId::new(worker).expect("worker identity should be valid");
     let worker_epoch = 47;
     let daemon_epoch = 31;
     let (peer_tx, peer_rx) = oneshot::channel();
@@ -1133,8 +1148,10 @@ fn readiness_deadline_also_bounds_context_disposal() {
         kills: AtomicUsize::new(0),
         cancelled_specs: Mutex::new(Vec::new()),
     });
+    // Allow the real startup handshake to finish even on a busy test runner.
+    // The peer then withholds its reply until the test explicitly stops it.
     let bounds =
-        ProductionQualificationBounds::new(Duration::from_millis(150), Duration::from_millis(200))
+        ProductionQualificationBounds::new(Duration::from_secs(1), Duration::from_millis(200))
             .expect("qualification bounds should be valid");
     let config = ProductionSessionShardConfig::new(
         worker_id,
@@ -1150,90 +1167,35 @@ fn readiness_deadline_also_bounds_context_disposal() {
     let factory =
         ProductionSessionShardFactory::new(config, Arc::clone(&sandbox), runtime.handle().clone())
             .expect("multi-thread runtime should be supported");
-    let protocol = runtime.spawn(run_scripted_protocol(
-        peer_rx,
-        CleanupProbe::DelayedDispose(Duration::from_millis(500)),
-    ));
+    let (reached, observed) = mpsc::sync_channel(1);
+    let protocol = runtime.spawn(run_scripted_protocol(peer_rx, probe(reached)));
 
     let started = Instant::now();
-    assert_eq!(
-        factory.qualify_daemon(),
-        Err(DependencyError::OutcomeUncertain)
-    );
+    let result = factory.qualify_daemon();
+    let elapsed = started.elapsed();
+    observed
+        .try_recv()
+        .expect("the peer must reach the selected cleanup command");
+    assert_eq!(result, Err(DependencyError::OutcomeUncertain));
     assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "context disposal must share the original qualification deadline"
+        elapsed < Duration::from_secs(2),
+        "stalled cleanup must respect the qualification deadline, took {elapsed:?}"
     );
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
     assert_eq!(sandbox.claims.load(Ordering::SeqCst), 1);
-    assert!(sandbox.kills.load(Ordering::SeqCst) >= 1);
-    protocol.abort();
-    let _ = wait_protocol(&runtime, protocol);
-}
-
-#[test]
-fn readiness_deadline_also_bounds_orphan_verification() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .expect("test runtime should build");
-    let worker_id = WorkerId::new("production-readiness-verification-deadline")
-        .expect("worker identity should be valid");
-    let worker_epoch = 59;
-    let daemon_epoch = 41;
-    let (peer_tx, peer_rx) = oneshot::channel();
-    let sandbox = Arc::new(ScriptedSandbox {
-        daemon_epoch,
-        cancel_delay: Mutex::new(Duration::ZERO),
-        peer_termination: None,
-        panic_next_cancel: AtomicBool::new(false),
-        missing_binding: false,
-        created_specs: Mutex::new(Vec::new()),
-        pinned_namespaces: Mutex::new(Vec::new()),
-        peers: Mutex::new(VecDeque::from([peer_tx])),
-        launches: AtomicUsize::new(0),
-        claims: AtomicUsize::new(0),
-        renewals: AtomicUsize::new(0),
-        kills: AtomicUsize::new(0),
-        cancelled_specs: Mutex::new(Vec::new()),
+    // A bounded qualification can publish OutcomeUncertain before the owned
+    // cleanup thread has finished. Keep the peer stalled until the exact kill.
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sandbox.kills.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cleanup must kill the shard without a CDP reply");
     });
-    let bounds =
-        ProductionQualificationBounds::new(Duration::from_millis(150), Duration::from_millis(200))
-            .expect("qualification bounds should be valid");
-    let config = ProductionSessionShardConfig::new(
-        worker_id,
-        worker_epoch,
-        daemon_epoch,
-        identity(),
-        ChromiumConnectionConfig::default(),
-        EgressPolicyBinding::new("strict", [15; 32]).expect("egress policy should be valid"),
-        Duration::from_secs(30),
-    )
-    .expect("production shard configuration should be valid")
-    .with_qualification_bounds(bounds);
-    let factory =
-        ProductionSessionShardFactory::new(config, Arc::clone(&sandbox), runtime.handle().clone())
-            .expect("multi-thread runtime should be supported");
-    let protocol = runtime.spawn(run_scripted_protocol(
-        peer_rx,
-        CleanupProbe::DelayedVerify(Duration::from_millis(500)),
-    ));
-
-    let started = Instant::now();
-    assert_eq!(
-        factory.qualify_daemon(),
-        Err(DependencyError::OutcomeUncertain)
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "orphan verification must share the original qualification deadline"
-    );
-    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
-    assert_eq!(sandbox.claims.load(Ordering::SeqCst), 1);
-    assert!(sandbox.kills.load(Ordering::SeqCst) >= 1);
     protocol.abort();
-    let _ = wait_protocol(&runtime, protocol);
+    assert!(wait_protocol(&runtime, protocol).is_err_and(|err| err.is_cancelled()));
 }
 
 #[test]

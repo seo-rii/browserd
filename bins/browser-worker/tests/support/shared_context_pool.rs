@@ -719,17 +719,22 @@ fn pooled_qualifier_releases_membership_lock_during_renderer_rpc() {
     let release = CancellationToken::new();
     *fixture.health_gate.lock().unwrap() = Some((entered, release.clone()));
     std::thread::scope(|scope| {
-        let qualification = scope.spawn(|| ChromiumDriver::qualify(&fixture.router));
-        let entered = observed.recv_timeout(Duration::from_secs(2));
+        let (start, ready) = mpsc::channel();
         let (completed, result) = mpsc::channel();
         let router = &fixture.router;
         let worker = &fixture.worker;
         let heartbeat = scope.spawn(move || {
+            ready.recv().expect("renderer probe should start");
             let renewal = SandboxClient::heartbeat(router, worker, 31);
             let _ = completed.send(renewal);
             renewal
         });
-        let while_renderer_waits = result.recv_timeout(Duration::from_millis(200));
+        let qualification = scope.spawn(|| ChromiumDriver::qualify(&fixture.router));
+        let entered = observed.recv_timeout(Duration::from_secs(2));
+        // Check ordering while the peer is held, independent of thread creation
+        // latency. Always release it before joining, including on timeout.
+        start.send(()).unwrap();
+        let while_renderer_waits = result.recv_timeout(Duration::from_secs(2));
         release.cancel();
         let qualified = qualification.join();
         let renewed = heartbeat.join();
