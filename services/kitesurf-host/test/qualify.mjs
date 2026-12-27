@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 
-async function connect(port, ticket, signal) {
+export async function connect(port, ticket, signal) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/browser`, {
     headers: { Authorization: `Bearer ${ticket}` },
   });
@@ -35,7 +35,7 @@ async function connect(port, ticket, signal) {
   }
 }
 
-async function createPage(cdp) {
+export async function createPage(cdp) {
   const { targetId } = await cdp("Target.createTarget", { url: "about:blank" });
   assert.equal(typeof targetId, "string");
   const { sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true });
