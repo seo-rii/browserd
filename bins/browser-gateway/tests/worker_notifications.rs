@@ -30,6 +30,9 @@ use browserd_worker::{
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+#[path = "support/notification_recovery.rs"]
+mod notification_recovery;
+
 const HEALTHY: usize = 0;
 const UNAVAILABLE: usize = 1;
 const LOSE_SINK_REPLY: usize = 2;
@@ -228,6 +231,7 @@ struct Sink {
     inner: Arc<dyn EventOutbox>,
     mode: AtomicUsize,
     imports: AtomicUsize,
+    before_import: std::sync::OnceLock<tokio::sync::Barrier>,
 }
 #[async_trait]
 impl EventOutbox for Sink {
@@ -246,6 +250,11 @@ impl EventOutbox for Sink {
         self.imports.fetch_add(1, Ordering::SeqCst);
         if self.mode.load(Ordering::SeqCst) == UNAVAILABLE {
             return Err(EventOutboxError::PostgresUnavailable);
+        }
+        if let Some(barrier) = self.before_import.get() {
+            tokio::time::timeout(std::time::Duration::from_secs(5), barrier.wait())
+                .await
+                .map_err(|_| EventOutboxError::PostgresUnavailable)?;
         }
         let ack = self.inner.append_notification_commit(commit, now).await?;
         if self
@@ -343,6 +352,7 @@ fn memory_sink() -> Arc<Sink> {
         inner: Arc::new(MemoryEventOutbox::default()),
         mode: AtomicUsize::new(HEALTHY),
         imports: AtomicUsize::new(0),
+        before_import: Default::default(),
     })
 }
 fn gateway(worker: Arc<Worker>, sink: Arc<Sink>) -> GatewayWorkerRuntime<Worker> {
@@ -659,25 +669,27 @@ fn empty_notification_scope_page_preserves_catalog_progress_until_next_family_pa
     assert_eq!(worker.ack_calls.load(Ordering::SeqCst), 1);
 }
 
+fn postgres_sink(runtime: &tokio::runtime::Runtime, url: &str) -> Arc<Sink> {
+    let postgres = runtime
+        .block_on(PostgresEventOutbox::connect(url, 2, StoreConfig::default()))
+        .expect("owned PostgreSQL fixture");
+    runtime.block_on(postgres.migrate()).expect("schema");
+    Arc::new(Sink {
+        inner: Arc::new(postgres),
+        mode: AtomicUsize::new(HEALTHY),
+        imports: AtomicUsize::new(0),
+        before_import: Default::default(),
+    })
+}
+
 #[test]
 fn postgres_notification_import_lost_reply_survives_gateway_and_pool_restart() {
     let Ok(url) = std::env::var("BROWSERD_COORDINATION_TEST_DATABASE_URL") else {
         return;
     };
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
-    let postgres = runtime
-        .block_on(PostgresEventOutbox::connect(
-            &url,
-            2,
-            StoreConfig::default(),
-        ))
-        .expect("owned PostgreSQL fixture");
-    runtime.block_on(postgres.migrate()).expect("schema");
-    let sink = Arc::new(Sink {
-        inner: Arc::new(postgres),
-        mode: AtomicUsize::new(LOSE_SINK_REPLY),
-        imports: AtomicUsize::new(0),
-    });
+    let sink = postgres_sink(&runtime, &url);
+    sink.mode.store(LOSE_SINK_REPLY, Ordering::SeqCst);
     let tenant = TenantId::new();
     let commit = commit(
         &tenant,
@@ -691,21 +703,7 @@ fn postgres_notification_import_lost_reply_survives_gateway_and_pool_restart() {
     assert_eq!(worker.ack_calls.load(Ordering::SeqCst), 0);
     drop(first);
     drop(sink);
-    let postgres = runtime
-        .block_on(PostgresEventOutbox::connect(
-            &url,
-            2,
-            StoreConfig::default(),
-        ))
-        .expect("reopened PostgreSQL pool");
-    runtime
-        .block_on(postgres.migrate())
-        .expect("idempotent migrations");
-    let sink = Arc::new(Sink {
-        inner: Arc::new(postgres),
-        mode: AtomicUsize::new(HEALTHY),
-        imports: AtomicUsize::new(0),
-    });
+    let sink = postgres_sink(&runtime, &url);
     let restarted = gateway(worker.clone(), sink.clone());
     assert_eq!(
         restarted
