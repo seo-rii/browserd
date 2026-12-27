@@ -7,6 +7,7 @@ use browserd_core::{ActionId, PageId, SessionId, ShardFence, TenantId};
 use browserd_policy::CanonicalActionProposal;
 use browserd_sandbox::LaunchSpec;
 use browserd_session::OwnershipFence;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -28,6 +29,21 @@ struct OwnedContext {
     fence: OwnershipFence,
     options: Option<WorkerSessionOptionsV1>,
     primary_page: PageId,
+}
+
+// Synchronous CDP waits can depend on other tasks on the actor's runtime.
+// Let Tokio hand off the scheduler worker and keep the call in the actor's
+// poll so that a detached context creation cannot race shutdown.
+fn blocking_driver_call<T>(call: impl FnOnce() -> T) -> T {
+    if Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(call)
+    } else {
+        // The production factory requires a multithread runtime. Direct callers
+        // can also use the adapter outside Tokio or on a current-thread runtime.
+        call()
+    }
 }
 
 impl<D> ChromiumDriverShardRuntime<D> {
@@ -152,7 +168,7 @@ impl<D: ChromiumDriver> BrowserShardRuntime for ChromiumDriverShardRuntime<D> {
         if cancellation.is_cancelled() {
             return Err(ShardRuntimeError::Cancelled);
         }
-        self.driver.qualify().map_err(map_dependency_error)
+        blocking_driver_call(|| self.driver.qualify()).map_err(map_dependency_error)
     }
 
     async fn create_context(
@@ -161,7 +177,9 @@ impl<D: ChromiumDriver> BrowserShardRuntime for ChromiumDriverShardRuntime<D> {
         fence: &OwnershipFence,
         cancellation: CancellationToken,
     ) -> Result<(), ShardRuntimeError> {
-        self.create_context_for(None, session_id, fence, None, cancellation)
+        blocking_driver_call(|| {
+            self.create_context_for(None, session_id, fence, None, cancellation)
+        })
     }
 
     async fn create_context_owned(
@@ -171,7 +189,9 @@ impl<D: ChromiumDriver> BrowserShardRuntime for ChromiumDriverShardRuntime<D> {
         fence: &OwnershipFence,
         cancellation: CancellationToken,
     ) -> Result<(), ShardRuntimeError> {
-        self.create_context_for(Some(tenant_id), session_id, fence, None, cancellation)
+        blocking_driver_call(|| {
+            self.create_context_for(Some(tenant_id), session_id, fence, None, cancellation)
+        })
     }
 
     async fn create_context_owned_with_options(
@@ -182,13 +202,15 @@ impl<D: ChromiumDriver> BrowserShardRuntime for ChromiumDriverShardRuntime<D> {
         options: &WorkerSessionOptionsV1,
         cancellation: CancellationToken,
     ) -> Result<(), ShardRuntimeError> {
-        self.create_context_for(
-            Some(tenant_id),
-            session_id,
-            fence,
-            Some(options),
-            cancellation,
-        )
+        blocking_driver_call(|| {
+            self.create_context_for(
+                Some(tenant_id),
+                session_id,
+                fence,
+                Some(options),
+                cancellation,
+            )
+        })
     }
 
     async fn dispose_context(
@@ -200,38 +222,42 @@ impl<D: ChromiumDriver> BrowserShardRuntime for ChromiumDriverShardRuntime<D> {
         if cancellation.is_cancelled() {
             return Err(ShardRuntimeError::Cancelled);
         }
-        let mut contexts = self
-            .contexts
-            .lock()
-            .map_err(|_| ShardRuntimeError::Unavailable)?;
-        match contexts.get(session_id) {
-            Some(context) if &context.fence == fence => {}
-            Some(_) => return Err(ShardRuntimeError::Rejected),
-            None => return Ok(()),
-        }
-        self.driver
-            .close_context_fenced(session_id, fence)
-            .map_err(map_dependency_error)?;
-        contexts.remove(session_id);
-        Ok(())
+        blocking_driver_call(|| {
+            let mut contexts = self
+                .contexts
+                .lock()
+                .map_err(|_| ShardRuntimeError::Unavailable)?;
+            match contexts.get(session_id) {
+                Some(context) if &context.fence == fence => {}
+                Some(_) => return Err(ShardRuntimeError::Rejected),
+                None => return Ok(()),
+            }
+            self.driver
+                .close_context_fenced(session_id, fence)
+                .map_err(map_dependency_error)?;
+            contexts.remove(session_id);
+            Ok(())
+        })
     }
 
     async fn terminate(&self, _fence: &ShardFence) -> Result<(), ShardRuntimeError> {
-        let mut contexts = self
-            .contexts
-            .lock()
-            .map_err(|_| ShardRuntimeError::Unavailable)?;
-        let sessions = contexts
-            .iter()
-            .map(|(session_id, context)| (session_id.clone(), context.fence.clone()))
-            .collect::<Vec<_>>();
-        for (session_id, fence) in sessions {
-            self.driver
-                .close_context_fenced(&session_id, &fence)
-                .map_err(map_dependency_error)?;
-            contexts.remove(&session_id);
-        }
-        Ok(())
+        blocking_driver_call(|| {
+            let mut contexts = self
+                .contexts
+                .lock()
+                .map_err(|_| ShardRuntimeError::Unavailable)?;
+            let sessions = contexts
+                .iter()
+                .map(|(session_id, context)| (session_id.clone(), context.fence.clone()))
+                .collect::<Vec<_>>();
+            for (session_id, fence) in sessions {
+                self.driver
+                    .close_context_fenced(&session_id, &fence)
+                    .map_err(map_dependency_error)?;
+                contexts.remove(&session_id);
+            }
+            Ok(())
+        })
     }
 
     async fn force_terminate(
@@ -247,11 +273,13 @@ impl<D: ChromiumDriver> BrowserShardRuntime for ChromiumDriverShardRuntime<D> {
             Some(_) => return Err(ShardRuntimeError::Rejected),
             None => return self.terminate(fence).await,
         }
-        self.contexts
-            .lock()
-            .map_err(|_| ShardRuntimeError::Unavailable)?
-            .clear();
-        Ok(())
+        blocking_driver_call(|| {
+            self.contexts
+                .lock()
+                .map_err(|_| ShardRuntimeError::Unavailable)?
+                .clear();
+            Ok(())
+        })
     }
 }
 

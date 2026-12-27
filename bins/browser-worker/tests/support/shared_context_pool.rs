@@ -367,17 +367,13 @@ impl Fixture {
         };
         let (ready_tx, ready_rx) = oneshot::channel();
         let mut senders = VecDeque::from([ready_tx]);
-        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
         let runtime_resume_hook = Arc::new(Mutex::new(None));
         let health_gate = Arc::new(Mutex::new(None));
         for _ in 0..4 {
             let (tx, rx) = oneshot::channel();
             senders.push_back(tx);
-            peers.push(runtime.spawn(pooled_peer(
-                rx,
-                runtime_resume_hook.clone(),
-                health_gate.clone(),
-            )));
+            receivers.push(rx);
         }
         let sandbox = Arc::new(PoolSandbox {
             inner: ScriptedSandbox {
@@ -410,6 +406,18 @@ impl Fixture {
         let ready = runtime.spawn(run_scripted_protocol(ready_rx, CleanupProbe::Clean));
         assert_eq!(factory.qualify_daemon(), Ok(()));
         wait_protocol(&runtime, ready).unwrap();
+        // Qualification only uses ready_rx. If it fails, dropping the four
+        // unused senders must not produce unrelated pooled-peer panics.
+        let peers = receivers
+            .into_iter()
+            .map(|rx| {
+                runtime.spawn(pooled_peer(
+                    rx,
+                    runtime_resume_hook.clone(),
+                    health_gate.clone(),
+                ))
+            })
+            .collect();
         let router =
             SessionShardRouter::new(worker.clone(), 31, factory, Arc::new(RejectArtifacts), 16)
                 .unwrap();

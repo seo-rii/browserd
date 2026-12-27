@@ -1615,8 +1615,19 @@ fn readiness_qualification_runs_a_real_shard_and_caches_failure() {
 
 #[test]
 fn concurrent_readiness_callers_share_one_probe_and_one_cleanup() {
+    check_concurrent_readiness(4);
+}
+
+#[test]
+fn readiness_and_context_disposal_progress_with_one_runtime_worker() {
+    // The shard actor and the scripted browser share this worker. Every
+    // synchronous wait must leave the runtime able to process the next CDP reply.
+    check_concurrent_readiness(1);
+}
+
+fn check_concurrent_readiness(workers: usize) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(workers)
         .enable_all()
         .build()
         .expect("test runtime should build");
