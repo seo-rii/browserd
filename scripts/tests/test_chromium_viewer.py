@@ -1,6 +1,7 @@
 """Sandboxed Chromium viewer geometry and IME primitives; full owner gate is separate."""
 import os
 import sys
+import time
 import unittest
 import test_chromium_behavior as behavior
 
@@ -22,8 +23,11 @@ class ChromiumViewerBehavior(unittest.TestCase):
         cdp.on('Page.screencastFrame', frame)
         cdp.send('Page.startScreencast', {'format':'jpeg','quality':70,'maxWidth':1280,'maxHeight':720})
         self.addCleanup(lambda: cdp.send('Page.stopScreencast'))
-        self.page.wait_for_timeout(150)
-        self.assertTrue(frames)
+        # Pump Playwright's event loop until Chromium sends its first frame.
+        deadline = time.monotonic() + 5
+        while not frames and time.monotonic() < deadline:
+            self.page.wait_for_timeout(20)
+        self.assertTrue(frames, "Chromium did not send a screencast frame within 5 s")
         self.assertEqual(frames[-1]['deviceWidth'], 800)
         self.assertEqual(frames[-1]['pageScaleFactor'], 2)
         for kind in ['mousePressed', 'mouseReleased']:
