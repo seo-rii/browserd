@@ -3041,7 +3041,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                         | OwnerActorError::Unavailable
                         | OwnerActorError::OutcomeUncertain)
                 );
-                self.reply_to_bootstrap(response, result, failed)
+                self.reply_and_drain_if_fatal(response, result, failed)
             }
             OwnerRequest::CloseTarget {
                 target_id,
@@ -3049,7 +3049,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
             } => {
                 let result = Box::pin(self.close_target(&target_id, deadline)).await;
                 let failed = result.is_err();
-                self.reply_to_bootstrap(response, result, failed)
+                self.reply_and_drain_if_fatal(response, result, failed)
             }
             _ => Err(OwnerActorError::OutcomeUncertain),
         };
@@ -3060,7 +3060,7 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         result
     }
 
-    fn reply_to_bootstrap<T>(
+    fn reply_and_drain_if_fatal<T>(
         &self,
         response: std_mpsc::SyncSender<Result<T, OwnerActorError>>,
         result: Result<T, OwnerActorError>,
@@ -7012,6 +7012,88 @@ mod tests {
                 .lock()
                 .is_ok_and(|endpoint| matches!(*endpoint, OwnerEndpoint::Terminal))
         );
+    }
+
+    #[tokio::test]
+    async fn health_drift_starts_drain_before_publishing_the_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::unix::pipe::{Receiver, Sender};
+
+        struct DrainProbe {
+            reply: Mutex<std_mpsc::Receiver<Result<(), OwnerActorError>>>,
+            observed: std_mpsc::SyncSender<bool>,
+        }
+        impl TargetManagerDrain for DrainProbe {
+            fn begin_drain(&self) {
+                let pending = self.reply.lock().is_ok_and(|reply| {
+                    matches!(reply.try_recv(), Err(std_mpsc::TryRecvError::Empty))
+                });
+                let _ = self.observed.try_send(pending);
+            }
+        }
+
+        async fn respond(reader: &mut BufReader<Receiver>, writer: &mut Sender, revision: &str) {
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_until(0, &mut bytes))
+                .await
+                .expect("version request deadline")
+                .expect("version request");
+            assert_eq!(bytes.pop(), Some(0));
+            let request: Value = serde_json::from_slice(&bytes).expect("version command");
+            assert_eq!(request["method"], "Browser.getVersion");
+            let mut frame = serde_json::to_vec(&json!({
+                "id": request["id"], "result": {
+                    "protocolVersion": "1.3", "product": "HeadlessChrome/149.0.7827.55",
+                    "revision": revision, "userAgent": "test", "jsVersion": "14.9"
+                }
+            }))
+            .expect("version response");
+            frame.push(0);
+            writer.write_all(&frame).await.expect("version reply");
+        }
+
+        let (response, reply) = std_mpsc::sync_channel(1);
+        let (observed, order) = std_mpsc::sync_channel(1);
+        let drain = Arc::new(DrainProbe {
+            reply: Mutex::new(reply),
+            observed,
+        });
+        let (owner, _manager) = ChromiumConnectionOwner::new_bounded(
+            test_identity(),
+            ChromiumConnectionConfig::default(),
+            test_fence(),
+            8,
+            drain.clone(),
+        )
+        .expect("owner");
+        let (commands, command_writer) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("command pipe");
+        let (event_reader, events) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("event pipe");
+        let pipes =
+            ChromiumCdpPipes::from_owned_fds(command_writer, event_reader).expect("CDP pipes");
+        let mut reader = BufReader::new(Receiver::from_owned_fd(commands).expect("commands"));
+        let mut writer = Sender::from_owned_fd(events).expect("events");
+        let (accepted, ()) = tokio::join!(
+            owner.accept_cdp_pipes(pipes),
+            respond(&mut reader, &mut writer, "r1234567")
+        );
+        assert_eq!(accepted, Ok(()));
+
+        // Leave the response queued so the drain callback can observe the exact
+        // publication order even if the caller would normally wake up much later.
+        assert!(owner.mailbox.endpoint.lock().is_ok_and(|endpoint| {
+            matches!(&*endpoint, OwnerEndpoint::Ready { control, .. }
+                if control.try_send(OwnerRequest::Health { response }).is_ok())
+        }));
+        respond(&mut reader, &mut writer, "r7654321").await;
+        let pending = order.recv_timeout(Duration::from_secs(2));
+        let _ = owner.shutdown_and_join(Duration::from_secs(2)).await;
+        assert_eq!(pending, Ok(true), "drain must precede the health error");
+        assert!(drain.reply.lock().is_ok_and(|reply| matches!(
+            reply.try_recv(),
+            Ok(Err(OwnerActorError::OutcomeUncertain))
+        )));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

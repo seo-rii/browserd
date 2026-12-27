@@ -63,13 +63,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         }
         match completed {
             ControlCompletion::Health { response, result } => {
+                // Lease renewal can follow a failed probe immediately and checks
+                // the drain flag without making another renderer request.
                 let failed = result.is_err();
-                response
-                    .send(result)
-                    .map_err(|_| OwnerActorError::OutcomeUncertain)?;
-                if failed {
-                    return Err(OwnerActorError::OutcomeUncertain);
-                }
+                self.reply_and_drain_if_fatal(response, result, failed)?;
             }
             ControlCompletion::Dialog {
                 target,
