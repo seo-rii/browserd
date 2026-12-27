@@ -148,6 +148,45 @@ approved-artifact and deployment-kernel qualification.
 `scripts/chromium_emulation_matrix.py` records raw CDP measurements separately;
 exit 0 means observations completed, not that the profile or artifact is qualified.
 
+### Local kernel and soak runs on WSL2 or Linux
+
+Use a non-root shell in a Linux checkout, such as `~/src/browserd` inside WSL2.
+Keep the checkout, Chromium and Cargo target directory on the Linux filesystem.
+Install the project's Rust toolchain, Python 3.11+, Playwright for Python, Linux
+Chromium libraries, bubblewrap, util-linux and iproute2. The kernel tests need
+unprivileged user namespaces and `/usr/bin/bwrap`. Leave Chromium's sandbox enabled.
+
+```sh
+python3 -m venv ~/.venvs/browserd
+. ~/.venvs/browserd/bin/activate
+python -m pip install playwright
+python -m playwright install --with-deps --only-shell chromium
+export BROWSERD_TEST_CHROMIUM="$(find "$HOME/.cache/ms-playwright" -type f -name chrome-headless-shell | sort -V | tail -1)"
+python scripts/validation.py kernel --local
+python scripts/validation.py soak --local --duration-seconds 300
+```
+
+An existing Linux Chrome headless shell also works. Set `BROWSERD_TEST_CHROMIUM`
+to its absolute path, or supply `BROWSERD_CHROMIUM_ARTIFACT_ROOT` as described
+below. With both set, the binary must match the artifact. Append `--plan` to
+inspect commands without executing them.
+
+* `kernel --local` runs the in-repository kernel inventory, including real namespace,
+  tmpfs and file descriptor tests, the Linux backend, and live Chromium suites.
+* `soak --local` builds once, then repeats browser input, screenshot, PDF, scrape,
+  proxy and eight-context isolation tests. Each round finishes before the duration
+  is checked. Omitting `--duration-seconds` requests **72 hours** of workload.
+  Keep WSL running and the computer awake. The run stops on a test failure.
+  The report tracks completed rounds, test counts, sampled process-session RSS,
+  and minimum free bytes and inodes on the log filesystem. Only the build and
+  latest round logs are retained. RSS sums can count shared pages more than once.
+
+Both commands run locally without GitHub Actions, external runners or a delegated
+cgroup. Look for `~/logs/browserd-local-*/report.json` with `qualification: false`.
+Local results do not issue deployment receipts or establish production sandbox
+and egress policy, tenant fairness, memory slope or fleet cleanup. Running the
+regular gates without `--local` still requires all deployment evidence.
+
 ### Device-local validation setup
 
 `scripts/prepare_device_artifact.py` snapshots the installed Playwright Chromium
