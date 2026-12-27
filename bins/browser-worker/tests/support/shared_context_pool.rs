@@ -168,29 +168,20 @@ async fn pooled_peer(
     runtime_resume_hook: Arc<Mutex<Option<RuntimeUpdate>>>,
     health_gate: HealthGate,
 ) {
-    let (mut reader, mut writer) = peer.await.expect("pooled CDP pipes");
+    let (reader, mut writer) = peer.await.expect("pooled CDP pipes");
+    let mut reader = BufReader::new(reader);
     let mut contexts = BTreeMap::<String, String>::new();
     let mut targets = BTreeMap::<String, String>::new();
     let mut created = 0u64;
     loop {
-        let mut bytes = Vec::new();
-        loop {
-            let mut byte = [0u8];
-            let count = tokio::time::timeout(Duration::from_secs(15), reader.read(&mut byte))
-                .await
-                .expect("bounded fake peer")
-                .expect("read");
-            if count == 0 {
-                assert!(bytes.is_empty());
-                return;
-            }
-            if byte[0] == 0 {
-                break;
-            }
-            assert!(bytes.len() < 128 * 1024);
-            bytes.push(byte[0]);
-        }
-        let command: Value = serde_json::from_slice(&bytes).unwrap();
+        let Some(command) = tokio::time::timeout(
+            Duration::from_secs(15),
+            next_cdp_command(&mut reader, 128 * 1024),
+        )
+        .await
+        .expect("bounded fake peer") else {
+            return;
+        };
         let flat = command["sessionId"].as_str().unwrap_or("");
         let index = flat.strip_prefix("flat-").unwrap_or("");
         let result = match command["method"].as_str().unwrap() {

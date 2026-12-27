@@ -34,7 +34,7 @@ use browserd_worker::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -524,21 +524,26 @@ impl RoutedArtifactStore for RejectArtifacts {
     }
 }
 
-async fn read_command(reader: &mut Receiver) -> Value {
+// Keep one buffer per pipe so a read can cover several commands without
+// dropping the next frame or scheduling one I/O operation per byte.
+async fn next_cdp_command(reader: &mut BufReader<Receiver>, limit: u64) -> Option<Value> {
     let mut bytes = Vec::new();
-    loop {
-        let mut byte = [0_u8; 1];
-        let read = reader
-            .read(&mut byte)
-            .await
-            .expect("CDP command should be readable");
-        assert_ne!(read, 0, "CDP owner closed before the expected command");
-        if byte[0] == 0 {
-            break;
-        }
-        bytes.push(byte[0]);
+    let count = reader
+        .take(limit + 1)
+        .read_until(0, &mut bytes)
+        .await
+        .expect("CDP command should be readable");
+    if count == 0 {
+        return None;
     }
-    serde_json::from_slice(&bytes).expect("CDP command should be valid JSON")
+    assert_eq!(bytes.pop(), Some(0), "truncated or oversized CDP command");
+    Some(serde_json::from_slice(&bytes).expect("CDP command should be valid JSON"))
+}
+
+async fn read_command(reader: &mut BufReader<Receiver>) -> Value {
+    next_cdp_command(reader, 128 * 1024)
+        .await
+        .expect("CDP owner closed before the expected command")
 }
 
 async fn respond(writer: &mut Sender, command: &Value, result: Value) {
@@ -559,7 +564,7 @@ async fn respond(writer: &mut Sender, command: &Value, result: Value) {
     });
 }
 
-async fn qualify_protocol(reader: &mut Receiver, writer: &mut Sender) {
+async fn qualify_protocol(reader: &mut BufReader<Receiver>, writer: &mut Sender) {
     let version = read_command(reader).await;
     assert_eq!(version["method"], "Browser.getVersion");
     assert_eq!(version["params"], json!({}));
@@ -619,11 +624,12 @@ async fn run_killable_scripted_protocol(
 }
 
 async fn run_scripted_protocol_with_pipes(
-    mut reader: Receiver,
+    reader: Receiver,
     mut writer: Sender,
     cleanup_probe: CleanupProbe,
     health_gate: Option<(mpsc::SyncSender<()>, CancellationToken)>,
 ) {
+    let mut reader = BufReader::new(reader);
     qualify_protocol(&mut reader, &mut writer).await;
     qualify_protocol(&mut reader, &mut writer).await;
 
@@ -848,25 +854,9 @@ async fn run_scripted_protocol_with_pipes(
             let probes = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut probes = 1;
                 loop {
-                    let mut bytes = Vec::new();
-                    loop {
-                        let mut byte = [0_u8; 1];
-                        let read = reader
-                            .read(&mut byte)
-                            .await
-                            .expect("orphan cleanup command should be readable");
-                        if read == 0 {
-                            assert!(bytes.is_empty(), "cleanup must close at a frame boundary");
-                            return probes;
-                        }
-                        if byte[0] == 0 {
-                            break;
-                        }
-                        assert!(bytes.len() < 64 * 1024, "bounded cleanup command");
-                        bytes.push(byte[0]);
-                    }
-                    let command: Value =
-                        serde_json::from_slice(&bytes).expect("valid cleanup command");
+                    let Some(command) = next_cdp_command(&mut reader, 64 * 1024).await else {
+                        return probes;
+                    };
                     assert_eq!(command["method"], "Target.getTargets");
                     assert_eq!(command["params"], json!({}));
                     assert!(command.get("sessionId").is_none());
@@ -1851,14 +1841,21 @@ fn readiness_cleanup_accepts_eof_after_exact_kill_closes_the_cdp_peer() {
         peer_termination,
     ));
 
-    let started = Instant::now();
-    assert_eq!(factory.qualify_daemon(), Ok(()));
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "exact shard termination must not wait for a dead CDP transport timeout"
-    );
-    wait_protocol(&runtime, protocol)
-        .expect("the exact kill must close and join the scripted CDP peer");
+    std::thread::scope(|scope| {
+        let (done, result) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            done.send(factory.qualify_daemon())
+                .expect("qualification result")
+        });
+        wait_protocol(&runtime, protocol)
+            .expect("the exact kill must close and join the scripted CDP peer");
+        // Measure only the wait after EOF, excluding the startup handshake.
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(500)),
+            Ok(Ok(())),
+            "exact shard termination must not wait for a dead CDP transport timeout"
+        );
+    });
     assert_eq!(sandbox.kills.load(Ordering::SeqCst), 1);
 }
 
