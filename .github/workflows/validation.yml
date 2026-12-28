@@ -123,11 +123,41 @@ jobs:
           curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-headless-shell-linux64.zip" -o shell.zip
           echo "$CHROME_SHA256  shell.zip" | sha256sum --check
           unzip -q shell.zip
-          echo "BROWSERD_TEST_CHROMIUM=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          sudo install -d -m 0755 /opt/browserd-ci
+          sudo cp -R chrome-headless-shell-linux64 /opt/browserd-ci/chromium
+          echo "BROWSERD_TEST_CHROMIUM=/opt/browserd-ci/chromium/chrome-headless-shell" >> "$GITHUB_ENV"
+      - name: Check Linux namespace support and the Chromium sandbox
+        run: |
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            # Like Ubuntu's Chrome profile, scope user namespace creation to the
+            # verified binary. Keep the runner's system-wide restrictions intact.
+            sudo apparmor_parser --add <<'PROFILE'
+          abi <abi/4.0>,
+          profile browserd-ci-chromium /opt/browserd-ci/chromium/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+          unshare --user --map-root-user true
+          timeout 30 "$BROWSERD_TEST_CHROMIUM" --dump-dom about:blank
       - name: Linux kernel and live Chromium checks
         run: python3 scripts/validation.py kernel --local --log-dir "$RUNNER_TEMP/local-checks"
       - name: Short browser and worker fault soak
         run: python3 scripts/validation.py soak --local --duration-seconds 60 --log-dir "$RUNNER_TEMP/local-checks"
+      - name: Identify failing local checks
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          for report in pathlib.Path(os.environ["RUNNER_TEMP"], "local-checks").glob("*/report.json"):
+              data = json.loads(report.read_text())
+              for entry in data["commands"]:
+                  if entry.get("exit_code") != 0:
+                      print(entry["name"], entry.get("failed_tests", []))
+                      for line in pathlib.Path(entry["log"]).read_text(errors="replace").splitlines():
+                          if re.match(r"^(?:FAIL|ERROR): |^test [\w:]+ \.\.\. FAILED$", line):
+                              print(line[:200])
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
