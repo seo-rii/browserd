@@ -174,12 +174,35 @@ inspect commands without executing them.
 * `kernel --local` runs the in-repository kernel inventory, including real namespace,
   tmpfs and file descriptor tests, the Linux backend, and live Chromium suites.
 * `soak --local` builds once, then repeats browser input, screenshot, PDF, scrape,
-  proxy and eight-context isolation tests. Each round finishes before the duration
+  proxy and eight-context isolation tests, followed by worker crash and disconnect
+  tests. Each round finishes before the duration
   is checked. Omitting `--duration-seconds` requests **72 hours** of workload.
   Keep WSL running and the computer awake. The run stops on a test failure.
-  The report tracks completed rounds, test counts, sampled process-session RSS,
-  and minimum free bytes and inodes on the log filesystem. Only the build and
-  latest round logs are retained. RSS sums can count shared pages more than once.
+  The report tracks completed rounds, counts by workload, sampled process-session
+  RSS and minimum free bytes and inodes on the log filesystem. Only the build and
+  latest round logs are retained. The RSS trend fits a line through sampled
+  round peaks. Shared pages may be counted twice and each round launches fresh
+  processes, so the trend alone cannot establish a long-lived process leak.
+
+The `local-browser` GitHub Actions job runs the local kernel suite and a short
+soak on Ubuntu for pull requests. To exercise the focused scenarios separately,
+run these commands in the same environment.
+
+```sh
+cargo test --locked -p browserd-worker --test rpc_control_plane process_faults::
+BROWSERD_SESSION_LOAD_ROUNDS=4 cargo test --locked -p browser-worker \
+  --test production_shard_factory concurrent_session_ -- --test-threads=1 --nocapture
+bash scripts/kitesurf/test-runtime.sh /path/to/kitesurf-bundle
+```
+
+The fault tests kill only their own RPC worker child, using a persistent journal
+and a simulated browser. They exercise restart during dispatch, lost replies
+after commit and a client disconnect. Each load round races 16 sessions across
+four tenants for eight slots using scripted CDP, then checks slot reuse. Set
+1–32 rounds. The live Chromium suite separately navigates eight contexts
+concurrently and checks that closing one leaves seven independent proxy routes.
+With `BROWSERD_TEST_CHROMIUM` set, the Kitesurf runtime script also compares
+an offline form, history, reload and screenshot dimensions across both engines.
 
 Both commands run locally without GitHub Actions, external runners or a delegated
 cgroup. Look for `~/logs/browserd-local-*/report.json` with `qualification: false`.

@@ -646,9 +646,12 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
                     soak.complete(entry)
             except (OSError, ValueError) as error:
                 report.update(status="failed", reason=str(error))
+                entry["session_clean"] = local_validation.cleanup_session(entry["pid"])
                 break
         private_json(report_path, report)
         if code:
+            if local and "pid" in entry:
+                entry["session_clean"] = local_validation.cleanup_session(entry["pid"])
             if command.argv[:2] == ("cargo", "test"):
                 entry.update(rust_failure_diagnostics(log_path, command.cwd))
             if (code == 2 and expected is not None and tier in {"kernel", "soak"}
@@ -686,7 +689,10 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
                 report.update(status="failed", reason="source changed during qualification")
         elif final_content is None and report["status"] == "passed":
             report.update(status="failed", reason="source contents could not be verified for qualification")
-    if final_source["source_revision"] != report["source_revision"] or final_source["source_dirty"]:
+    changed = final_source["source_revision"] != report["source_revision"] or final_source["source_dirty"]
+    if changed and soak and not report["source_dirty"] and report["status"] == "passed":
+        report.update(status="failed", reason="source changed during local soak")
+    if changed:
         report["source_dirty"] = True
     private_json(report_path, report)
     return run_dir, report
@@ -707,8 +713,12 @@ def run_local(args: argparse.Namespace, root: Path, env: dict[str, str]) -> int:
             argv = ("cargo", "test", "--locked", "-p", "browserd-worker",
                     "--test", "live_chromium_shared_context", "--test", "live_chromium_capture",
                     "--test", "live_chromium_input")
-            commands = [Command("build", (*argv, "--no-run"), root, 7200),
-                        Command("mixed-browser", (*argv, "--", "--ignored", "--test-threads=1"), root)]
+            commands = [
+                Command("build", (*argv, "--test", "rpc_control_plane", "--no-run"), root, 7200),
+                Command("mixed-browser", (*argv, "--", "--ignored", "--test-threads=1"), root),
+                Command("worker-faults", ("cargo", "test", "--locked", "-p", "browserd-worker",
+                        "--test", "rpc_control_plane", "process_faults::", "--", "--test-threads=1"), root),
+            ]
         if args.plan:
             print(json.dumps({"status": "planned_only", "tier": tier, "qualification": False,
                               "duration_seconds": seconds, "external_runner_required": False,

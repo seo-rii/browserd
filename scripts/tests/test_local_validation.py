@@ -97,21 +97,36 @@ class LocalValidationTests(unittest.TestCase):
             root = Path(directory)
             report = {"commands": []}
             soak = local.Soak(10, report, root)
-            commands = soak.steps(["build", "browser"])
+            commands = soak.steps(["build", "browser", "worker-faults"])
             self.assertEqual(next(commands), (0, "build"))
             report["commands"].append("build")
             with patch.object(local.time, "monotonic", return_value=100) as clock, \
                     patch.object(local, "session_usage", return_value=(0, 0)):
-                for finish in (106, 112):
+                for completed, finish in enumerate((106, 112)):
                     self.assertEqual(next(commands), (1, "browser"))
                     self.assertEqual(report["commands"], ["build"])
                     report["commands"].append("browser")
                     clock.return_value = finish
-                    soak.complete({"passed": 3, "pid": 99})
+                    soak.complete({"name": "browser", "passed": 10, "pid": 99})
+                    self.assertEqual(next(commands), (2, "worker-faults"))
+                    self.assertEqual(report["soak"]["rounds"], completed)
+                    report["commands"].append("worker-faults")
+                    soak.complete({"name": "worker-faults", "passed": 3, "pid": 99})
                 self.assertEqual(list(commands), [])
             self.assertEqual(report["soak"]["rounds"], 2)
             self.assertEqual(report["soak"]["elapsed_seconds"], 12)
-            self.assertEqual(report["soak"]["passed_tests"], 6)
+            self.assertEqual(report["soak"]["passed_tests"], 26)
+            self.assertEqual(report["soak"]["passed_by_workload"], {"browser": 20, "worker-faults": 6})
+            self.assertIsNone(report["soak"]["round_peak_rss_slope_bytes_per_hour"])
+
+    def test_peak_regression_tracks_decreases_and_skips_unsampled_rounds(self):
+        report = {}
+        soak = local.Soak(7200, report, Path("."))
+        for elapsed, size in [(10, 900), (15, 0), (3610, 700), (7210, 500)]:
+            soak.round_peak = size
+            soak.record_peak(elapsed)
+        self.assertEqual(report["soak"]["rss_samples"], 3)
+        self.assertEqual(report["soak"]["round_peak_rss_slope_bytes_per_hour"], -200)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process accounting")
     def test_browser_process_group_is_counted_within_the_workload_session(self):
@@ -126,6 +141,23 @@ class LocalValidationTests(unittest.TestCase):
                 files.append(path)
             with patch.object(Path, "glob", return_value=files):
                 self.assertEqual(local.session_usage(7), (2, 6 * os.sysconf("SC_PAGE_SIZE")))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process accounting")
+    def test_failed_workload_cleans_up_child_in_another_process_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = ("import subprocess, sys\n"
+                      "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], process_group=0)\n"
+                      "raise SystemExit(7)")
+            commands = [validation.Command("browser", (sys.executable, "-c", script), root)]
+            _, report = validation.execute("local-kernel", commands, root, dict(os.environ))
+            self.assertEqual(report["status"], "failed")
+            command, = report["commands"]
+            self.assertEqual(command["exit_code"], 7)
+            self.assertTrue(command["session_clean"])
+            self.assertEqual(local.session_usage(command["pid"]), (0, 0))
+            with self.assertRaises(ValueError):
+                local.cleanup_session(os.getsid(0))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process accounting")
     def test_local_soak_failure_stops_without_receipt(self):
