@@ -86,6 +86,26 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         Ok(())
     }
 
+    pub(super) fn reply_and_drain_if_fatal<T>(
+        &self,
+        response: std_mpsc::SyncSender<Result<T, OwnerActorError>>,
+        result: Result<T, OwnerActorError>,
+        fatal: bool,
+    ) -> Result<(), OwnerActorError> {
+        if fatal {
+            // A caller can immediately try to reuse the shard after receiving the error.
+            // Close the mailbox before signaling drain so reentrant requests fail immediately.
+            if let Some(mailbox) = self.mailbox.upgrade() {
+                mailbox.mark_terminal();
+            }
+            self.ingress.taint_and_drain();
+        }
+        if response.send(result).is_err() || fatal {
+            return Err(OwnerActorError::OutcomeUncertain);
+        }
+        Ok(())
+    }
+
     pub(super) fn dialog_opened(
         &mut self,
         session: Option<&str>,
