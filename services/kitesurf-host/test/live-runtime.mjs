@@ -12,8 +12,8 @@ import { json } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { ENGINE_REVISION, SESSION_PROFILE } from "../hooks.mjs";
 
-const origin = "https://fixture.browserd.test";
-const form = '<!doctype html><meta charset="utf-8"><title>Session fixture</title>' +
+export const origin = "https://fixture.browserd.test";
+export const form = '<!doctype html><meta charset="utf-8"><title>Session fixture</title>' +
   '<main><input id="email" aria-label="Email">' +
   '<button id="save" aria-label="Save" data-value="before">Save</button>' +
   '<output id="result"></output></main>' +

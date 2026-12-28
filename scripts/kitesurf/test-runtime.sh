@@ -14,6 +14,9 @@ host=services/kitesurf-host
   "$runtime/workerd" test --no-verbose test.capnp
 )
 node --test "$host/test/live-session.mjs"
+if [[ -n ${BROWSERD_TEST_CHROMIUM:-} ]]; then
+  node --test "$host/test/live-parity.mjs"
+fi
 
 # Build before opening the host. A mistyped Cargo filter succeeds with zero
 # tests, so check the exact test name before spending the one-use ticket.
