@@ -168,29 +168,20 @@ async fn pooled_peer(
     runtime_resume_hook: Arc<Mutex<Option<RuntimeUpdate>>>,
     health_gate: HealthGate,
 ) {
-    let (mut reader, mut writer) = peer.await.expect("pooled CDP pipes");
+    let (reader, mut writer) = peer.await.expect("pooled CDP pipes");
+    let mut reader = BufReader::new(reader);
     let mut contexts = BTreeMap::<String, String>::new();
     let mut targets = BTreeMap::<String, String>::new();
     let mut created = 0u64;
     loop {
-        let mut bytes = Vec::new();
-        loop {
-            let mut byte = [0u8];
-            let count = tokio::time::timeout(Duration::from_secs(15), reader.read(&mut byte))
-                .await
-                .expect("bounded fake peer")
-                .expect("read");
-            if count == 0 {
-                assert!(bytes.is_empty());
-                return;
-            }
-            if byte[0] == 0 {
-                break;
-            }
-            assert!(bytes.len() < 128 * 1024);
-            bytes.push(byte[0]);
-        }
-        let command: Value = serde_json::from_slice(&bytes).unwrap();
+        let Some(command) = tokio::time::timeout(
+            Duration::from_secs(15),
+            next_cdp_command(&mut reader, 128 * 1024),
+        )
+        .await
+        .expect("bounded fake peer") else {
+            return;
+        };
         let flat = command["sessionId"].as_str().unwrap_or("");
         let index = flat.strip_prefix("flat-").unwrap_or("");
         let result = match command["method"].as_str().unwrap() {
@@ -367,17 +358,13 @@ impl Fixture {
         };
         let (ready_tx, ready_rx) = oneshot::channel();
         let mut senders = VecDeque::from([ready_tx]);
-        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
         let runtime_resume_hook = Arc::new(Mutex::new(None));
         let health_gate = Arc::new(Mutex::new(None));
         for _ in 0..4 {
             let (tx, rx) = oneshot::channel();
             senders.push_back(tx);
-            peers.push(runtime.spawn(pooled_peer(
-                rx,
-                runtime_resume_hook.clone(),
-                health_gate.clone(),
-            )));
+            receivers.push(rx);
         }
         let sandbox = Arc::new(PoolSandbox {
             inner: ScriptedSandbox {
@@ -410,6 +397,18 @@ impl Fixture {
         let ready = runtime.spawn(run_scripted_protocol(ready_rx, CleanupProbe::Clean));
         assert_eq!(factory.qualify_daemon(), Ok(()));
         wait_protocol(&runtime, ready).unwrap();
+        // Qualification only uses ready_rx. If it fails, dropping the four
+        // unused senders must not produce unrelated pooled-peer panics.
+        let peers = receivers
+            .into_iter()
+            .map(|rx| {
+                runtime.spawn(pooled_peer(
+                    rx,
+                    runtime_resume_hook.clone(),
+                    health_gate.clone(),
+                ))
+            })
+            .collect();
         let router =
             SessionShardRouter::new(worker.clone(), 31, factory, Arc::new(RejectArtifacts), 16)
                 .unwrap();
@@ -711,17 +710,22 @@ fn pooled_qualifier_releases_membership_lock_during_renderer_rpc() {
     let release = CancellationToken::new();
     *fixture.health_gate.lock().unwrap() = Some((entered, release.clone()));
     std::thread::scope(|scope| {
-        let qualification = scope.spawn(|| ChromiumDriver::qualify(&fixture.router));
-        let entered = observed.recv_timeout(Duration::from_secs(2));
+        let (start, ready) = mpsc::channel();
         let (completed, result) = mpsc::channel();
         let router = &fixture.router;
         let worker = &fixture.worker;
         let heartbeat = scope.spawn(move || {
+            ready.recv().expect("renderer probe should start");
             let renewal = SandboxClient::heartbeat(router, worker, 31);
             let _ = completed.send(renewal);
             renewal
         });
-        let while_renderer_waits = result.recv_timeout(Duration::from_millis(200));
+        let qualification = scope.spawn(|| ChromiumDriver::qualify(&fixture.router));
+        let entered = observed.recv_timeout(Duration::from_secs(2));
+        // Check ordering while the peer is held, independent of thread creation
+        // latency. Always release it before joining, including on timeout.
+        start.send(()).unwrap();
+        let while_renderer_waits = result.recv_timeout(Duration::from_secs(2));
         release.cancel();
         let qualified = qualification.join();
         let renewed = heartbeat.join();

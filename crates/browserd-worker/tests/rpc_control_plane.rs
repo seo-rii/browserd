@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
@@ -659,13 +660,20 @@ async fn action_rpc_fixture<D: ChromiumDriver, S: SandboxClient>(
     action_rpc_fixture_with_pool(driver, sandbox, endpoint_port, false).await
 }
 
+// Journal startup and restart both check permissions, regardless of the test runner's umask.
+fn private_journal_directory() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
 async fn action_rpc_fixture_with_pool<D: ChromiumDriver, S: SandboxClient>(
     driver: Arc<D>,
     sandbox: Arc<S>,
     endpoint_port: u16,
     pooled: bool,
 ) -> Result<ActionRpcFixture<D, S>, Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
+    let directory = private_journal_directory()?;
     let worker_id = WorkerId::new(format!("worker-rpc-action-{endpoint_port}"))?;
     let peer = AuthenticatedPeer::new(format!("gateway-rpc-action-{endpoint_port}"))
         .map_err(|error| std::io::Error::other(format!("invalid action peer: {error:?}")))?;
@@ -1464,7 +1472,7 @@ async fn invalid_secret_reference_is_rejected_before_action_registration()
 
 #[tokio::test]
 async fn control_plane_rpc_rejects_stale_worker_epoch_before_dependency_effects() {
-    let directory = tempfile::tempdir();
+    let directory = private_journal_directory();
     assert!(directory.is_ok());
     let Some(directory) = directory.ok() else {
         return;
@@ -1560,7 +1568,7 @@ async fn control_plane_rpc_rejects_stale_worker_epoch_before_dependency_effects(
 
 #[tokio::test]
 async fn control_plane_rpc_bounds_create_bindings_and_rejects_cross_tenant_fences() {
-    let directory = tempfile::tempdir();
+    let directory = private_journal_directory();
     assert!(directory.is_ok());
     let Some(directory) = directory.ok() else {
         return;
@@ -1771,7 +1779,7 @@ async fn control_plane_rpc_bounds_create_bindings_and_rejects_cross_tenant_fence
 
 #[tokio::test]
 async fn accepted_pending_approval_action_is_returned_without_dispatching_it() {
-    let directory = tempfile::tempdir();
+    let directory = private_journal_directory();
     assert!(directory.is_ok());
     let Some(directory) = directory.ok() else {
         return;

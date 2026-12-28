@@ -1,3 +1,5 @@
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,11 +8,23 @@ use browserd_chromium::{
 };
 use sha2::{Digest, Sha256};
 
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
 fn compatibility_artifact(directory: &Path) -> Option<PathBuf> {
     let root = directory.join("chromium-artifact");
-    std::fs::create_dir(&root).ok()?;
+    private_dir(&root).ok()?;
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join(name))?
+            .write_all(bytes)
+    };
     let binary = b"verified browserd chromium fixture";
-    std::fs::write(root.join("chromium"), binary).ok()?;
+    write("chromium", binary).ok()?;
     let binary_digest = Sha256Digest::from_hex(&hex::encode(Sha256::digest(binary))).ok()?;
     let bundle_digest = Sha256Digest::from_hex(&"33".repeat(32)).ok()?;
     let catalog = serde_json::to_vec(&serde_json::json!({
@@ -20,9 +34,9 @@ fn compatibility_artifact(directory: &Path) -> Option<PathBuf> {
     .ok()?;
     let icu = b"fixture ICU metadata; no real Chromium qualification";
     let pak = b"fixture locale metadata; no real Chromium qualification";
-    std::fs::write(root.join("native-process-profiles.json"), &catalog).ok()?;
-    std::fs::write(root.join("icudtl.dat"), icu).ok()?;
-    std::fs::write(root.join("ko.pak"), pak).ok()?;
+    write("native-process-profiles.json", &catalog).ok()?;
+    write("icudtl.dat", icu).ok()?;
+    write("ko.pak", pak).ok()?;
     let catalog_digest = Sha256Digest::from_hex(&hex::encode(Sha256::digest(&catalog))).ok()?;
     let icu_digest = Sha256Digest::from_hex(&hex::encode(Sha256::digest(icu))).ok()?;
     let pak_digest = Sha256Digest::from_hex(&hex::encode(Sha256::digest(pak))).ok()?;
@@ -46,19 +60,21 @@ fn compatibility_artifact(directory: &Path) -> Option<PathBuf> {
         ],
     };
     let manifest = serde_json::to_vec(&artifact).ok()?;
-    std::fs::write(root.join("compatibility.json"), manifest).ok()?;
+    write("compatibility.json", &manifest).ok()?;
     Some(root)
 }
 
 #[test]
 fn production_binary_requires_runtime_safety_before_epoch_or_readiness() {
-    let directory = tempfile::tempdir();
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir();
     assert!(directory.is_ok());
     let Some(directory) = directory.ok() else {
         return;
     };
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let artifact_root = compatibility_artifact(directory.path());
     assert!(artifact_root.is_some());
     let Some(artifact_root) = artifact_root else {
@@ -67,11 +83,7 @@ fn production_binary_requires_runtime_safety_before_epoch_or_readiness() {
     let worker_socket = directory.path().join("worker.sock");
     let sandbox_socket = directory.path().join("sandbox.sock");
     let artifact_storage = directory.path().join("artifacts");
-    use std::os::unix::fs::PermissionsExt;
-    assert!(std::fs::create_dir(&artifact_storage).is_ok());
-    assert!(
-        std::fs::set_permissions(&artifact_storage, std::fs::Permissions::from_mode(0o700)).is_ok()
-    );
+    assert!(private_dir(&artifact_storage).is_ok());
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env_remove("BROWSERD_REDIS_URL")
         .env_remove("BROWSERD_REDIS_PREFIX")
@@ -116,12 +128,10 @@ fn production_binary_requires_runtime_safety_before_epoch_or_readiness() {
         return;
     };
     assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr);
-    assert!(stderr.is_ok());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr
-            .ok()
-            .is_some_and(|stderr| stderr.contains("BROWSERD_REDIS_URL is required"))
+        stderr.contains("BROWSERD_REDIS_URL is required"),
+        "unexpected startup error: {stderr}"
     );
     assert!(!directory.path().join("worker.epoch").exists());
     assert!(!worker_socket.exists());
@@ -135,7 +145,7 @@ fn production_binary_rejects_non_internal_tcp_endpoint_before_startup() {
         return;
     };
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env("BROWSERD_WORKER_ID", "worker-production-test")
         .env(
@@ -224,7 +234,7 @@ fn production_binary_rejects_loopback_rpc_before_epoch_mutation() {
         return;
     };
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let epoch_path = directory.path().join("worker.epoch");
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env("BROWSERD_WORKER_ID", "worker-production-test")
@@ -256,7 +266,7 @@ fn production_binary_requires_sandbox_rpc_before_epoch_mutation() {
         return;
     };
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let epoch_path = directory.path().join("worker.epoch");
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env("BROWSERD_WORKER_ID", "worker-production-test")
@@ -291,7 +301,7 @@ fn production_binary_requires_chromium_artifact_before_epoch_mutation() {
         return;
     };
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let epoch_path = directory.path().join("worker.epoch");
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env("BROWSERD_WORKER_ID", "worker-production-test")
@@ -346,7 +356,7 @@ fn production_binary_rejects_tampered_chromium_artifact_before_epoch_mutation() 
     };
     assert!(std::fs::write(artifact_root.join("chromium"), b"tampered").is_ok());
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let epoch_path = directory.path().join("worker.epoch");
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env("BROWSERD_WORKER_ID", "worker-production-test")
@@ -415,7 +425,7 @@ fn production_binary_rejects_invalid_chromium_identity_before_epoch_mutation() {
             .is_some_and(|bytes| std::fs::write(&manifest_path, bytes).is_ok())
     );
     let journal_directory = directory.path().join("actions");
-    assert!(std::fs::create_dir(&journal_directory).is_ok());
+    assert!(private_dir(&journal_directory).is_ok());
     let epoch_path = directory.path().join("worker.epoch");
     let output = Command::new(env!("CARGO_BIN_EXE_browser-worker"))
         .env("BROWSERD_WORKER_ID", "worker-production-test")

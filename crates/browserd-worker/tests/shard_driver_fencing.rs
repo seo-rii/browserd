@@ -365,6 +365,47 @@ async fn dispose_preserves_exact_owned_context_fence_and_rejects_stale_fence_bef
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn context_create_leaves_the_runtime_free_to_deliver_its_reply() {
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let driver = Arc::new(RecordingDriver::gated(started_tx, release_rx));
+    let runtime = Arc::new(ChromiumDriverShardRuntime::new(Arc::clone(&driver)));
+    let fence = shard_fence();
+    let config = BrowserShardActorConfig::new(fence.clone(), 16, 4, 16)
+        .expect("actor config should be valid");
+    let (actor, task) = BrowserShardActor::spawn(config, Arc::clone(&runtime));
+    assert_eq!(actor.activate(&fence).await, Ok(()));
+    let client = ActorChromiumDriver::new(runtime, actor.clone(), fence.clone());
+    let session = SessionId::new();
+    let owner = ownership(11);
+    let create = tokio::spawn({
+        let session = session.clone();
+        let owner = owner.clone();
+        async move {
+            client
+                .create_context_owned_async(&TenantId::new(), &session, &owner)
+                .await
+        }
+    });
+
+    // Only enqueue the peer after the driver has entered the synchronous call.
+    // If the actor monopolizes the sole worker, the driver's bounded wait expires.
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
+    let reply = tokio::spawn(async move { release_tx.send(()) });
+    create
+        .await
+        .expect("create task")
+        .expect("the driver should receive the peer's reply");
+    assert_eq!(reply.await.expect("reply task"), Ok(()));
+    assert_eq!(actor.shutdown(&fence).await, Ok(()));
+    assert!(task.await.is_ok_and(|result| result.is_ok()));
+    assert_eq!(
+        driver.fenced_closes.lock().ok().map(|calls| calls.clone()),
+        Some(vec![(session, owner)])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancellation_after_driver_create_closes_only_the_exact_owned_context() {
     let (started_tx, started_rx) = sync_channel(1);
