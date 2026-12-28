@@ -16,6 +16,7 @@ This program starts test commands, never database services or deployment resourc
 Live Chromium Rust/Python functional suites run explicitly in the kernel tier with
 BROWSERD_TEST_CHROMIUM derived from the verified artifact; they do not replace the
 deployment runner's sandbox and kernel qualification receipt.
+Use kernel --local or soak --local for non-qualifying Linux/WSL2 runs.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from urllib.parse import urlsplit
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import local_validation
 from native_profile_artifact import (
     CATALOG_PATH, MAX_CATALOG_BYTES, MAX_RESOURCE_BYTES, decode_json,
     validate_manifest, validate_native_catalog,
@@ -215,6 +217,7 @@ def build_plan(tier: str, root: Path) -> list[Command]:
     if tier == "fast":
         commands.extend([
             Command("runner-tests", (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_validation.py"), root),
+            Command("local-runner-tests", (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_local_validation.py"), root),
             Command("packaging-tests", (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_package_release.py"), root),
             Command("device-tools-tests", (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_*device*.py"), root),
             Command("device-host-tests", (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_setup_validation_host.py"), root),
@@ -565,7 +568,8 @@ def rust_failure_diagnostics(log_path: Path, root: Path) -> dict:
 
 
 def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, str],
-            qualification: dict[str, str] | None = None, blocked: str | None = None) -> tuple[Path, dict]:
+            qualification: dict[str, str] | None = None, blocked: str | None = None,
+            *, duration_seconds: int | None = None) -> tuple[Path, dict]:
     log_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     log_root.chmod(0o700)
     run_dir = Path(tempfile.mkdtemp(prefix=f"browserd-{tier}-", dir=log_root))
@@ -574,6 +578,10 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
               "kernel_release": platform.release(), "machine": platform.machine()}
     source_root = Path(__file__).resolve().parents[1]
     report.update(source_identity(source_root))
+    local = tier in {"local-kernel", "local-soak"}
+    if local:
+        report.update(qualification=False, chromium=env.get("BROWSERD_TEST_CHROMIUM"))
+    soak = local_validation.Soak(duration_seconds, report, run_dir) if tier == "local-soak" else None
     report_path = run_dir / "report.json"
     if blocked:
         report.update(status="blocked", reason=blocked)
@@ -600,7 +608,8 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
         if "test_chromium" in qualification:
             child_env["BROWSERD_TEST_CHROMIUM"] = qualification["test_chromium"]
     private_json(report_path, report)
-    for index, command in enumerate(commands if not blocked else []):
+    steps = soak.steps(commands) if soak else enumerate(commands)
+    for index, command in steps if not blocked else ():
         log_path = run_dir / f"{index:02d}-{command.name}.log"
         entry = {"name": command.name, "argv": list(command.argv), "cwd": str(command.cwd),
                  "log": str(log_path), "started_at": datetime.now(timezone.utc).isoformat()}
@@ -614,7 +623,10 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
                 entry["pid"] = process.pid
                 private_json(report_path, report)
                 try:
-                    code = process.wait(timeout=command.timeout)
+                    if soak and index:
+                        code = soak.wait(process, command.timeout)
+                    else:
+                        code = process.wait(timeout=command.timeout)
                 except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                     os.killpg(process.pid, signal.SIGTERM)
                     try:
@@ -627,6 +639,14 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
                 output.write(f"command could not start (errno={error.errno})\n".encode())
                 code = 127
         entry.update(exit_code=code, duration_seconds=round(time.monotonic() - started, 3))
+        if local and not code and "--no-run" not in command.argv:
+            try:
+                entry["passed"] = local_validation.test_count(command.argv, log_path)
+                if soak:
+                    soak.complete(entry)
+            except (OSError, ValueError) as error:
+                report.update(status="failed", reason=str(error))
+                break
         private_json(report_path, report)
         if code:
             if command.argv[:2] == ("cargo", "test"):
@@ -672,13 +692,77 @@ def execute(tier: str, commands: list[Command], log_root: Path, env: dict[str, s
     return run_dir, report
 
 
+def run_local(args: argparse.Namespace, root: Path, env: dict[str, str]) -> int:
+    tier = f"local-{args.tier}"
+    seconds = None
+    blocked = None
+    child = {key: value for key, value in env.items()
+             if not key.startswith("BROWSERD_VALIDATION_") and key not in {
+                 "BROWSERD_KERNEL_RUNNER", "BROWSERD_SOAK_RUNNER", "BROWSERD_TRUSTED_VALIDATION"}}
+    try:
+        if args.tier == "kernel":
+            commands = build_plan("kernel", root)
+        else:
+            seconds = args.duration_seconds or 72 * 60 * 60
+            argv = ("cargo", "test", "--locked", "-p", "browserd-worker",
+                    "--test", "live_chromium_shared_context", "--test", "live_chromium_capture",
+                    "--test", "live_chromium_input")
+            commands = [Command("build", (*argv, "--no-run"), root, 7200),
+                        Command("mixed-browser", (*argv, "--", "--ignored", "--test-threads=1"), root)]
+        if args.plan:
+            print(json.dumps({"status": "planned_only", "tier": tier, "qualification": False,
+                              "duration_seconds": seconds, "external_runner_required": False,
+                              "commands": [{"name": c.name, "argv": c.argv} for c in commands]}, indent=2))
+            return 0
+        artifact = child.get("BROWSERD_CHROMIUM_ARTIFACT_ROOT")
+        binary = child.get("BROWSERD_TEST_CHROMIUM")
+        if artifact:
+            verify_artifact(Path(artifact))
+            binary = pinned_test_chromium(Path(artifact), child)
+        if not binary:
+            raise GateError("set BROWSERD_TEST_CHROMIUM or BROWSERD_CHROMIUM_ARTIFACT_ROOT")
+        if platform.system() != "Linux" or os.geteuid() == 0:
+            raise GateError("local Chromium requires Linux or WSL2 as a non-root user")
+        path = Path(binary)
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            raise GateError("BROWSERD_TEST_CHROMIUM must point to an absolute Linux executable")
+        if args.tier == "kernel":
+            if not Path("/usr/bin/bwrap").is_file() or any(
+                    not shutil.which(tool, path=child.get("PATH", os.defpath))
+                    for tool in ("unshare", "nsenter", "ip")):
+                raise GateError("local kernel requires /usr/bin/bwrap, util-linux and iproute2")
+            if not local_validation.has_playwright():
+                raise GateError("install Playwright in the current Python environment")
+        child["BROWSERD_TEST_CHROMIUM"] = str(path.resolve())
+        child["CARGO_TERM_COLOR"] = "never"
+        child["RUST_TEST_THREADS"] = "1"
+    except (GateError, OSError) as error:
+        blocked = str(error)
+        commands = []
+    run_dir, report = execute(tier, commands, args.log_dir, child, blocked=blocked,
+                              duration_seconds=seconds)
+    print(f"{tier}: {report['status']} (local only, no qualification receipt) {run_dir / 'report.json'}")
+    if report.get("reason"):
+        print(report["reason"])
+    return {"passed": 0, "blocked": 2}.get(report["status"], 1)
+
+
 def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tier", choices=TIERS)
     parser.add_argument("--log-dir", type=Path, default=Path.home() / "logs")
     parser.add_argument("--plan", action="store_true", help="show command inventory only; does not validate or pass a gate")
     parser.add_argument("--describe", action="store_true", help="show real-runner probes and prerequisite variables")
+    parser.add_argument("--local", action="store_true",
+                        help="run Linux/WSL2 kernel or soak checks without deployment qualification")
+    parser.add_argument("--duration-seconds", type=int,
+                        help="minimum local soak duration, excluding build time (default 72 hours)")
     args = parser.parse_args(argv)
+    if args.local and (args.tier not in {"kernel", "soak"} or args.describe):
+        parser.error("--local is for kernel or soak runs and plans only")
+    if args.duration_seconds is not None and (
+            not args.local or args.tier != "soak" or args.duration_seconds <= 0):
+        parser.error("--duration-seconds requires soak --local and a positive duration")
     root = Path(__file__).resolve().parents[1]
     if args.describe:
         print(json.dumps({"tier": args.tier, "kernel_probes": KERNEL_PROBES, "soak_probes": SOAK_PROBES,
@@ -688,6 +772,8 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
                           "receipt_contract": __doc__}, indent=2))
         return 0
     current_env = dict(os.environ) if env is None else env
+    if args.local:
+        return run_local(args, root, current_env)
     qualification = None
     blocked = None
     try:
