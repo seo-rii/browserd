@@ -123,18 +123,24 @@ jobs:
           curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-headless-shell-linux64.zip" -o shell.zip
           echo "$CHROME_SHA256  shell.zip" | sha256sum --check
           unzip -q shell.zip
-          sudo install -d -m 0755 /opt/browserd-ci
-          sudo cp -R chrome-headless-shell-linux64 /opt/browserd-ci/chromium
-          echo "BROWSERD_TEST_CHROMIUM=/opt/browserd-ci/chromium/chrome-headless-shell" >> "$GITHUB_ENV"
+          # The private file-input namespace mounts /usr read-only and omits /opt.
+          sudo install -d -m 0755 /usr/local/lib/browserd-ci
+          sudo cp -R chrome-headless-shell-linux64 /usr/local/lib/browserd-ci/chromium
+          echo "BROWSERD_TEST_CHROMIUM=/usr/local/lib/browserd-ci/chromium/chrome-headless-shell" >> "$GITHUB_ENV"
+          mkdir -m 0700 /tmp/browserd-ci
+          echo "TMPDIR=/tmp/browserd-ci" >> "$GITHUB_ENV"
       - name: Check Linux namespace support and the Chromium sandbox
         run: |
           if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
-            # Scope user namespaces to the verified browser and a job-local
-            # copy of util-linux unshare. Leave system-wide policy intact.
+            # Native fixtures copy the browser alongside a private locale catalog.
+            # Scope namespaces to the browser, those copies and the two helpers.
             sudo install -D -m 0755 /usr/bin/unshare /opt/browserd-ci/bin/unshare
             sudo apparmor_parser --add <<'PROFILE'
           abi <abi/4.0>,
-          profile browserd-ci-chromium /opt/browserd-ci/chromium/chrome-headless-shell flags=(unconfined) {
+          profile browserd-ci-chromium /usr/local/lib/browserd-ci/chromium/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          profile browserd-ci-native /tmp/browserd-ci/.tmp*/native-artifact/chrome-headless-shell flags=(unconfined) {
             userns,
           }
           profile browserd-ci-unshare /opt/browserd-ci/bin/unshare flags=(unconfined) {
