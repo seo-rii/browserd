@@ -129,14 +129,20 @@ jobs:
       - name: Check Linux namespace support and the Chromium sandbox
         run: |
           if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
-            # Like Ubuntu's Chrome profile, scope user namespace creation to the
-            # verified binary. Keep the runner's system-wide restrictions intact.
+            # Scope user namespaces to the verified browser and a job-local
+            # copy of util-linux unshare. Leave system-wide policy intact.
+            sudo install -D -m 0755 /usr/bin/unshare /opt/browserd-ci/bin/unshare
             sudo apparmor_parser --add <<'PROFILE'
           abi <abi/4.0>,
           profile browserd-ci-chromium /opt/browserd-ci/chromium/chrome-headless-shell flags=(unconfined) {
             userns,
           }
+          profile browserd-ci-unshare /opt/browserd-ci/bin/unshare flags=(unconfined) {
+            userns,
+          }
           PROFILE
+            export PATH="/opt/browserd-ci/bin:$PATH"
+            echo /opt/browserd-ci/bin >> "$GITHUB_PATH"
           fi
           unshare --user --map-root-user true
           timeout 30 "$BROWSERD_TEST_CHROMIUM" --dump-dom about:blank
