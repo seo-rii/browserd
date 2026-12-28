@@ -129,11 +129,14 @@ impl ProductionSandboxControl for FailingSandbox {
     }
 }
 
-struct DelayedCreateSandbox {
+enum ReadinessStall {
+    DaemonProbe,
+    ShardCreate,
+}
+
+struct ReadinessSandbox {
     daemon_epoch: u64,
-    daemon_delay: Duration,
-    create_delay: Duration,
-    block_create: bool,
+    stall: Option<ReadinessStall>,
     probe_threads: Mutex<Vec<ThreadId>>,
     launches: Mutex<Vec<LaunchSpec>>,
     cancelled_specs: Mutex<Vec<LaunchSpec>>,
@@ -141,8 +144,22 @@ struct DelayedCreateSandbox {
     kills: AtomicUsize,
 }
 
+impl ReadinessSandbox {
+    fn new(daemon_epoch: u64, stall: Option<ReadinessStall>) -> Self {
+        Self {
+            daemon_epoch,
+            stall,
+            probe_threads: Mutex::new(Vec::new()),
+            launches: Mutex::new(Vec::new()),
+            cancelled_specs: Mutex::new(Vec::new()),
+            claims: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+        }
+    }
+}
+
 #[async_trait]
-impl SandboxShardRpc for DelayedCreateSandbox {
+impl SandboxShardRpc for ReadinessSandbox {
     async fn create_shard(
         &self,
         spec: LaunchSpec,
@@ -152,10 +169,9 @@ impl SandboxShardRpc for DelayedCreateSandbox {
             .lock()
             .map_err(|_| ShardRuntimeError::Unavailable)?
             .push(spec);
-        if self.block_create {
-            std::future::pending::<()>().await;
+        if matches!(self.stall, Some(ReadinessStall::ShardCreate)) {
+            return std::future::pending().await;
         }
-        tokio::time::sleep(self.create_delay).await;
         Ok(CreateShardOutcome::Created)
     }
 
@@ -214,7 +230,7 @@ impl SandboxShardRpc for DelayedCreateSandbox {
 }
 
 #[async_trait]
-impl ProductionSandboxControl for DelayedCreateSandbox {
+impl ProductionSandboxControl for ReadinessSandbox {
     async fn probe_daemon_epoch(
         &self,
         _worker_id: &WorkerId,
@@ -224,7 +240,9 @@ impl ProductionSandboxControl for DelayedCreateSandbox {
             .lock()
             .map_err(|_| ShardRuntimeError::Unavailable)?
             .push(std::thread::current().id());
-        tokio::time::sleep(self.daemon_delay).await;
+        if matches!(self.stall, Some(ReadinessStall::DaemonProbe)) {
+            return std::future::pending().await;
+        }
         Ok(self.daemon_epoch)
     }
 }
@@ -936,28 +954,37 @@ fn production_qualification_bounds_reject_unbounded_phases() {
     );
 }
 
+fn assert_readiness_times_out(factory: ProductionSessionShardFactory<ReadinessSandbox>) {
+    // The selected stage never replies. Guard against a hang independently
+    // of the exact deadline propagation checked in the factory unit test.
+    let (send, receive) = mpsc::sync_channel(1);
+    let caller = std::thread::spawn(move || {
+        let _ = send.send(factory.qualify_daemon());
+    });
+    assert_eq!(
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stalled readiness must release its caller"),
+        Err(DependencyError::Unavailable)
+    );
+    caller.join().expect("readiness caller should exit");
+}
+
 #[test]
-fn readiness_uses_one_absolute_deadline_across_daemon_and_shard_stages() {
+fn readiness_timeout_during_daemon_probe_never_launches_a_shard() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("test runtime should build");
-    let worker_id = WorkerId::new("production-absolute-readiness-deadline")
+    let worker_id = WorkerId::new("production-readiness-daemon-timeout")
         .expect("worker identity should be valid");
     let worker_epoch = 43;
     let daemon_epoch = 29;
-    let sandbox = Arc::new(DelayedCreateSandbox {
+    let sandbox = Arc::new(ReadinessSandbox::new(
         daemon_epoch,
-        daemon_delay: Duration::from_millis(80),
-        create_delay: Duration::from_millis(80),
-        block_create: false,
-        probe_threads: Mutex::new(Vec::new()),
-        launches: Mutex::new(Vec::new()),
-        cancelled_specs: Mutex::new(Vec::new()),
-        claims: AtomicUsize::new(0),
-        kills: AtomicUsize::new(0),
-    });
+        Some(ReadinessStall::DaemonProbe),
+    ));
     let bounds =
         ProductionQualificationBounds::new(Duration::from_millis(120), Duration::from_millis(200))
             .expect("qualification bounds should be valid");
@@ -976,24 +1003,18 @@ fn readiness_uses_one_absolute_deadline_across_daemon_and_shard_stages() {
         ProductionSessionShardFactory::new(config, Arc::clone(&sandbox), runtime.handle().clone())
             .expect("multi-thread runtime should be supported");
 
-    let started = Instant::now();
-    assert_eq!(factory.qualify_daemon(), Err(DependencyError::Unavailable));
-    assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "the absolute qualification and cleanup bounds must cap the call"
-    );
+    assert_readiness_times_out(factory);
+    assert_eq!(sandbox.probe_threads.lock().expect("probe log").len(), 1);
     assert_eq!(sandbox.claims.load(Ordering::SeqCst), 0);
-    let launches = sandbox
-        .launches
-        .lock()
-        .expect("launch log should remain available");
-    assert_eq!(launches.len(), 1);
-    let cancelled_specs = sandbox
-        .cancelled_specs
-        .lock()
-        .expect("cancel log should remain available");
-    assert!(!cancelled_specs.is_empty());
-    assert!(cancelled_specs.iter().all(|spec| spec == &launches[0]));
+    assert!(sandbox.launches.lock().expect("launch log").is_empty());
+    assert!(
+        sandbox
+            .cancelled_specs
+            .lock()
+            .expect("cancel log")
+            .is_empty()
+    );
+    assert_eq!(sandbox.kills.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -1007,17 +1028,7 @@ fn readiness_probe_is_owned_outside_the_calling_thread() {
         .expect("worker identity should be valid");
     let worker_epoch = 53;
     let daemon_epoch = 37;
-    let sandbox = Arc::new(DelayedCreateSandbox {
-        daemon_epoch,
-        daemon_delay: Duration::ZERO,
-        create_delay: Duration::ZERO,
-        block_create: false,
-        probe_threads: Mutex::new(Vec::new()),
-        launches: Mutex::new(Vec::new()),
-        cancelled_specs: Mutex::new(Vec::new()),
-        claims: AtomicUsize::new(0),
-        kills: AtomicUsize::new(0),
-    });
+    let sandbox = Arc::new(ReadinessSandbox::new(daemon_epoch, None));
     let config = ProductionSessionShardConfig::new(
         worker_id,
         worker_epoch,
@@ -1053,19 +1064,14 @@ fn readiness_timeout_tombstones_a_create_that_never_acknowledges_cancellation() 
         .expect("worker identity should be valid");
     let worker_epoch = 61;
     let daemon_epoch = 43;
-    let sandbox = Arc::new(DelayedCreateSandbox {
+    let sandbox = Arc::new(ReadinessSandbox::new(
         daemon_epoch,
-        daemon_delay: Duration::ZERO,
-        create_delay: Duration::ZERO,
-        block_create: true,
-        probe_threads: Mutex::new(Vec::new()),
-        launches: Mutex::new(Vec::new()),
-        cancelled_specs: Mutex::new(Vec::new()),
-        claims: AtomicUsize::new(0),
-        kills: AtomicUsize::new(0),
-    });
+        Some(ReadinessStall::ShardCreate),
+    ));
+    // Allow the real actor to start on a loaded runner. The create future
+    // stays pending until cancelled, independent of this startup allowance.
     let bounds =
-        ProductionQualificationBounds::new(Duration::from_millis(50), Duration::from_millis(80))
+        ProductionQualificationBounds::new(Duration::from_millis(500), Duration::from_secs(1))
             .expect("qualification bounds should be valid");
     let config = ProductionSessionShardConfig::new(
         worker_id,
@@ -1082,7 +1088,8 @@ fn readiness_timeout_tombstones_a_create_that_never_acknowledges_cancellation() 
         ProductionSessionShardFactory::new(config, Arc::clone(&sandbox), runtime.handle().clone())
             .expect("multi-thread runtime should be supported");
 
-    assert_eq!(factory.qualify_daemon(), Err(DependencyError::Unavailable));
+    assert_readiness_times_out(factory);
+    assert_eq!(sandbox.probe_threads.lock().expect("probe log").len(), 1);
     assert_eq!(sandbox.claims.load(Ordering::SeqCst), 0);
     let launches = sandbox
         .launches

@@ -66,6 +66,21 @@ impl ProductionQualificationBounds {
             cleanup_timeout,
         })
     }
+
+    // The daemon probe and the shard share one absolute deadline. Cleanup
+    // has a separate budget even when qualification uses all of its time.
+    fn qualify(
+        self,
+        started: Instant,
+        probe_daemon: impl FnOnce(Instant) -> Result<(), DependencyError>,
+        probe_shard: impl FnOnce(Instant) -> Result<(), DependencyError>,
+    ) -> Result<(), DependencyError> {
+        let deadline = started
+            .checked_add(self.qualification_timeout)
+            .ok_or(DependencyError::Rejected)?;
+        probe_daemon(deadline)?;
+        probe_shard(deadline)
+    }
 }
 
 impl Default for ProductionQualificationBounds {
@@ -1140,10 +1155,14 @@ where
     }
 
     fn run_qualification(&self) -> Result<(), DependencyError> {
-        let deadline = Instant::now()
-            .checked_add(self.config.qualification_bounds.qualification_timeout)
-            .ok_or(DependencyError::Rejected)?;
-        self.probe_daemon_until(deadline)?;
+        self.config.qualification_bounds.qualify(
+            Instant::now(),
+            |deadline| self.probe_daemon_until(deadline),
+            |deadline| self.probe_shard_until(deadline),
+        )
+    }
+
+    fn probe_shard_until(&self, deadline: Instant) -> Result<(), DependencyError> {
         let tenant_id = self
             .config
             .worker_tenant_assignment
@@ -1672,6 +1691,33 @@ fn map_runtime_error(error: ShardRuntimeError) -> DependencyError {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_uses_one_absolute_deadline_across_daemon_and_shard_stages() {
+        let budget = Duration::from_millis(120);
+        let bounds = ProductionQualificationBounds::new(budget, Duration::from_millis(200))
+            .expect("valid qualification bounds");
+        // Use a synthetic start so recalculating either deadline from the
+        // system clock cannot pass, even on a coarse clock.
+        let started = Instant::now() + Duration::from_secs(60);
+        let stages = std::cell::RefCell::new(Vec::new());
+        let result = bounds.qualify(
+            started,
+            |deadline| {
+                stages.borrow_mut().push(("daemon", deadline));
+                Ok(())
+            },
+            |deadline| {
+                stages.borrow_mut().push(("shard", deadline));
+                Err(DependencyError::Unavailable)
+            },
+        );
+        assert_eq!(result, Err(DependencyError::Unavailable));
+        assert_eq!(
+            stages.into_inner(),
+            [("daemon", started + budget), ("shard", started + budget)]
+        );
+    }
 
     #[test]
     fn cleanup_diagnostic_preserves_distinct_local_exact_and_owner_outcomes() {
