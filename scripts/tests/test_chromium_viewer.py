@@ -23,9 +23,10 @@ class ChromiumViewerBehavior(unittest.TestCase):
         cdp.on('Page.screencastFrame', frame)
         cdp.send('Page.startScreencast', {'format':'jpeg','quality':70,'maxWidth':1280,'maxHeight':720})
         self.addCleanup(lambda: cdp.send('Page.stopScreencast'))
-        # Pump Playwright's event loop until Chromium sends its first frame.
+        # A compositor frame captured before the scale change may arrive first.
+        # Keep acknowledging frames until the rendered viewport reflects the pinch.
         deadline = time.monotonic() + 5
-        while not frames and time.monotonic() < deadline:
+        while (not frames or frames[-1]['pageScaleFactor'] != 2) and time.monotonic() < deadline:
             self.page.wait_for_timeout(20)
         self.assertTrue(frames, "Chromium did not send a screencast frame within 5 s")
         self.assertEqual(frames[-1]['deviceWidth'], 800)

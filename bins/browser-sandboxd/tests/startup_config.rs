@@ -4,6 +4,20 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+fn private_fixture() -> tempfile::TempDir {
+    // A checkout may be under /tmp or /var/tmp, where the daemon correctly
+    // rejects service sockets before it reads the Chromium settings under test.
+    let home = std::env::home_dir()
+        .expect("test home")
+        .canonicalize()
+        .expect("canonical home");
+    tempfile::Builder::new()
+        .prefix(".browserd-sandboxd-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(home)
+        .expect("private sandboxd test directory")
+}
+
 fn sandboxd_command(root: &Path) -> Command {
     let chromium = root.join("chrome");
     std::fs::write(&chromium, b"abc").expect("test Chromium should be written");
@@ -41,10 +55,7 @@ fn sandboxd_command(root: &Path) -> Command {
 
 #[test]
 fn missing_chromium_digest_fails_before_startup_mutation() {
-    let temporary = tempfile::Builder::new()
-        .prefix("sandboxd-missing-digest-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .expect("private test directory should be created");
+    let temporary = private_fixture();
     let output = sandboxd_command(temporary.path())
         .output()
         .expect("sandboxd should execute");
@@ -59,10 +70,7 @@ fn missing_chromium_digest_fails_before_startup_mutation() {
 
 #[test]
 fn malformed_chromium_digest_fails_before_startup_mutation() {
-    let temporary = tempfile::Builder::new()
-        .prefix("sandboxd-malformed-digest-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .expect("private test directory should be created");
+    let temporary = private_fixture();
     let output = sandboxd_command(temporary.path())
         .env("BROWSERD_CHROMIUM_BINARY_SHA256", "not-a-sha256")
         .output()
@@ -78,10 +86,7 @@ fn malformed_chromium_digest_fails_before_startup_mutation() {
 
 #[test]
 fn missing_native_artifact_root_fails_before_startup_mutation() {
-    let temporary = tempfile::Builder::new()
-        .prefix("sandboxd-native-root-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .expect("private test directory");
+    let temporary = private_fixture();
     let output = sandboxd_command(temporary.path())
         .env(
             "BROWSERD_CHROMIUM_BINARY_SHA256",
@@ -101,10 +106,7 @@ fn missing_native_artifact_root_fails_before_startup_mutation() {
 
 #[test]
 fn artifact_without_native_catalog_fails_before_startup_mutation() {
-    let temporary = tempfile::Builder::new()
-        .prefix("sandboxd-native-catalog-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .expect("private test directory");
+    let temporary = private_fixture();
     let mut command = sandboxd_command(temporary.path());
     let binary_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let resource_digest =
