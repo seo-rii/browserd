@@ -9,7 +9,7 @@ use browser_gateway::{
     ReqwestWebhookTransport, action_retention_limits_from_lookup, load_webhook_signing_keys,
 };
 use browserd_api::{
-    ApiService, DurableApiRouter, SafetyApi, WebhookApi, WebhookSigningKeyProvider,
+    ApiError, ApiService, DurableApiRouter, SafetyApi, WebhookApi, WebhookSigningKeyProvider,
 };
 use browserd_coordination::{
     CoordinationActorConfig, CoordinationBlockingClient, EventOutbox, EventOutboxBlockingClient,
@@ -39,6 +39,35 @@ const HEALTHY_THRESHOLD: u32 = 2;
 /// Consecutive failed probes required to fail a dependency closed, absorbing transient blips.
 const UNHEALTHY_THRESHOLD: u32 = 2;
 const REDIS_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Each monitor awaits its own blocking pass to prevent overlap. A stalled RPC or
+// a failed journal write must not suspend unrelated recovery or reclamation.
+fn spawn_recovery_monitor<T: Send + Sync + 'static>(
+    runtime: &Arc<T>,
+    shutdown: &CancellationToken,
+    name: &'static str,
+    recover: fn(&T) -> Result<usize, ApiError>,
+) -> tokio::task::JoinHandle<()> {
+    let runtime = Arc::clone(runtime);
+    let shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            let runtime = Arc::clone(&runtime);
+            match tokio::task::spawn_blocking(move || recover(&runtime)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => eprintln!("browser gateway {name} failed: {error:?}"),
+                Err(_) => eprintln!("browser gateway {name} task panicked"),
+            }
+        }
+    })
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -547,49 +576,28 @@ async fn main() -> anyhow::Result<()> {
             }
         })
     };
-    let event_monitor = {
-        let runtime = Arc::clone(&runtime);
-        let shutdown = shutdown_token.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    _ = ticker.tick() => {
-                        let event_runtime = Arc::clone(&runtime);
-                        let events = tokio::task::spawn_blocking(move || {
-                            event_runtime.reconcile_pending_actions(RECONCILE_SCAN_LIMIT)?;
-                            event_runtime.reconcile_terminal_events(RECONCILE_SCAN_LIMIT)?;
-                            event_runtime.reconcile_viewer_control_events(RECONCILE_SCAN_LIMIT.min(128))
-                        })
-                        .await;
-                        match events {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(error)) => eprintln!("browser gateway event recovery failed: {error:?}"),
-                            Err(_) => eprintln!("browser gateway event recovery task panicked"),
-                        }
-
-                        // Reclaim terminal session-listing entries past their retention window so
-                        // the catalog stays bounded under churn (BRD-018). Best-effort and off the
-                        // async worker, so a large sweep never blocks the reactor.
-                        let runtime = Arc::clone(&runtime);
-                        if tokio::task::spawn_blocking(move || {
-                            runtime.reclaim_retired_sessions(
-                                Utc::now(),
-                                ChronoDuration::hours(SESSION_CATALOG_RETENTION_HOURS),
-                            )
-                        })
-                        .await
-                        .is_err()
-                        {
-                            eprintln!("browser gateway session reclamation task panicked");
-                        }
-                    }
-                }
-            }
-        })
-    };
+    let recovery_monitors = [
+        spawn_recovery_monitor(&runtime, &shutdown_token, "action recovery", |runtime| {
+            runtime.reconcile_pending_actions(RECONCILE_SCAN_LIMIT)
+        }),
+        spawn_recovery_monitor(&runtime, &shutdown_token, "event recovery", |runtime| {
+            runtime.reconcile_terminal_events(RECONCILE_SCAN_LIMIT)
+        }),
+        spawn_recovery_monitor(&runtime, &shutdown_token, "control recovery", |runtime| {
+            runtime.reconcile_viewer_control_events(RECONCILE_SCAN_LIMIT.min(128))
+        }),
+        spawn_recovery_monitor(
+            &runtime,
+            &shutdown_token,
+            "session reclamation",
+            |runtime| {
+                Ok(runtime.reclaim_retired_sessions(
+                    Utc::now(),
+                    ChronoDuration::hours(SESSION_CATALOG_RETENTION_HOURS),
+                ))
+            },
+        ),
+    ];
 
     let service: Arc<dyn ApiService> = api.clone();
     let app = router_with_artifacts(
@@ -641,7 +649,9 @@ async fn main() -> anyhow::Result<()> {
     let _ = monitor.await;
     let _ = fleet_scheduler.await;
     let _ = create_monitor.await;
-    let _ = event_monitor.await;
+    for monitor in recovery_monitors {
+        let _ = monitor.await;
+    }
     let _ = notification_monitor.await;
     let _ = custody_catchup_monitor.await;
     let _ = custody_monitor.await;
@@ -654,4 +664,52 @@ async fn main() -> anyhow::Result<()> {
         let _ = monitor.await;
     }
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, mpsc};
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn stalled_recovery_does_not_hold_up_another_monitor() {
+        struct Jobs {
+            entered: Notify,
+            release: Mutex<mpsc::Receiver<()>>,
+            progressed: Notify,
+        }
+        let (release, wait) = mpsc::channel();
+        let jobs = Arc::new(Jobs {
+            entered: Notify::new(),
+            release: Mutex::new(wait),
+            progressed: Notify::new(),
+        });
+        let shutdown = CancellationToken::new();
+        let slow = spawn_recovery_monitor(&jobs, &shutdown, "action recovery", |jobs| {
+            jobs.entered.notify_one();
+            jobs.release
+                .lock()
+                .expect("release receiver")
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release stalled pass");
+            Ok(0)
+        });
+        timeout(Duration::from_secs(5), jobs.entered.notified())
+            .await
+            .expect("action recovery started");
+        let other = spawn_recovery_monitor(&jobs, &shutdown, "control recovery", |jobs| {
+            jobs.progressed.notify_one();
+            Ok(1)
+        });
+        timeout(Duration::from_secs(5), jobs.progressed.notified())
+            .await
+            .expect("control recovery progressed before action recovery completed");
+        shutdown.cancel();
+        release.send(()).expect("release action recovery");
+        slow.await.expect("drain action monitor");
+        other.await.expect("drain control monitor");
+    }
 }

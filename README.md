@@ -747,6 +747,14 @@ Close/failure observation seals live admission before any fallible journal write
 Retries after restart or a lost reply adopt the same loss identity, and durable
 event discovery owns bounded materialization and notification delivery.
 
+After startup, pending actions, terminal events, viewer control events and
+retired-session cleanup each run on their own timer. An error on one entry
+is reported after the gateway visits the rest of the page. The scan cursor
+advances, and subsequent passes revisit any unconfirmed entries when the scan
+wraps. Worker notifications are acknowledged only after a matching outbox
+receipt. If an approval and its state change cannot fit together, both start
+the next notification page.
+
 Unavailable workers, missing session receipts and identity mismatches provide no
 loss proof. An abrupt worker-process death still needs an authenticated supervisor
 exit receipt; this path does not infer loss from a timeout. Recovery sends no browser action, creates no

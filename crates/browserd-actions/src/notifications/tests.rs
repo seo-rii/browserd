@@ -467,6 +467,43 @@ fn terminal_reserve_includes_atomic_notifications_and_identity() {
 }
 
 #[test]
+fn approval_commit_that_does_not_fit_starts_the_next_page_without_waiting_for_prior_acks() {
+    let dir = directory();
+    let pool = ActionJournalPool::open(config(&dir), worker()).expect("pool");
+    let mut scopes = std::array::from_fn::<_, 8, _>(|_| scope());
+    scopes.sort_by(|a, b| a.session_id().cmp(b.session_id()));
+    for s in &scopes[..7] {
+        let journal = pool.create_notifying_session(s).expect("journal");
+        ActionLedger::new(s.ledger_session(), journal)
+            .accept(s.fence(), request("head"))
+            .expect("one descriptor");
+    }
+    let s = &scopes[7];
+    let journal = pool.create_notifying_session(s).expect("approval journal");
+    let ledger = ActionLedger::new(s.ledger_session(), Arc::clone(&journal));
+    pending(&ledger, s);
+    let entries = journal.replay().expect("approval history");
+    for entry in &entries[..2] {
+        pool.ack_notification(&entry.notifications().expect("earlier commit").ack(), NOW)
+            .expect("advance to approval");
+    }
+    let approval = entries[2].notifications().expect("approval commit");
+    assert_eq!(approval.descriptors().len(), 2);
+    let page = pool
+        .pending_notifications_all(None, 32, deadline())
+        .expect("first page");
+    assert_eq!(page.commits.len(), 7);
+    assert_eq!(page.examined, 7);
+    assert_eq!(page.cursor.as_ref(), Some(scopes[6].session_id()));
+    assert!(!page.is_complete);
+    let rest = pool
+        .pending_notifications_all(page.cursor.as_ref(), 32, deadline())
+        .expect("deferred commit");
+    assert_eq!(rest.commits.as_slice(), std::slice::from_ref(approval));
+    assert!(rest.is_complete);
+}
+
+#[test]
 fn bounded_source_pages_preserve_whole_commits_and_tenant_scope() {
     let dir = directory();
     let pool = ActionJournalPool::open(config(&dir), worker()).expect("pool");

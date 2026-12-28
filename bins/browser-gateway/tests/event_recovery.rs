@@ -70,6 +70,7 @@ impl GatewayWorkerClient for UnreachableWorker {
 struct FaultSink {
     committed: MemoryEventOutbox,
     mode: AtomicUsize,
+    blocked: Mutex<Option<SessionId>>,
     legacy_appends: AtomicUsize,
 }
 
@@ -89,7 +90,10 @@ impl EventOutbox for FaultSink {
         projection: GatewayEventProjection,
         now: DateTime<Utc>,
     ) -> Result<(), EventOutboxError> {
-        if self.mode.load(Ordering::SeqCst) == UNAVAILABLE {
+        if self.mode.load(Ordering::SeqCst) == UNAVAILABLE
+            || self.blocked.lock().expect("blocked session").as_ref()
+                == Some(projection.session_id())
+        {
             return Err(EventOutboxError::PostgresUnavailable);
         }
         self.committed.append_projection(projection, now).await?;
@@ -165,6 +169,25 @@ impl Fixture {
         sink.mode.store(mode, Ordering::SeqCst);
         let tenant = TenantId::new();
         let session = SessionId::new();
+        let actions = Self::seed(&runtime, &store, &tenant, &session);
+        Self {
+            runtime,
+            database,
+            store,
+            worker,
+            sink,
+            tenant,
+            session,
+            actions,
+        }
+    }
+
+    fn seed(
+        runtime: &tokio::runtime::Runtime,
+        store: &MemoryGatewayActionStore,
+        tenant: &TenantId,
+        session: &SessionId,
+    ) -> Vec<ActionId> {
         let placement = GatewayActionPlacement::new(
             DirectoryFence::new(
                 WorkerId::new("event-recovery-test").expect("worker ID"),
@@ -199,8 +222,8 @@ impl Fixture {
                     .into_snapshot();
                 store
                     .cancel_before_dispatch(
-                        &tenant,
-                        &session,
+                        tenant,
+                        session,
                         &action,
                         claimed.revision(),
                         &placement,
@@ -211,16 +234,7 @@ impl Fixture {
                 actions.push(action);
             }
         });
-        Self {
-            runtime,
-            database,
-            store,
-            worker,
-            sink,
-            tenant,
-            session,
-            actions,
-        }
+        actions
     }
 
     fn gateway(&self) -> GatewayWorkerRuntime<UnreachableWorker> {
@@ -289,6 +303,40 @@ impl Fixture {
             "relay must use the permanent projection watermark"
         );
     }
+}
+
+#[test]
+fn blocked_projection_preserves_its_head_and_does_not_pin_other_sessions_or_later_pages() {
+    let fixture = Fixture::new(HEALTHY);
+    let mut sessions = [fixture.session.clone(), SessionId::new(), SessionId::new()];
+    for session in &sessions[1..] {
+        Fixture::seed(&fixture.runtime, &fixture.store, &fixture.tenant, session);
+    }
+    sessions.sort();
+    let blocked = &sessions[0];
+    *fixture.sink.blocked.lock().expect("sink") = Some(blocked.clone());
+    let gateway = fixture.gateway();
+    for _ in 0..2 {
+        assert!(gateway.reconcile_terminal_events(2).is_err());
+        assert_eq!(gateway.reconcile_terminal_events(2).expect("last page"), 1);
+    }
+    assert_eq!(fixture.events().events().len(), 4);
+    let head = fixture
+        .runtime
+        .block_on(
+            fixture
+                .store
+                .peek_event_projection(&fixture.tenant, blocked),
+        )
+        .expect("read blocked session")
+        .expect("no ACK without a sink receipt");
+    assert_eq!(head.sequence(), 1);
+    *fixture.sink.blocked.lock().expect("sink") = None;
+    for _ in 0..2 {
+        assert_eq!(gateway.reconcile_terminal_events(3).expect("retry"), 1);
+    }
+    assert_eq!(fixture.events().events().len(), 6);
+    assert_eq!(fixture.worker.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

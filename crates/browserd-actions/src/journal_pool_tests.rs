@@ -30,6 +30,13 @@ fn config(dir: &Path) -> ActionJournalPoolConfig {
     )
     .expect("pool configuration")
 }
+// Pool roots must be private regardless of the caller's umask.
+fn private_pool_root() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("private journal directory")
+}
 fn fixture() -> (
     TempDir,
     Arc<ActionJournalPool>,
@@ -37,9 +44,7 @@ fn fixture() -> (
     Arc<ManagedActionJournal>,
     ActionLedger<ManagedActionJournal>,
 ) {
-    let directory = TempDir::new().expect("private directory");
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-        .expect("directory mode");
+    let directory = private_pool_root();
     let pool = ActionJournalPool::open(config(directory.path()), worker()).expect("pool open");
     let scope = new_scope(TenantId::new());
     let journal = pool.create_session(&scope).expect("session journal");
@@ -460,7 +465,7 @@ fn terminal_receipt_wire_rejects_tampering_unknown_fields_and_invalid_resolution
 }
 #[test]
 fn tenant_inode_limit_preserves_other_tenants_and_global_cap() {
-    let dir = TempDir::new().expect("directory");
+    let dir = private_pool_root();
     let limits = ActionJournalPoolLimits::new(
         4 * METADATA_RESERVATION,
         2 * METADATA_RESERVATION,
@@ -507,7 +512,7 @@ fn aggregate_byte_budget_reserves_terminal_before_accepting_more_actions() {
         .journal
         .charged_bytes()
         .expect("terminal reserve");
-    let dir = TempDir::new().expect("directory");
+    let dir = private_pool_root();
     let cap = METADATA_RESERVATION + required;
     let limits =
         ActionJournalPoolLimits::new(cap, cap, 3, 3, RETENTION_DEFAULT).expect("byte limits");
@@ -676,7 +681,7 @@ fn deletion_error_keeps_charge_until_restart_finishes_exact_intent() {
 }
 #[test]
 fn legacy_without_manifest_stays_charged_and_cannot_be_adopted_or_deleted() {
-    let dir = TempDir::new().expect("directory");
+    let dir = private_pool_root();
     let scope = new_scope(TenantId::new());
     let file = Arc::new(
         FileActionJournal::create_new(
@@ -838,7 +843,9 @@ fn maintenance_is_bounded_fair_and_validates_limits() {
 }
 #[test]
 fn startup_denies_symlink_hardlink_wrong_modes_partial_metadata_and_unknown_files() {
-    let dir = TempDir::new().expect("directory");
+    let dir = private_pool_root();
+    // Confirm that a clean pool opens before checking each invalid entry.
+    drop(ActionJournalPool::open(config(dir.path()), worker()).expect("clean pool"));
     let external = TempDir::new().expect("external");
     let session = SessionId::new();
     let path = dir.path().join(format!("{session}.wal"));
@@ -942,7 +949,7 @@ fn concurrent_accepts_cannot_oversubscribe_shared_worker_byte_reservations() {
         .accept(scratch_scope.fence(), request("sizing"))
         .expect("sizing acceptance");
     let required = file.journal.charged_bytes().expect("reserved bytes");
-    let directory = TempDir::new().expect("directory");
+    let directory = private_pool_root();
     let cap = 2 * METADATA_RESERVATION + 8 + required;
     let limits = ActionJournalPoolLimits::new(cap, cap, 6, 6, RETENTION_DEFAULT).expect("limits");
     let pool = ActionJournalPool::open(
@@ -1251,8 +1258,7 @@ fn worst_case_ack_and_release_metadata_stays_within_reserved_manifest_bound() {
 
 #[test]
 fn notifying_ack_uncertain_atomic_replace_recovers_the_exact_original_commit() {
-    let directory = TempDir::new().expect("directory");
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).expect("private");
+    let directory = private_pool_root();
     let pool = ActionJournalPool::open(config(directory.path()), worker()).expect("pool");
     let scope = new_scope(TenantId::new());
     let journal = pool
