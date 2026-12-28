@@ -143,8 +143,18 @@ jobs:
           PROFILE
             export PATH="/opt/browserd-ci/bin:$PATH"
             echo /opt/browserd-ci/bin >> "$GITHUB_PATH"
+            if ! /usr/bin/bwrap --unshare-user --ro-bind / / -- /usr/bin/true; then
+              sudo apparmor_parser --add <<'PROFILE'
+          abi <abi/4.0>,
+          profile browserd-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            fi
           fi
           unshare --user --map-root-user true
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc -- /usr/bin/true
           timeout 30 "$BROWSERD_TEST_CHROMIUM" --dump-dom about:blank
       - name: Linux kernel and live Chromium checks
         run: python3 scripts/validation.py kernel --local --log-dir "$RUNNER_TEMP/local-checks"
@@ -161,7 +171,7 @@ jobs:
                   if entry.get("exit_code") != 0:
                       print(entry["name"], entry.get("failed_tests", []))
                       for line in pathlib.Path(entry["log"]).read_text(errors="replace").splitlines():
-                          if re.match(r"^(?:FAIL|ERROR): |^test [\w:]+ \.\.\. FAILED$", line):
+                          if re.match(r"^(?:FAIL|ERROR): |^test [\w:]+ \.\.\. FAILED$|^thread .* panicked at .*\.rs:\d+:\d+", line):
                               print(line[:200])
           PY
       - uses: actions/upload-artifact@v4
