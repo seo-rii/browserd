@@ -3,7 +3,11 @@ function performNodeAction(action, expectedUrl, value) {
   const live = () => el.isConnected && doc === document && doc.defaultView?.document === doc &&
     doc.location.href === expectedUrl;
   if (!live()) return null;
-  if (action === 'attribute') return {value: el.getAttribute(value)};
+  if (action === 'attribute') {
+    const attribute = el.getAttribute(value);
+    // Bound the renderer reply. The worker also checks the escaped JSON byte count.
+    return attribute !== null && attribute.length > 65536 ? {tooLarge: true} : {value: attribute};
+  }
   if (action === 'text') {
     const text = el.innerText != null ? el.innerText : el.textContent;
     const value = String(text || '');

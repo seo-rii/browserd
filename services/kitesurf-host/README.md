@@ -44,6 +44,18 @@ Upgrade the gateway and coordinators before adding a Kitesurf-only worker, so pl
 
 In a fleet, set `version` to 2 in this worker's admission policy and use `{"backend":"kitesurf","engine_revision":"615b974a367b8a1751893c2e569330a447c84f97"}` for `artifact_identity`. Configure its egress digest, capacity and budgets as usual. Its capacity receipt advertises Kitesurf and its sessions use dedicated processes. A direct single-worker gateway must send only Kitesurf sessions to this worker. Use a mixed worker for Chromium requests.
 
+## Test the packaged session runtime
+
+After building the bundle, run this command from the browserd repository root on Linux with Node 24.22+ and the workspace Rust toolchain.
+
+```sh
+bash scripts/kitesurf/test-runtime.sh "$KITESURF_OUTPUT"
+```
+
+This runs the workerd hook tests, the CDP session suite and the Rust backend test. Each session gets a fresh workerd process, a one-use ticket and private Unix sockets. A local broker serves deterministic pages from memory. The engine, policy worker, browserd host and Rust client use their real protocols. The broker fixture does not exercise production networking, DNS or kernel isolation.
+
+The suite covers document and node reads, navigation, stale references, input, screenshots and revocation. The Rust test keeps one tab open across a 204 response and an oversized attribute read, then verifies that the tab still handles commands. These tests require a built bundle and run separately from the default host unit tests.
+
 ## Local fixtures
 
 From this directory, run the workerd hook and private RPC contract test.
