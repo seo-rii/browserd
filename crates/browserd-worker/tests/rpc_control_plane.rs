@@ -30,6 +30,8 @@ use browserd_worker::{
 
 #[path = "support/fleet_worker_admission.rs"]
 mod fleet_worker_admission;
+#[path = "support/process_faults.rs"]
+mod process_faults;
 
 fn session_options() -> WorkerSessionOptionsV1 {
     WorkerSessionOptionsV1 {

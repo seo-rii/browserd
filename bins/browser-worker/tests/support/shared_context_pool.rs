@@ -289,6 +289,25 @@ impl Fixture {
         runtime_safety: Option<Arc<browserd_core::RuntimeSafetyCache>>,
         qualified: bool,
     ) -> Self {
+        Self::with_capacity(
+            tenants,
+            lifetime,
+            assigned,
+            runtime_safety,
+            qualified,
+            16,
+            4,
+        )
+    }
+    fn with_capacity(
+        tenants: &[TenantId],
+        lifetime: u64,
+        assigned: Option<TenantId>,
+        runtime_safety: Option<Arc<browserd_core::RuntimeSafetyCache>>,
+        qualified: bool,
+        max_sessions: usize,
+        max_launches: usize,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -361,7 +380,7 @@ impl Fixture {
         let mut receivers = Vec::new();
         let runtime_resume_hook = Arc::new(Mutex::new(None));
         let health_gate = Arc::new(Mutex::new(None));
-        for _ in 0..4 {
+        for _ in 0..max_launches {
             let (tx, rx) = oneshot::channel();
             senders.push_back(tx);
             receivers.push(rx);
@@ -409,9 +428,14 @@ impl Fixture {
                 ))
             })
             .collect();
-        let router =
-            SessionShardRouter::new(worker.clone(), 31, factory, Arc::new(RejectArtifacts), 16)
-                .unwrap();
+        let router = SessionShardRouter::new(
+            worker.clone(),
+            31,
+            factory,
+            Arc::new(RejectArtifacts),
+            max_sessions,
+        )
+        .unwrap();
         Self {
             runtime,
             _native: native,
@@ -823,6 +847,197 @@ fn concurrent_pool_creates_reserve_capacity_before_launch_or_context_effect() {
     f.close(&second);
     f.close(&third);
     f.finish();
+}
+
+// Callers reach the barrier before doing any fallible work. Start the entire
+// wave before joining anyone so a slow caller cannot serialize admission.
+fn concurrent_wave<T: Send>(size: usize, action: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let start = Barrier::new(size);
+    std::thread::scope(|scope| {
+        let handles = (0..size)
+            .map(|index| {
+                let start = &start;
+                let action = &action;
+                scope.spawn(move || {
+                    start.wait();
+                    action(index)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("concurrent session operation"))
+            .collect()
+    })
+}
+
+#[test]
+fn concurrent_session_replays_create_and_retire_one_context() {
+    let tenant = TenantId::new();
+    let fixture = Fixture::new(std::slice::from_ref(&tenant), 8);
+    let session = SessionId::new();
+    let fence = OwnershipFence::new(fixture.worker.clone(), 31, 1, 1);
+    let mut options = native_session_options();
+    options.network_policy_id = "public-web-default".into();
+    let create = || {
+        fixture.router.create_context_owned_with_placement(
+            &tenant,
+            &session,
+            &fence,
+            Some(&options),
+            WorkerIsolationProfile::SharedContext,
+        )
+    };
+    let receipts = concurrent_wave(12, |_| create().expect("create or replay"));
+    assert!(receipts.iter().all(|receipt| receipt == &receipts[0]));
+    assert_eq!(fixture.sandbox.attached.lock().unwrap().len(), 1);
+    concurrent_wave(12, |_| {
+        fixture
+            .router
+            .close_context_fenced(&session, &fence)
+            .unwrap();
+    });
+    assert_eq!(create(), Err(DependencyError::Rejected));
+    assert_eq!(fixture.sandbox.released.lock().unwrap().len(), 1);
+    assert_eq!(fixture.sandbox.inner.launches.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.sandbox.inner.kills.load(Ordering::SeqCst), 2);
+    fixture.finish();
+}
+
+#[test]
+fn concurrent_session_load_is_bounded_isolated_and_reclaims_capacity() {
+    const CAPACITY: usize = 8;
+    const REQUESTS: usize = 2 * CAPACITY;
+    const SHARDS: usize = CAPACITY / 2;
+    let rounds = std::env::var("BROWSERD_SESSION_LOAD_ROUNDS")
+        .map(|value| value.parse::<usize>().expect("integer load rounds"))
+        .unwrap_or(1);
+    assert!((1..=32).contains(&rounds), "load rounds must be 1..=32");
+    let tenants = [
+        TenantId::new(),
+        TenantId::new(),
+        TenantId::new(),
+        TenantId::new(),
+    ];
+    let fixture =
+        Fixture::with_capacity(&tenants, 8, None, None, true, CAPACITY, SHARDS * 2 * rounds);
+    let sandbox = &fixture.sandbox;
+    let mut options = native_session_options();
+    options.network_policy_id = "public-web-default".into();
+    let create = |tenant: &TenantId, session: &SessionId, fence: &OwnershipFence| {
+        fixture.router.create_context_owned_with_placement(
+            tenant,
+            session,
+            fence,
+            Some(&options),
+            WorkerIsolationProfile::SharedContext,
+        )
+    };
+    let mut latencies = Vec::new();
+    let started = Instant::now();
+    for round in 0..rounds {
+        let requests = (0..REQUESTS)
+            .map(|index| {
+                let placement = (round * REQUESTS + index + 1) as u64;
+                (
+                    &tenants[index % tenants.len()],
+                    SessionId::new(),
+                    OwnershipFence::new(fixture.worker.clone(), 31, placement, 1),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut pending = requests.iter().collect::<Vec<_>>();
+        // Race twice the capacity. Retry only the rejected half after the
+        // winners have closed, exercising slot recovery on the same router.
+        for wave in 0..2 {
+            let base = latencies.len();
+            let results = concurrent_wave(pending.len(), |index| {
+                let (tenant, session, fence) = pending[index];
+                let now = Instant::now();
+                (create(tenant, session, fence), now.elapsed())
+            });
+            let mut admitted = Vec::new();
+            let mut rejected = Vec::new();
+            for (request, (result, elapsed)) in pending.into_iter().zip(results) {
+                match result {
+                    Ok(receipt) => {
+                        assert_eq!(
+                            receipt.effective_isolation,
+                            WorkerIsolationProfile::SharedContext
+                        );
+                        admitted.push(request);
+                        latencies.push(elapsed);
+                    }
+                    Err(DependencyError::Unavailable) if wave == 0 => rejected.push(request),
+                    other => {
+                        panic!("unexpected admission at round {round}, wave {wave}: {other:?}")
+                    }
+                }
+            }
+            assert_eq!(admitted.len(), CAPACITY);
+            pending = rejected;
+            let mut membership = BTreeMap::new();
+            let routes = {
+                let attached = sandbox.attached.lock().unwrap();
+                assert_eq!(attached.len(), base + CAPACITY);
+                attached[base..].to_vec()
+            };
+            for &(tenant, session, fence) in &admitted {
+                let route = routes
+                    .iter()
+                    .find(|r| r.egress().egress_fence().session_id() == session)
+                    .expect("admitted session must own one route");
+                assert_eq!(route.tenant_id(), *tenant);
+                assert_eq!(route.placement(), fence.as_placement_fence());
+                *membership
+                    .entry(route.egress().egress_fence().shard())
+                    .or_insert(0) += 1;
+                let foreign = tenants.iter().find(|t| *t != *tenant).unwrap();
+                assert_eq!(
+                    create(foreign, session, fence),
+                    Err(DependencyError::Rejected)
+                );
+                let stale =
+                    OwnershipFence::new(fixture.worker.clone(), 31, fence.placement_version(), 2);
+                assert_eq!(
+                    fixture.router.close_context_fenced(session, &stale),
+                    Err(DependencyError::Rejected)
+                );
+            }
+            assert_eq!(membership.len(), SHARDS);
+            assert!(membership.values().all(|count| *count == 2));
+            assert_eq!(sandbox.released.lock().unwrap().len(), base);
+            assert_eq!(
+                SandboxClient::heartbeat(&fixture.router, &fixture.worker, 31),
+                Ok(())
+            );
+            assert_eq!(
+                sandbox.inner.renewals.load(Ordering::SeqCst),
+                latencies.len() / 2
+            );
+            concurrent_wave(CAPACITY, |index| {
+                let (_, session, fence) = admitted[index];
+                fixture.router.close_context_fenced(session, fence).unwrap();
+            });
+            let released = sandbox.released.lock().unwrap();
+            assert_eq!(released.len(), base + CAPACITY);
+            assert!(routes.iter().all(|route| released[base..].contains(route)));
+            let expected = 1 + latencies.len() / 2; // Includes readiness.
+            assert_eq!(sandbox.inner.launches.load(Ordering::SeqCst), expected);
+            assert_eq!(sandbox.inner.kills.load(Ordering::SeqCst), expected);
+        }
+        assert!(pending.is_empty());
+    }
+    let elapsed = started.elapsed();
+    latencies.sort_unstable();
+    eprintln!(
+        "session load (scripted CDP): {} sessions in {elapsed:?}, {:.1} sessions/s, admission p50={:?} p95={:?}",
+        latencies.len(),
+        latencies.len() as f64 / elapsed.as_secs_f64(),
+        latencies[latencies.len().div_ceil(2) - 1],
+        latencies[(latencies.len() * 95).div_ceil(100) - 1],
+    );
+    fixture.finish();
 }
 
 #[test]
