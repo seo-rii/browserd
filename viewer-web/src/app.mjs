@@ -25,6 +25,7 @@ let frameDimensions = null;
 
 let controlTicket = false;
 let composition = null;
+let drag = null;
 
 function inputReady() {
   const state = viewer?.state;
@@ -61,6 +62,9 @@ function setStatus(state) {
     error: "Connection error",
   };
   elements.status.textContent = labels[state.phase] ?? state.phase;
+  if (state.event?.type === "error" && state.event.code === "control_rejected") {
+    elements.status.textContent += state.controlling ? " · Input rejected" : " · Control request rejected";
+  }
   elements.statusDot.className = "status-dot";
   if (state.phase === "connected") elements.statusDot.classList.add("online");
   if (state.phase === "error") elements.statusDot.classList.add("error");
@@ -69,10 +73,12 @@ function setStatus(state) {
   const idle = state.phase === "disconnected" || state.phase === "error";
   if (idle || (state.controlling && frameDimensions && !inputReady())) clearFrame();
   if (!state.controlling) composition = null;
+  if (drag && (state.leaseEpoch !== drag.leaseEpoch || state.pageId !== drag.pageId)) drag = null;
   elements.connect.disabled = !idle;
   elements.sessionId.disabled = !idle;
   elements.sessionIncarnation.disabled = !idle;
-  elements.disconnect.disabled = !connected;
+  elements.disconnect.disabled = idle;
+  elements.disconnect.textContent = connected || idle ? "Disconnect" : "Cancel";
   elements.control.disabled = !connected || state.controlling;
   elements.release.disabled = !connected || !state.controlling;
   elements.ime.disabled = !inputReady();
@@ -162,38 +168,57 @@ elements.control.addEventListener("click", () =>
   controlTicket ? viewer?.requestControl() : openViewer(true));
 elements.release.addEventListener("click", () => viewer?.releaseControl());
 
-function pointerPayload(event, phase) {
-  if (frameDimensions === null || !elements.frame.classList.contains("visible")) return;
-  const point = mapPointerToFrame(event, elements.frame.getBoundingClientRect(), frameDimensions);
-  sendInputIfControlling("mouse", {
-    ...point,
-    phase,
-    button: ["left", "middle", "right"][event.button] ?? "none",
-    buttons: event.buttons,
+function framePoint(event, clamp = false) {
+  if (!inputReady() || !elements.frame.classList.contains("visible")) return null;
+  const rect = elements.frame.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return mapPointerToFrame(event, rect, frameDimensions, {
+    imageWidth: elements.frame.naturalWidth || frameDimensions.width,
+    imageHeight: elements.frame.naturalHeight || frameDimensions.height,
+    clamp,
   });
 }
 
 elements.frame.addEventListener("pointerdown", (event) => {
-  if (inputReady()) {
-    // An editable focus target lets the local IME deliver composition events.
-    event.preventDefault();
-    elements.ime.focus({ preventScroll: true });
-  } else {
-    elements.viewport.focus();
-  }
+  const button = ["left", "middle", "right"][event.button];
+  const point = framePoint(event);
+  if (!point || !button || drag || event.buttons > 7) return;
+  // An editable focus target lets the local IME deliver composition events.
+  event.preventDefault();
+  elements.ime.focus({ preventScroll: true });
   elements.frame.setPointerCapture(event.pointerId);
-  pointerPayload(event, "down");
+  const { leaseEpoch, pageId } = viewer.state;
+  drag = { pointerId: event.pointerId, button, leaseEpoch, pageId };
+  viewer.sendInput("mouse", { ...point, phase: "down", button, buttons: event.buttons });
 });
 elements.frame.addEventListener("pointermove", (event) => {
-  if (event.buttons !== 0) pointerPayload(event, "move");
+  if (drag?.pointerId !== event.pointerId || !event.buttons) return;
+  const point = framePoint(event, true);
+  if (point) viewer.sendInput("mouse", { ...point, phase: "move", button: "none", buttons: event.buttons & 7 });
 });
-elements.frame.addEventListener("pointerup", (event) => pointerPayload(event, "up"));
+
+function finishDrag(event) {
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  const { button } = drag;
+  drag = null;
+  const point = event.type === "pointerup" ? framePoint(event, true) : null;
+  if (point) {
+    viewer.sendInput("mouse", { ...point, phase: "up", button, buttons: 0 });
+  } else if (viewer.state.phase === "connected" && viewer.state.controlling) {
+    // With no safe release position, let the worker reset pressed buttons.
+    viewer.releaseControl();
+  }
+}
+
+for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  elements.frame.addEventListener(name, finishDrag);
+}
 elements.frame.addEventListener("contextmenu", (event) => event.preventDefault());
 elements.frame.addEventListener("wheel", (event) => {
+  const point = framePoint(event);
+  if (!point) return;
   event.preventDefault();
-  if (frameDimensions === null) return;
-  const point = mapPointerToFrame(event, elements.frame.getBoundingClientRect(), frameDimensions);
-  sendInputIfControlling("wheel", { ...point, delta_x: event.deltaX, delta_y: event.deltaY });
+  viewer.sendInput("wheel", { ...point, delta_x: event.deltaX, delta_y: event.deltaY });
 }, { passive: false });
 
 function forwardKey(event, phase) {

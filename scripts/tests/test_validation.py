@@ -453,6 +453,20 @@ class ValidationTests(unittest.TestCase):
             "--", "--ignored", "--exact",
         ))
 
+    def test_fast_runs_sdk_loopback_in_addition_to_the_regular_transport_suite(self):
+        root = SCRIPT.parent.parent
+        commands = validation.build_plan("fast", root)
+        loopback = [command for command in commands if command.name == "sdk-loopback"]
+        self.assertEqual(loopback, [validation.Command("sdk-loopback", (
+            "cargo", "test", "--locked", "-p", "browserd-http",
+            "--test", "transport", "sdk_loopback::", "--", "--ignored", "--test-threads=2",
+        ), root)])
+        names = [command.name for command in commands]
+        self.assertLess(names.index("typescript-build"), names.index("sdk-loopback"))
+        regular = next(command for command in commands if command.name == "browserd-http")
+        self.assertIn("transport", regular.argv)
+        self.assertNotIn("--ignored", regular.argv)
+
     def test_fast_runs_all_artifact_fixture_regressions_without_launching_the_browser(self):
         commands = validation.build_plan("fast", SCRIPT.parent.parent)
         command = next(command for command in commands if command.name == "native-fixture-tests")

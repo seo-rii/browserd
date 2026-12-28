@@ -103,7 +103,7 @@ machine-readable report under `~/logs`. A missing prerequisite is **blocked**
 
 | Tier | Scope |
 | --- | --- |
-| `fast` | Formatting, Clippy, Rust unit/contract/doc tests, SDKs and viewer checks |
+| `fast` | Formatting, Clippy, Rust unit/contract/doc tests, SDK checks, Python and TypeScript loopback tests against the Rust HTTP router, and viewer checks |
 | `adapter` | Real Redis and PostgreSQL conformance suites |
 | `process` | Launch-gate, daemon startup and local RPC process tests |
 | `kernel` | Linux backend tests plus pinned Chromium and deployment-kernel qualification |

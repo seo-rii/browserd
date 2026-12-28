@@ -12,6 +12,7 @@ import {
   TransportError,
   type ArtifactListPage,
   type FetchLike,
+  type JsonValue,
 } from "../src/index.ts";
 
 type Call = { url: string; init: RequestInit };
@@ -317,16 +318,117 @@ test("lists artifact pages using the HTTP envelope and an encoded continuation c
   assert.equal(new Headers(transport.calls[0]!.init.headers).get("x-request-id"), "req-list");
 });
 
-test("rejects invalid artifact limits and dot path identifiers before transport", async () => {
+test("rejects invalid page limits and dot path identifiers before transport", async () => {
   const transport = scripted([]);
   const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
   for (const limit of [0, 101, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
     await assert.rejects(client.listArtifacts("ses-1", { limit }), RangeError);
+    await assert.rejects(client.listApprovals({ limit }), RangeError);
+    await assert.rejects(client.listSessions({ limit }), RangeError);
+    await assert.rejects(client.listEvents({ limit }), RangeError);
   }
-  for (const sessionId of ["", ".", ".."]) {
-    await assert.rejects(client.listArtifacts(sessionId), TypeError);
+  for (const id of ["", ".", ".."]) {
+    await assert.rejects(client.listArtifacts(id), TypeError);
+    await assert.rejects(client.getOperation(id), TypeError);
+    await assert.rejects(client.closeSession(id), TypeError);
+    await assert.rejects(client.getApproval(id), TypeError);
+    await assert.rejects(client.closePage("s", id), TypeError);
+    await assert.rejects(client.getArtifact("s", id), TypeError);
+    await assert.rejects(client.cancelAction("s", id), TypeError);
+    assert.throws(() => client.viewerWebSocketUrl(id), TypeError);
   }
   assert.equal(transport.calls.length, 0);
+});
+
+test("iterSessions follows empty filtered pages, preserving filters and retry identity", async () => {
+  const token = "opaque &+/=";
+  const transport = scripted([
+    jsonResponse(200, wire("sessions", { sessions: [], next_page_token: token })),
+    new Error("reset"),
+    jsonResponse(200, wire("sessions")),
+  ]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, sleep: async () => {} });
+  const options = { lifecycle: "ready" as const, isolation: "dedicated_process" as const, metadataKey: "run", limit: 1, pageToken: "start" };
+  const items = client.iterSessions(options);
+  options.metadataKey = "different";
+  assert.equal(transport.calls.length, 0);
+  const sessions = [];
+  for await (const session of items) sessions.push(session);
+  assert.deepEqual(sessions, fixture.responses.sessions.data.sessions);
+  assert.equal(transport.calls.length, 3);
+  for (const [index, call] of transport.calls.entries()) {
+    assert.deepEqual(Object.fromEntries(new URL(call.url).searchParams), {
+      lifecycle: "ready", isolation: "dedicated_process", metadata_key: "run", limit: "1", page_token: index ? token : "start",
+    });
+  }
+  const ids = transport.calls.map(call => new Headers(call.init.headers).get("x-request-id"));
+  assert.notEqual(ids[0], ids[1]);
+  assert.equal(ids[1], ids[2]);
+});
+
+test("collection iterators use endpoint cursors without prefetching", async () => {
+  const transport = scripted([
+    jsonResponse(200, wire("approvals", { next_page_token: "next" })),
+    jsonResponse(200, wire("approvals", { approvals: [fixture.responses.approval.data.approval] })),
+    jsonResponse(200, wire("artifacts", { artifacts: [{ id: "one", state: "available" }], next_cursor: "one" })),
+    jsonResponse(200, wire("artifacts", { artifacts: [{ id: "two", state: "available" }] })),
+  ]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  const approvals = [];
+  for await (const item of client.iterApprovals({ state: "pending", sessionId: "s/a", limit: 2 })) approvals.push(item);
+  assert.deepEqual(approvals, [fixture.responses.approval.data.approval]);
+  assert.deepEqual(Object.fromEntries(new URL(transport.calls[1].url).searchParams), {
+    session_id: "s/a", state: "pending", limit: "2", page_token: "next",
+  });
+  const artifacts = client.iterArtifacts("s/a", { after: "zero", limit: 1 });
+  assert.equal((await artifacts.next()).value?.id, "one");
+  assert.equal(transport.calls.length, 3);
+  assert.equal((await artifacts.next()).value?.id, "two");
+  assert.equal((await artifacts.next()).done, true);
+  assert.equal(transport.calls.length, 4);
+  for (const [index, call] of transport.calls.slice(2).entries()) {
+    const url = new URL(call.url);
+    assert.equal(url.pathname, "/v1/sessions/s%2Fa/artifacts");
+    assert.deepEqual(Object.fromEntries(url.searchParams), { after: index ? "one" : "zero", limit: "1" });
+  }
+});
+
+test("aborting a collection iteration stops buffered items and propagates to fetch", async () => {
+  const controller = new AbortController();
+  const artifact = fixture.responses.artifact.data.artifact;
+  const transport = scripted([jsonResponse(200, wire("artifacts", { artifacts: [artifact, artifact], next_cursor: "next" }))]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  const items = client.iterArtifacts("s", { signal: controller.signal });
+  assert.equal((await items.next()).value?.id, artifact.id);
+  assert.equal(transport.calls[0].init.signal, controller.signal);
+  controller.abort(new Error("cancel"));
+  await assert.rejects(items.next(), controller.signal.reason);
+  await assert.rejects(client.iterSessions({ signal: controller.signal }).next(), controller.signal.reason);
+  assert.equal(transport.calls.length, 1);
+});
+
+test("repeated continuations fail before yielding the cyclic page", async () => {
+  const transport = scripted(["b", "a"].map(token => jsonResponse(200, wire("sessions", { next_page_token: token }))));
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  const items = client.iterSessions({ pageToken: "a" });
+  assert.equal((await items.next()).value?.id, fixture.ids.session);
+  await assert.rejects(items.next(), error => error instanceof TransportError
+    && error.requestId === new Headers(transport.calls[1].init.headers).get("x-request-id"));
+  assert.equal(transport.calls.length, 2);
+});
+
+test("only idle event pages may keep the same cursor", async () => {
+  for (const cursor of [null, "old"]) {
+    const transport = scripted([
+      jsonResponse(200, wire("event_page", { events: [], next_cursor: cursor })),
+      jsonResponse(200, wire("event_page", { next_cursor: cursor })),
+    ]);
+    const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, sleep: async () => {} });
+    const items = client.resumeEvents({ cursor: "old", maxPolls: 2 });
+    await assert.rejects(items.next(), error => error instanceof TransportError
+      && error.requestId === new Headers(transport.calls[1].init.headers).get("x-request-id"));
+    assert.equal(transport.calls.length, 2);
+  }
 });
 
 test("retries artifact listing as a read while preserving pagination and request identity", async () => {
@@ -604,6 +706,47 @@ test("acceptance timeouts return the original key without automatic resubmission
     return true;
   });
   assert.equal(transport.calls.length, 1);
+});
+
+test("action responses retain optional JSON results and failure reasons", async () => {
+  const results: JsonValue[] = [{ url: "https://example.test/here" }, [1, "x"], false, 0, null];
+  const transport = scripted([
+    ...results.map(result => jsonResponse(200, wire("action_queued", { status: "succeeded", result }))),
+    jsonResponse(200, wire("action_queued", { status: "succeeded" })),
+    jsonResponse(200, wire("action_queued", { status: "failed_known" })),
+    jsonResponse(200, wire("action_queued", { status: "failed_known", reason: "not_dispatched" })),
+    jsonResponse(200, wire("action_unknown")),
+  ]);
+  const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch });
+  for (const expected of results) {
+    const action = await client.waitForAction("s", "a", { maxPolls: 1 });
+    const result: JsonValue | undefined = action.result;
+    assert.deepEqual(result, expected);
+  }
+  assert.equal(Object.hasOwn(await client.getAction("s", "a"), "result"), false);
+  assert.equal(Object.hasOwn(await client.getAction("s", "a"), "reason"), false);
+  const reason: string | undefined = (await client.getAction("s", "a")).reason;
+  assert.equal(reason, "not_dispatched");
+  assert.equal((await client.getAction("s", "a")).reason, "ambiguous_transport_loss");
+});
+
+test("malformed action details stop polling and preserve dispatch identity", async () => {
+  for (const fields of [
+    { status: "queued", result: null },
+    { status: "failed_known", reason: 1 },
+    { status: "outcome_unknown", retryable: false, reason: "" },
+    { status: "succeeded", reason: "not_dispatched" },
+    { status: "succeeded", retryable: true },
+  ]) {
+    const invalid = wire("action_queued", fields);
+    const transport = scripted([jsonResponse(200, invalid), jsonResponse(200, invalid)]);
+    const client = new BrowserdClient({ baseUrl: "https://api.example", fetch: transport.fetch, sleep: async () => {} });
+    await assert.rejects(client.waitForAction("s", "a", { maxPolls: 2 }), TransportError);
+    await assert.rejects(client.createAction("s", {
+      page_id: "p", if_session_incarnation: 1, execution_timeout_ms: 1000, action: { type: "get_url" },
+    }, { idempotencyKey: "original" }), error => error instanceof DispatchUncertainError && error.idempotencyKey === "original");
+    assert.equal(transport.calls.length, 2);
+  }
 });
 
 test("polling exposes reconciliation state without changing the original outcome", async () => {
