@@ -91,6 +91,27 @@ class LocalValidationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 local.test_count((*argv, "--test", "other"), log)
 
+    def test_chromium_shutdown_can_interrupt_cargo_headers_and_summaries(self):
+        stderr = "[1228/135225.949740:ERROR:content/common/zygote.cc:320] Broken pipe (32)\n"
+        argv = ("cargo", "test", "--test", "capture", "--test", "input", "--", "--ignored")
+        first = ("     Running tests/capture.rs (target/debug/capture)\n"
+                 "test result: ok. 2 passed; 0 failed; 0 ignored; 9 filtered out\n")
+        second = ("     Running tests/input.rs (target/debug/input)\n"
+                  "test result: ok. 7 passed; 0 failed; 0 ignored; 9 filtered out\n")
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "mixed-browser.log"
+            for split in range(len(second)):
+                mixed = first + second[:split] + stderr + second[split:]
+                log.write_text(mixed)
+                self.assertEqual(local.test_count(argv, log), 9)
+                self.assertEqual(log.read_text(), mixed)
+            for invalid in ("", second.replace("7 passed", "0 passed"),
+                            second.replace("0 ignored", "1 ignored"),
+                            second.replace("Running ", "Running[unknown]\n ")):
+                log.write_text(first + stderr + invalid)
+                with self.assertRaises(ValueError):
+                    local.test_count(argv, log)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux process accounting")
     def test_soak_runs_whole_rounds_after_build_and_bounds_history(self):
         with tempfile.TemporaryDirectory() as directory:

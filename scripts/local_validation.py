@@ -22,6 +22,11 @@ def test_count(argv: tuple[str, ...], log: Path) -> int:
         if not ran or not int(ran[1]) or not re.search(r"^OK\s*\Z", text, re.M):
             raise ValueError("Python browser tests missing or skipped")
         return int(ran[1])
+    # Chrome can still be writing stderr as Cargo prints the next target.
+    # Remove only timestamped Chrome records (including their own newline)
+    # from the parsing copy, so a split header or summary is reassembled.
+    text = re.sub(r"\[(?:\d+:\d+:)?\d{4}/\d{6}\.\d{6}:(?:INFO|WARNING|ERROR|FATAL|VERBOSE\d+):"
+                  r"[^\]\n]+\][^\n]*\n", "", text)
     # Some namespace tests launch their own test binary. Count the outer
     # summary for each Cargo target, not the child process a second time.
     groups = re.split(r"^\s*Running (?:unittests |tests/)", text, flags=re.M)[1:]
