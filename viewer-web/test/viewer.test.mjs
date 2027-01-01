@@ -210,6 +210,72 @@ test("requires a fresh ticket for reconnect and prevents parallel connections", 
   assert.deepEqual(second.sent, []);
 });
 
+test("disconnect aborts ticketing and ignores a late result after reconnect", async () => {
+  for (const fails of [false, true]) {
+    const pending = Promise.withResolvers();
+    let signal;
+    const { viewer } = newViewer({
+      fetchTicket: (_id, _incarnation, options) => {
+        if (signal) return { data: { ticket_issued: true }, trace_id: "retry" };
+        signal = options?.signal;
+        return pending.promise;
+      },
+    });
+    const first = viewer.connect();
+    assert.equal(viewer.state.phase, "ticketing");
+    viewer.disconnect();
+    assert.equal(viewer.state.phase, "disconnected");
+    assert.equal(signal.aborted, true);
+    await viewer.connect();
+    FakeSocket.instances[0].open();
+    if (fails) pending.reject(new Error("late failure"));
+    else pending.resolve({ data: { ticket_issued: true }, trace_id: "stale" });
+    await first;
+    assert.equal(viewer.state.phase, "connected");
+    assert.equal(FakeSocket.instances.length, 1);
+  }
+});
+
+test("disconnect fences a closing socket immediately, even before its close event", async () => {
+  let cleared = 0;
+  const { viewer, frames } = newViewer({ clearIntervalImpl: () => { cleared++; } });
+  await viewer.connect();
+  const socket = FakeSocket.instances[0];
+  socket.open();
+  socket.receive(JSON.stringify({
+    type: "control_changed", controller: "human", lease_epoch: 1,
+    page_id: "pg_a", frame_transform_id: 1,
+  }));
+  socket.close = () => { socket.readyState = 2; };
+  viewer.disconnect();
+  assert.equal(cleared, 1);
+  assert.equal(viewer.state.controlling, false);
+  assert.equal(viewer.state.phase, "disconnected");
+  await viewer.connect();
+  FakeSocket.instances[1].open();
+  socket.receive(encodeFrameForTest({
+    frameId: 1n, transformEpoch: 1n, metadata: {}, jpeg: new Uint8Array([1]),
+  }));
+  socket.onclose();
+  assert.equal(frames.length, 0);
+  assert.equal(viewer.state.phase, "connected");
+});
+
+test("failed socket construction leaves the viewer ready for a fresh ticket", async () => {
+  let attempts = 0;
+  class FlakySocket extends FakeSocket {
+    constructor(...args) {
+      if (++attempts === 1) throw new Error("blocked");
+      super(...args);
+    }
+  }
+  const { viewer } = newViewer({ WebSocketImpl: FlakySocket });
+  await assert.rejects(viewer.connect(), /blocked/);
+  assert.equal(viewer.state.phase, "disconnected");
+  await viewer.connect();
+  assert.equal(viewer.state.phase, "connecting");
+});
+
 test("transform updates preserve the active lease input sequence", async () => {
   const { viewer } = newViewer();
   await viewer.connect();

@@ -124,7 +124,7 @@ struct Fixture {
     worker: Arc<WorkerControlPlane<AdmissionDriver, ReadySandbox>>,
 }
 fn fixture(capacity: u64, fail_create: bool, exclusive: bool) -> Result<Fixture, Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
+    let directory = private_journal_directory()?;
     let worker_id = WorkerId::new("worker-admission-fixture")?;
     let tenant = TenantId::new();
     let peer = checked(AuthenticatedPeer::new("gateway-admission-fixture"))?;

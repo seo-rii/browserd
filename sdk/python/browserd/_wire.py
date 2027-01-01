@@ -92,11 +92,16 @@ def action(value: Any) -> None:
     string(value.get("action_id"))
     state(value.get("status"), ACTION_STATES)
     integer(value.get("session_sequence"), 1)
+    if "result" in value:
+        require(value["status"] == "succeeded")
+    if "reason" in value:
+        require(value["status"] in {"failed_known", "outcome_unknown"})
+        string(value["reason"])
     if "resolution" in value or "resolved_at_millis" in value:
         require(value["status"] == "outcome_unknown")
         state(value.get("resolution"), {"confirmed_executed", "confirmed_not_executed", "abandoned"})
         integer(value.get("resolved_at_millis"))
-    if value["status"] == "outcome_unknown":
+    if value["status"] == "outcome_unknown" or "retryable" in value:
         require(value.get("retryable") is False)
 
 

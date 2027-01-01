@@ -14,7 +14,7 @@ use chrono::Utc;
 
 use super::{
     GatewayWorkerClient, GatewayWorkerRuntime, action_coordination_api_error,
-    coordinated_action_snapshot,
+    coordinated_action_snapshot, visit_recovery_page,
 };
 
 // InspectSession plus at most one GetAction for seven candidates is at most fourteen RPCs.
@@ -70,27 +70,25 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 "action recovery page exceeds its bound",
             ));
         }
-        let mut completed = 0;
-        for durable in page.actions() {
+        let completed = visit_recovery_page(page.actions(), |durable| {
             if durable.terminal().is_some() {
-                continue;
+                return Ok(false);
             }
             if let Some(action) = self.recover_action_receipt(durable)?
                 && action.state().is_terminal()
             {
-                completed += 1;
-                continue;
+                return Ok(true);
             }
             if matches!(durable.delivery(), ActionDeliveryEvidence::NotAttempted) {
                 // Legacy claims have no immutable submission authority and must never be
                 // expired based on age alone. Redis also checks its authoritative TIME while
                 // atomically proving that this exact leased claim is still NotAttempted.
                 let Some(lease) = durable.submission_lease() else {
-                    continue;
+                    return Ok(false);
                 };
                 let now = Utc::now();
                 if now < lease.expires_at() {
-                    continue;
+                    return Ok(false);
                 }
                 let effective = match self.actions.expire_unattempted_action(
                     durable.tenant_id(),
@@ -103,17 +101,20 @@ impl<C: GatewayWorkerClient> GatewayWorkerRuntime<C> {
                 ) {
                     Ok(effective) => effective,
                     Err(GatewayActionCoordinationError::StaleWrite(current)) => *current,
-                    Err(GatewayActionCoordinationError::SubmissionLeaseNotExpired) => continue,
+                    Err(GatewayActionCoordinationError::SubmissionLeaseNotExpired) => {
+                        return Ok(false);
+                    }
                     Err(error) => return Err(action_coordination_api_error(error)),
                 };
                 if effective.terminal().is_some() {
                     self.note_terminal_transition(&effective);
-                    completed += 1;
+                    return Ok(true);
                 }
             }
-        }
+            Ok(false)
+        });
         *cursor = page.next_cursor().clone();
-        Ok(completed)
+        completed
     }
 
     /// Query an existing durable action without restoring a memory session. Only an exact

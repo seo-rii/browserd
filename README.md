@@ -103,7 +103,7 @@ machine-readable report under `~/logs`. A missing prerequisite is **blocked**
 
 | Tier | Scope |
 | --- | --- |
-| `fast` | Formatting, Clippy, Rust unit/contract/doc tests, SDKs and viewer checks |
+| `fast` | Formatting, Clippy, Rust unit/contract/doc tests, SDK checks, Python and TypeScript loopback tests against the Rust HTTP router, and viewer checks |
 | `adapter` | Real Redis and PostgreSQL conformance suites |
 | `process` | Launch-gate, daemon startup and local RPC process tests |
 | `kernel` | Linux backend tests plus pinned Chromium and deployment-kernel qualification |
@@ -147,6 +147,68 @@ surviving-frame readback after detach. These functional results do not replace
 approved-artifact and deployment-kernel qualification.
 `scripts/chromium_emulation_matrix.py` records raw CDP measurements separately;
 exit 0 means observations completed, not that the profile or artifact is qualified.
+
+### Local kernel and soak runs on WSL2 or Linux
+
+Use a non-root shell in a Linux checkout, such as `~/src/browserd` inside WSL2.
+Keep the checkout, Chromium and Cargo target directory on the Linux filesystem.
+Install the project's Rust toolchain, Python 3.11+, Playwright for Python, Linux
+Chromium libraries, bubblewrap, util-linux and iproute2. The kernel tests need
+unprivileged user namespaces and `/usr/bin/bwrap`. Leave Chromium's sandbox enabled.
+
+```sh
+python3 -m venv ~/.venvs/browserd
+. ~/.venvs/browserd/bin/activate
+python -m pip install playwright
+python -m playwright install --with-deps --only-shell chromium
+export BROWSERD_TEST_CHROMIUM="$(find "$HOME/.cache/ms-playwright" -type f -name chrome-headless-shell | sort -V | tail -1)"
+python scripts/validation.py kernel --local
+python scripts/validation.py soak --local --duration-seconds 300
+```
+
+An existing Linux Chrome headless shell also works. Set `BROWSERD_TEST_CHROMIUM`
+to its absolute path, or supply `BROWSERD_CHROMIUM_ARTIFACT_ROOT` as described
+below. With both set, the binary must match the artifact. Append `--plan` to
+inspect commands without executing them.
+
+* `kernel --local` runs the in-repository kernel inventory, including real namespace,
+  tmpfs and file descriptor tests, the Linux backend, and live Chromium suites.
+* `soak --local` builds once, then repeats browser input, screenshot, PDF, scrape,
+  proxy and eight-context isolation tests, followed by worker crash and disconnect
+  tests. Each round finishes before the duration
+  is checked. Omitting `--duration-seconds` requests **72 hours** of workload.
+  Keep WSL running and the computer awake. The run stops on a test failure.
+  The report tracks completed rounds, counts by workload, sampled process-session
+  RSS and minimum free bytes and inodes on the log filesystem. Only the build and
+  latest round logs are retained. The RSS trend fits a line through sampled
+  round peaks. Shared pages may be counted twice and each round launches fresh
+  processes, so the trend alone cannot establish a long-lived process leak.
+
+The `local-browser` GitHub Actions job runs the local kernel suite and a short
+soak on Ubuntu for pull requests. To exercise the focused scenarios separately,
+run these commands in the same environment.
+
+```sh
+cargo test --locked -p browserd-worker --test rpc_control_plane process_faults::
+BROWSERD_SESSION_LOAD_ROUNDS=4 cargo test --locked -p browser-worker \
+  --test production_shard_factory concurrent_session_ -- --test-threads=1 --nocapture
+bash scripts/kitesurf/test-runtime.sh /path/to/kitesurf-bundle
+```
+
+The fault tests kill only their own RPC worker child, using a persistent journal
+and a simulated browser. They exercise restart during dispatch, lost replies
+after commit and a client disconnect. Each load round races 16 sessions across
+four tenants for eight slots using scripted CDP, then checks slot reuse. Set
+1–32 rounds. The live Chromium suite separately navigates eight contexts
+concurrently and checks that closing one leaves seven independent proxy routes.
+With `BROWSERD_TEST_CHROMIUM` set, the Kitesurf runtime script also compares
+an offline form, history, reload and screenshot dimensions across both engines.
+
+Both commands run locally without GitHub Actions, external runners or a delegated
+cgroup. Look for `~/logs/browserd-local-*/report.json` with `qualification: false`.
+Local results do not issue deployment receipts or establish production sandbox
+and egress policy, tenant fairness, memory slope or fleet cleanup. Running the
+regular gates without `--local` still requires all deployment evidence.
 
 ### Device-local validation setup
 
@@ -746,6 +808,14 @@ non-retryable unknown outcomes, while unattempted actions have proven non-delive
 Close/failure observation seals live admission before any fallible journal write.
 Retries after restart or a lost reply adopt the same loss identity, and durable
 event discovery owns bounded materialization and notification delivery.
+
+After startup, pending actions, terminal events, viewer control events and
+retired-session cleanup each run on their own timer. An error on one entry
+is reported after the gateway visits the rest of the page. The scan cursor
+advances, and subsequent passes revisit any unconfirmed entries when the scan
+wraps. Worker notifications are acknowledged only after a matching outbox
+receipt. If an approval and its state change cannot fit together, both start
+the next notification page.
 
 Unavailable workers, missing session receipts and identity mismatches provide no
 loss proof. An abrupt worker-process death still needs an authenticated supervisor

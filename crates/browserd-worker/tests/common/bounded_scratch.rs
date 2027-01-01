@@ -4,6 +4,36 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use std::fs;
 use std::path::Path;
 
+// MS_REMOUNT applies to one bind at a time. Keep only /tmp itself writable,
+// including when the host has locked submounts below /usr, /lib or /tmp.
+fn protect_bind_mounts(root: &Path) {
+    let tmp = root.join("tmp");
+    let mounts = fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+    let mut protected_usr = false;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ');
+        let path = fields.nth(4).unwrap();
+        let target = Path::new(path);
+        if !target.starts_with(root) || target == root || target == tmp {
+            continue;
+        }
+        // The root is a generated /tmp directory. Never treat an escaped
+        // mountinfo path as a literal filename when selecting a remount.
+        assert!(!path.contains('\\'), "escaped fixture mount path {path}");
+        let mut flags = MsFlags::MS_BIND
+            | MsFlags::MS_REMOUNT
+            | MsFlags::MS_RDONLY
+            | MsFlags::MS_NOSUID
+            | MsFlags::MS_NODEV;
+        if fields.next().unwrap().split(',').any(|opt| opt == "noexec") {
+            flags |= MsFlags::MS_NOEXEC;
+        }
+        mount(None::<&str>, target, None::<&str>, flags, None::<&str>).unwrap();
+        protected_usr |= target == root.join("usr");
+    }
+    assert!(protected_usr, "fixture /usr bind missing from mountinfo");
+}
+
 /// Prepare an entirely private root so the production constant /profile/browserd-files is real.
 /// The outer process owns the empty mountpoint and removes it only after this namespace exits.
 fn isolate_filesystem(root: &Path) {
@@ -18,32 +48,35 @@ fn isolate_filesystem(root: &Path) {
         Some(format!("size=16777216,mode=0700,uid={uid},gid={gid}").as_str()),
     )
     .unwrap();
-    for name in ["usr", "lib", "lib64", "bin", "etc", "home", "tmp"] {
+    // Prune the new root from the recursive bind of its own parent /tmp.
+    mount(
+        None::<&str>,
+        root,
+        None::<&str>,
+        MsFlags::MS_UNBINDABLE,
+        None::<&str>,
+    )
+    .unwrap();
+    for name in [
+        "usr", "lib", "lib64", "bin", "etc", "home", "var/tmp", "tmp",
+    ] {
         let source = Path::new("/").join(name);
         if !source.exists() {
             continue;
         }
         let destination = root.join(name);
-        fs::create_dir(&destination).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        // A non-recursive bind cannot omit locked submounts in a user namespace.
         mount(
             Some(source.as_path()),
             &destination,
             None::<&str>,
-            MsFlags::MS_BIND,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
             None::<&str>,
         )
         .unwrap();
-        if name != "tmp" {
-            mount(
-                None::<&str>,
-                &destination,
-                None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
-                None::<&str>,
-            )
-            .unwrap();
-        }
     }
+    protect_bind_mounts(root);
     for name in [
         "proc",
         "dev",
@@ -112,7 +145,7 @@ pub fn enter_or_spawn(test_name: &str) -> bool {
             std::env::var_os("BROWSERD_TEST_CHROMIUM").is_some(),
             "explicit sandbox-enabled Chromium required"
         );
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let status = std::process::Command::new("unshare")
             .args([
                 "--user",
@@ -126,6 +159,7 @@ pub fn enter_or_spawn(test_name: &str) -> bool {
             .args(["--ignored", "--exact", test_name, "--nocapture"])
             .env("BROWSERD_BROWSER_FILES_TEST_CHILD", test_name)
             .env("BROWSERD_BROWSER_FILES_MOUNT_ROOT", root.path())
+            .env("TMPDIR", "/tmp")
             .status()
             .unwrap();
         assert!(

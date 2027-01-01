@@ -30,7 +30,9 @@ function fields(name) {
   };
   const code = readFileSync(new URL(name === "kite" ? kitesurf : chromium + name + ".js", import.meta.url), "utf8");
   const call = runInNewContext("document.defaultView = globalThis; (" + code + ")", context);
-  return { el, events, document, readText: () => call.call(el, "text", document.location.href),
+  return { el, events, document,
+    readAttribute: name => call.call(el, "attribute", document.location.href, name),
+    readText: () => call.call(el, "text", document.location.href),
     apply: arg => name === "kite"
     ? call.call(el, "fill", document.location.href, arg) : call.call(el, arg) };
 }
@@ -90,6 +92,13 @@ for (const action of ["fill","kite"]) {
     assert.deepEqual(events, ["input","change"]);
   });
 }
+
+test("large mixed-case attributes never cross the renderer connection in full", () => {
+  const { el, readAttribute } = fields("kite");
+  el.getAttribute = name => name === "viewBox" ? "x".repeat(9 * 1024 * 1024) : null;
+  assert.equal(readAttribute("viewBox").tooLarge, true);
+  assert.equal(readAttribute("missing").value, null);
+});
 
 test("Kitesurf text keeps whole characters and counts the full UTF-8 input", () => {
   const { el, readText } = fields("kite");

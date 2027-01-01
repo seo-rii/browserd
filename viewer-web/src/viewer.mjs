@@ -46,6 +46,7 @@ export class BrowserViewer {
   #onFrame;
   #onState;
   #frameLimits;
+  #ticketRequest = null;
   #socket = null;
   #phase = "disconnected";
   #control = null;
@@ -105,40 +106,46 @@ export class BrowserViewer {
     if (this.#phase !== "disconnected") {
       throw new ViewerError("viewer is already connecting or connected");
     }
-    this.#setPhase("ticketing");
+    const request = new AbortController();
+    this.#ticketRequest = request;
     this.#latestTransformEpoch = -1n;
     this.#selectedPageId = null;
+    this.#setPhase("ticketing");
+    if (request.signal.aborted) return;
 
-    let ticketResponse;
+    let socket;
     try {
-      ticketResponse = await this.#fetchTicket(
+      const ticketResponse = await this.#fetchTicket(
         this.#sessionId,
         this.#sessionIncarnation,
+        { signal: request.signal },
       );
+      // Custom ticket brokers may finish after cancellation and a fresh connect.
+      if (request.signal.aborted) return;
+      if (
+        ticketResponse?.data?.ticket_issued !== true ||
+        typeof ticketResponse.trace_id !== "string" ||
+        ticketResponse.trace_id === ""
+      ) {
+        throw new ViewerError("ticket response is invalid");
+      }
+      socket = new this.#WebSocketImpl(this.#url, ["browser-viewer.v1"]);
     } catch (error) {
-      this.#setPhase("disconnected");
+      if (request.signal.aborted) return;
+      this.#resetConnection();
       throw error;
     }
-    if (
-      ticketResponse?.data?.ticket_issued !== true ||
-      typeof ticketResponse.trace_id !== "string" ||
-      ticketResponse.trace_id === ""
-    ) {
-      this.#setPhase("disconnected");
-      throw new ViewerError("ticket response is invalid");
-    }
 
-    const socket = new this.#WebSocketImpl(this.#url, ["browser-viewer.v1"]);
+    this.#ticketRequest = null;
     socket.binaryType = "arraybuffer";
     this.#socket = socket;
-    this.#setPhase("connecting");
 
     socket.onopen = () => {
       if (this.#socket !== socket) return;
-      this.#setPhase("connected");
       this.#heartbeat = this.#setInterval(() => {
         if (this.#socket === socket && socket.readyState === 1) this.ping();
       }, 5000);
+      this.#setPhase("connected");
     };
     socket.onmessage = (event) => {
       if (this.#socket === socket) this.#receive(event.data);
@@ -147,20 +154,29 @@ export class BrowserViewer {
       if (this.#socket === socket) this.#setPhase("error");
     };
     socket.onclose = () => {
-      if (this.#socket !== socket) return;
-      if (this.#heartbeat !== null) this.#clearInterval(this.#heartbeat);
-      this.#heartbeat = null;
-      this.#control = null;
-      this.#inputSequence = 0;
-      this.#compositionActive = false;
-      this.#committedText = null;
-      this.#socket = null;
-      this.#setPhase("disconnected");
+      if (this.#socket === socket) this.#resetConnection();
     };
+    this.#setPhase("connecting");
   }
 
   disconnect() {
-    this.#socket?.close(1000, "viewer disconnect");
+    if (this.#phase === "disconnected") return;
+    const socket = this.#socket;
+    this.#ticketRequest?.abort();
+    this.#resetConnection();
+    socket?.close(1000, "viewer disconnect");
+  }
+
+  #resetConnection() {
+    this.#ticketRequest = null;
+    this.#socket = null;
+    if (this.#heartbeat !== null) this.#clearInterval(this.#heartbeat);
+    this.#heartbeat = null;
+    this.#control = null;
+    this.#inputSequence = 0;
+    this.#compositionActive = false;
+    this.#committedText = null;
+    this.#setPhase("disconnected");
   }
 
   requestControl({ force = false } = {}) {

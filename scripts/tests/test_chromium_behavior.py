@@ -26,16 +26,23 @@ HELPERS = (
 
 
 def production_helpers() -> dict[str, str]:
-    """Decode the exact Rust string literals; fail if their representation changes."""
+    """Resolve each Rust helper from its inline literal or included form script."""
     source = OWNER_SOURCE.read_text(encoding="utf-8")
     helpers = {}
     for name in HELPERS:
         match = re.search(
-            rf'const {name}: &str = ("(?:[^"\\]|\\.)*");', source
+            rf'^const {name}: &str = (?:("(?:[^"\\]|\\.)*")'
+            r'|include_str!\("(chromium_owner/form/[a-z_]+\.js)"\));$',
+            source,
+            re.MULTILINE,
         )
         if match is None:
-            raise ValueError(f"production helper literal unavailable: {name}")
-        helpers[name] = json.loads(match.group(1))
+            raise ValueError(f"production helper unavailable: {name}")
+        literal, script = match.groups()
+        if literal is not None:
+            helpers[name] = json.loads(literal)
+        else:
+            helpers[name] = (OWNER_SOURCE.parent / script).read_bytes().decode("utf-8")
     return helpers
 
 
@@ -175,7 +182,7 @@ class ChromiumHelperBehavior(unittest.TestCase):
             with self.subTest(markup=markup):
                 self.fixture(markup)
                 before = self.page.locator("#target").evaluate("el => el.outerHTML")
-                self.assertFalse(self.call("NODE_FILL_FUNCTION", "#target", "한글 입력"))
+                self.assertIs(self.call("NODE_FILL_FUNCTION", "#target", "한글 입력"), False)
                 self.assertEqual(self.page.locator("#target").evaluate("el => el.outerHTML"), before)
                 self.assertEqual(self.page.evaluate("inputEvents"), [])
 
@@ -186,7 +193,7 @@ class ChromiumHelperBehavior(unittest.TestCase):
                     '<fieldset disabled><legend><input id="allowed"></legend>'
                     f'<{tag} id="target"></{tag}></fieldset>'
                 )
-                self.assertFalse(self.call("NODE_FILL_FUNCTION", "#target", "차단"))
+                self.assertIs(self.call("NODE_FILL_FUNCTION", "#target", "차단"), False)
                 self.assertEqual(self.page.locator("#target").input_value(), "")
                 self.assertEqual(self.page.evaluate("inputEvents"), [])
                 self.assertTrue(self.call("NODE_FILL_FUNCTION", "#allowed", "허용"))
@@ -224,7 +231,7 @@ class ChromiumHelperBehavior(unittest.TestCase):
             '<fieldset disabled><legend><input id="allowed" type="checkbox"></legend>'
             '<input id="target" type="checkbox"></fieldset>'
         )
-        self.assertFalse(self.call("NODE_SET_CHECKED_FUNCTION", "#target", True))
+        self.assertIs(self.call("NODE_SET_CHECKED_FUNCTION", "#target", True), False)
         self.assertFalse(self.page.locator("#target").is_checked())
         self.assertEqual(self.page.evaluate("inputEvents"), [])
         self.assertTrue(self.call("NODE_SET_CHECKED_FUNCTION", "#allowed", True))
@@ -256,9 +263,26 @@ class ChromiumHelperBehavior(unittest.TestCase):
             '<option value="a">가</option><option value="b">나</option>'
             '</select></fieldset>'
         )
-        self.assertFalse(self.call("NODE_SELECT_FUNCTION", "#target", ["b"]))
+        self.assertIs(self.call("NODE_SELECT_FUNCTION", "#target", ["b"]), False)
         self.assertEqual(self.page.locator("#target").input_value(), "a")
         self.assertEqual(self.page.evaluate("inputEvents"), [])
+
+    def test_control_replaced_during_input_returns_null_before_change(self) -> None:
+        for helper, markup, argument in (
+            ("NODE_FILL_FUNCTION", '<input id="target">', "한글 입력"),
+            ("NODE_SET_CHECKED_FUNCTION", '<input id="target" type="checkbox">', True),
+            ("NODE_SELECT_FUNCTION", '<select id="target"><option>a</option><option>b</option></select>', ["b"]),
+        ):
+            with self.subTest(helper=helper):
+                self.fixture(markup)
+                self.page.locator("#target").evaluate(
+                    """el => {
+                        el.addEventListener('input', () => el.replaceWith(el.cloneNode(true)));
+                        el.addEventListener('change', () => inputEvents.push(['change', el.id]));
+                    }"""
+                )
+                self.assertIsNone(self.call(helper, "#target", argument))
+                self.assertEqual(self.page.evaluate("inputEvents"), [["input", "target"]])
 
     def test_select_enabled_single_and_multiple_korean_values(self) -> None:
         for multiple in (False, True):

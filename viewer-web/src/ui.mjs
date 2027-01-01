@@ -1,4 +1,8 @@
-export function mapPointerToFrame(event, rect, frame) {
+export function mapPointerToFrame(event, rect, frame, {
+  imageWidth = frame.width,
+  imageHeight = frame.height,
+  clamp = true,
+} = {}) {
   if (
     !Number.isFinite(rect.left) ||
     !Number.isFinite(rect.top) ||
@@ -6,6 +10,8 @@ export function mapPointerToFrame(event, rect, frame) {
     !Number.isFinite(rect.height) ||
     rect.width <= 0 ||
     rect.height <= 0 ||
+    !Number.isSafeInteger(imageWidth) || imageWidth < 1 ||
+    !Number.isSafeInteger(imageHeight) || imageHeight < 1 ||
     !Number.isSafeInteger(frame.width) ||
     !Number.isSafeInteger(frame.height) ||
     frame.width < 1 ||
@@ -13,8 +19,16 @@ export function mapPointerToFrame(event, rect, frame) {
   ) {
     throw new TypeError("frame and rendered dimensions must be positive");
   }
-  const rawX = Math.floor(((event.clientX - rect.left) / rect.width) * frame.width);
-  const rawY = Math.floor(((event.clientY - rect.top) / rect.height) * frame.height);
+  // Match #frame's centered object-fit: contain. Chromium may scale the JPEG
+  // independently of the remote CSS coordinate space in the frame metadata.
+  const scale = Math.min(rect.width / imageWidth, rect.height / imageHeight);
+  const width = imageWidth * scale;
+  const height = imageHeight * scale;
+  const x = event.clientX - rect.left - (rect.width - width) / 2;
+  const y = event.clientY - rect.top - (rect.height - height) / 2;
+  if (!clamp && (x < 0 || x >= width || y < 0 || y >= height)) return null;
+  const rawX = Math.floor(x / width * frame.width);
+  const rawY = Math.floor(y / height * frame.height);
   return {
     x: Math.max(0, Math.min(frame.width - 1, rawX)),
     y: Math.max(0, Math.min(frame.height - 1, rawY)),
@@ -36,7 +50,7 @@ export function createTicketFetcher({
     throw new TypeError("fetch implementation is unavailable");
   }
 
-  return async (sessionId, sessionIncarnation) => {
+  return async (sessionId, sessionIncarnation, { signal } = {}) => {
     if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) {
       throw new TypeError("invalid session id");
     }
@@ -50,6 +64,7 @@ export function createTicketFetcher({
     );
     const response = await fetchImpl(url.toString(), {
       method: "POST",
+      signal,
       credentials: "same-origin",
       redirect: "error",
       headers: {

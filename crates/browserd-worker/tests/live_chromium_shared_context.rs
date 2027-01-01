@@ -6,8 +6,10 @@ mod live_chromium;
 use browserd_core::{PageId, SessionId, TenantId};
 use browserd_sandbox::ContextEgressReleaseReceipt;
 use browserd_worker::{ActionExecutionResult, ChromiumDriver};
+use futures::future::join_all;
 use live_chromium::LiveChromium;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{
@@ -16,6 +18,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+type PendingRequest = (usize, std::sync::mpsc::Sender<()>);
+
 struct Proxy {
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
@@ -23,7 +27,7 @@ struct Proxy {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Proxy {
-    fn new(index: usize) -> Self {
+    fn new(index: usize, arrivals: tokio::sync::mpsc::Sender<PendingRequest>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -114,7 +118,17 @@ window.proof={{pending:true}};
                             "let messages=0;oninstall=e=>e.waitUntil(skipWaiting());onmessage=e=>e.ports[0].postMessage({{index:{index},messages:++messages}})"
                         ),
                     ),
-                    "/network" => ("text/plain", index.to_string()),
+                    "/network" => {
+                        // No proxy replies until every other surviving context
+                        // has a request in flight on its own listener.
+                        let (release, wait) = std::sync::mpsc::channel();
+                        if arrivals.try_send((index, release)).is_err()
+                            || wait.recv_timeout(Duration::from_secs(20)).is_err()
+                        {
+                            break;
+                        }
+                        ("text/plain", index.to_string())
+                    }
                     _ => ("text/plain", "fixture".to_owned()),
                 };
                 let response = format!(
@@ -195,7 +209,11 @@ async fn wait_value(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit sandbox-enabled BROWSERD_TEST_CHROMIUM; local functional evidence"]
 async fn eight_contexts_keep_storage_workers_and_proxy_routes_separate_after_sibling_close() {
-    let proxies: Vec<_> = (0..8).map(Proxy::new).collect();
+    let (arrivals, mut pending) = tokio::sync::mpsc::channel(8);
+    let proxies: Vec<_> = (0..8)
+        .map(|index| Proxy::new(index, arrivals.clone()))
+        .collect();
+    drop(arrivals);
     let live = LiveChromium::start_shared_with_proxy(proxies[0].address).await;
     let mut contexts = vec![(
         live.session.clone(),
@@ -209,15 +227,17 @@ async fn eight_contexts_keep_storage_workers_and_proxy_routes_separate_after_sib
                 .await,
         );
     }
-    for (session, page, _, _) in &contexts {
+    let navigation_start = Instant::now();
+    join_all(contexts.iter().map(|(session, page, _, _)| {
         action(
             &live,
             session,
             page,
             json!({"type":"navigate","url":"http://localhost:17777/context","wait_until":"load"}),
         )
-        .await;
-    }
+    }))
+    .await;
+    let navigation_elapsed = navigation_start.elapsed();
     for (index, (session, page, _, _)) in contexts.iter().enumerate() {
         let proof = wait_value(&live, session, page, "window.proof").await;
         assert_eq!(
@@ -250,14 +270,35 @@ async fn eight_contexts_keep_storage_workers_and_proxy_routes_separate_after_sib
         .await
         .unwrap()
         .unwrap();
-    for (index, (session, page, _, _)) in contexts.iter().enumerate().skip(1) {
+    let read_start = Instant::now();
+    join_all(contexts.iter().skip(1).map(|(session, page, _, _)| {
         action(
             &live,
             session,
             page,
             json!({"type":"evaluate","expression":"window.readAgain(); true"}),
         )
-        .await;
+    }))
+    .await;
+    let survivors = contexts.len() - 1;
+    let mut held = BTreeMap::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for _ in 0..survivors {
+            let (index, release) = pending.recv().await.expect("live context proxy");
+            assert!((1..contexts.len()).contains(&index));
+            assert!(
+                held.insert(index, release).is_none(),
+                "route reused by sibling"
+            );
+        }
+    })
+    .await
+    .expect("all surviving context requests must overlap");
+    let overlap_elapsed = read_start.elapsed();
+    for release in held.into_values() {
+        release.send(()).expect("proxy still waiting");
+    }
+    for (index, (session, page, _, _)) in contexts.iter().enumerate().skip(1) {
         let after = wait_value(&live, session, page, "window.after").await;
         assert_eq!(
             after,
@@ -265,4 +306,9 @@ async fn eight_contexts_keep_storage_workers_and_proxy_routes_separate_after_sib
         );
         assert!(proxies[index].requests.load(Ordering::Acquire) >= 4);
     }
+    eprintln!(
+        "live Chromium: {} navigations in {navigation_elapsed:?}, {survivors} proxy requests simultaneously pending after {overlap_elapsed:?}, all reads verified in {:?}",
+        contexts.len(),
+        read_start.elapsed(),
+    );
 }

@@ -4,6 +4,8 @@
 mod action_wait;
 #[path = "support/safety.rs"]
 mod safety;
+#[path = "support/sdk_loopback.rs"]
+mod sdk_loopback;
 #[path = "support/webhooks.rs"]
 mod webhooks;
 
@@ -624,6 +626,14 @@ fn terminal_action_snapshot(
     action_id: ActionId,
     terminal_detail: TerminalDetail,
 ) -> Result<ActionSnapshot, Box<dyn Error>> {
+    action_snapshot_with_result(action_id, terminal_detail, None)
+}
+
+fn action_snapshot_with_result(
+    action_id: ActionId,
+    terminal_detail: TerminalDetail,
+    result_content: Option<Vec<u8>>,
+) -> Result<ActionSnapshot, Box<dyn Error>> {
     Ok(ActionSnapshot::from_facts(ActionSnapshotFacts {
         action_id,
         action_sequence: ActionSequence::new(42),
@@ -635,7 +645,7 @@ fn terminal_action_snapshot(
         approval_decision: None,
         terminal_detail: Some(terminal_detail),
         resolution: None,
-        result_content: None,
+        result_content,
     })?)
 }
 
@@ -1834,45 +1844,15 @@ async fn ingress_admission_rejects_overflow_mutations_but_keeps_the_read_lane_op
     Ok(())
 }
 
-#[tokio::test]
-async fn approval_get_and_list_share_safe_review_summary_and_require_read_scope()
--> Result<(), Box<dyn Error>> {
-    use browserd_api::{ApprovalCatalog, ApprovalListQuery, ApprovalResource};
+fn pending_approval(
+    tenant: TenantId,
+    session: SessionId,
+) -> Result<browserd_api::ApprovalResource, Box<dyn Error>> {
     use browserd_policy::{
         ActionArgumentsHash, ApprovalContextScope, ApprovalNodeBinding, ApprovalState,
         ApprovalWorkerFence, CanonicalActionProposal, CredentialRefsHash, NodeReference, Origin,
         TypedActionPayload, TypedActionProposalBinding,
     };
-    struct ReviewService {
-        catalog: ApprovalCatalog,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-    impl ApiService for ReviewService {
-        fn execute(
-            &self,
-            principal: &AuthenticatedPrincipal,
-            request: ApiRequest,
-        ) -> Result<ApiResponse, ApiError> {
-            request.authorize(principal)?;
-            request.validate()?;
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            match request {
-                ApiRequest::GetApproval(id) => self
-                    .catalog
-                    .get(principal.tenant_id(), id)
-                    .map(ApiEnvelope::new)
-                    .map(ApiResponse::Approval),
-                ApiRequest::ListApprovals(query) => self
-                    .catalog
-                    .list(principal.tenant_id(), &query)
-                    .map(ApiEnvelope::new)
-                    .map(ApiResponse::Approvals),
-                _ => Err(ApiError::invalid_request("unexpected approval request")),
-            }
-        }
-    }
-    let tenant = TenantId::new();
-    let session = SessionId::new();
     let action = ActionId::new();
     let id = Uuid::now_v7();
     let payload = TypedActionPayload::FillSecret {
@@ -1918,18 +1898,57 @@ async fn approval_get_and_list_share_safe_review_summary_and_require_read_scope(
         },
         payload,
     })?;
-    let service = Arc::new(ReviewService {
-        catalog: ApprovalCatalog::default(),
-        calls: std::sync::atomic::AtomicUsize::new(0),
-    });
-    service.catalog.upsert(ApprovalResource {
+    Ok(browserd_api::ApprovalResource {
         approval_id: id,
-        tenant_id: tenant.clone(),
+        tenant_id: tenant,
         session_id: session,
         action_id: action,
         state: ApprovalState::Pending,
         proposal,
-    })?;
+    })
+}
+
+#[tokio::test]
+async fn approval_get_and_list_share_safe_review_summary_and_require_read_scope()
+-> Result<(), Box<dyn Error>> {
+    use browserd_api::{ApprovalCatalog, ApprovalListQuery};
+    struct ReviewService {
+        catalog: ApprovalCatalog,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ApiService for ReviewService {
+        fn execute(
+            &self,
+            principal: &AuthenticatedPrincipal,
+            request: ApiRequest,
+        ) -> Result<ApiResponse, ApiError> {
+            request.authorize(principal)?;
+            request.validate()?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match request {
+                ApiRequest::GetApproval(id) => self
+                    .catalog
+                    .get(principal.tenant_id(), id)
+                    .map(ApiEnvelope::new)
+                    .map(ApiResponse::Approval),
+                ApiRequest::ListApprovals(query) => self
+                    .catalog
+                    .list(principal.tenant_id(), &query)
+                    .map(ApiEnvelope::new)
+                    .map(ApiResponse::Approvals),
+                _ => Err(ApiError::invalid_request("unexpected approval request")),
+            }
+        }
+    }
+    let tenant = TenantId::new();
+    let session = SessionId::new();
+    let approval = pending_approval(tenant.clone(), session)?;
+    let id = approval.approval_id;
+    let service = Arc::new(ReviewService {
+        catalog: ApprovalCatalog::default(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    service.catalog.upsert(approval)?;
     // A decider does not gain read permission implicitly.
     let paths = [format!("/v1/approvals/{id}"), "/v1/approvals".to_owned()];
     for path in &paths {

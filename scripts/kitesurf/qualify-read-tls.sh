@@ -33,19 +33,20 @@ import pathlib, socket, ssl, sys
 root = pathlib.Path(sys.argv[1])
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(root / 'host.pem', root / 'host.key')
-# Keep the second handshake valid on the server side. A successful client
-# request for that hostname would reveal missing hostname verification.
+# TLS can invoke the callback more than once for the same handshake. Check
+# every observed name per accepted connection, including the rejected one.
+names = []
 def inspect_sni(sock, name, context):
-    with (root / 'sni').open('a') as evidence:
-        evidence.write(str(name) + '\n')
+    names.append(name)
 tls.set_servername_callback(inspect_sni)
 with socket.socket() as server:
     server.settimeout(10)
     server.bind(('93.184.216.34', 443))
     server.listen()
     (root / 'ready').touch()
-    for _ in range(2):
+    for expected in ('fixture.test', 'wrong-name.test'):
         peer, _ = server.accept()
+        names.clear()
         with peer:
             try:
                 with tls.wrap_socket(peer, server_side=True) as conn:
@@ -57,6 +58,8 @@ with socket.socket() as server:
                     conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\npinned')
             except ssl.SSLError:
                 pass
+        if not names or any(name != expected for name in names):
+            raise SystemExit(f"expected SNI {expected!r} on this connection, observed {names!r}")
 PY
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true' EXIT
@@ -68,5 +71,4 @@ test -f "$fixture_dir/ready"
 SSL_CERT_FILE="$fixture_dir/ca.pem" "$2" --ignored read_hop_certifies_original_hostname
 wait "$server_pid"
 trap - EXIT
-diff -u <(printf '%s\n' fixture.test wrong-name.test) "$fixture_dir/sni"
 ISOLATED

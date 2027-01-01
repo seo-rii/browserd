@@ -63,13 +63,10 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
         }
         match completed {
             ControlCompletion::Health { response, result } => {
+                // Lease renewal can follow a failed probe immediately and checks
+                // the drain flag without making another renderer request.
                 let failed = result.is_err();
-                response
-                    .send(result)
-                    .map_err(|_| OwnerActorError::OutcomeUncertain)?;
-                if failed {
-                    return Err(OwnerActorError::OutcomeUncertain);
-                }
+                self.reply_and_drain_if_fatal(response, result, failed)?;
             }
             ControlCompletion::Dialog {
                 target,
@@ -85,6 +82,26 @@ impl<D: TargetManagerDrain> ChromiumOwnerActor<D> {
                     result?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reply_and_drain_if_fatal<T>(
+        &self,
+        response: std_mpsc::SyncSender<Result<T, OwnerActorError>>,
+        result: Result<T, OwnerActorError>,
+        fatal: bool,
+    ) -> Result<(), OwnerActorError> {
+        if fatal {
+            // A caller can immediately try to reuse the shard after receiving the error.
+            // Close the mailbox before signaling drain so reentrant requests fail immediately.
+            if let Some(mailbox) = self.mailbox.upgrade() {
+                mailbox.mark_terminal();
+            }
+            self.ingress.taint_and_drain();
+        }
+        if response.send(result).is_err() || fatal {
+            return Err(OwnerActorError::OutcomeUncertain);
         }
         Ok(())
     }

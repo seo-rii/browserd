@@ -1,6 +1,6 @@
 import { ENGINE_REVISION, SESSION_PROFILE, validGeneration } from "./hooks.mjs";
 import { documentCommand, documentMethods } from "./session-dom.mjs";
-import { documentHtml } from "./document.mjs";
+import { documentHtml, inlineRead } from "./document.mjs";
 
 // A dedicated workerd inherits the session environment before any isolate is created.
 const { locale, timeZone } = new Intl.DateTimeFormat().resolvedOptions();
@@ -45,7 +45,7 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
     const canObserve = () => connected() && !dispatching && !target.pendingNavAbort &&
       !target.installingDocument && allowedPage(target.url);
     if (!canObserve()) throw new Error("browserd page unavailable");
-    const valid = pin => canObserve() && !target.blankReady && pin?.target === target && pin.sessionId === req.sessionId &&
+    const valid = pin => canObserve() && !target.blankReady && pin?.target === target && !pin.consumed && pin.sessionId === req.sessionId &&
       pin.loader === target.loaderId && pin.epoch === target.navigateGeneration + 1 &&
       pin.revision === target.nextNavigationHistoryId && pin.index === target.navigationHistoryIndex &&
       pin.url === target.url && pin.page.isLive();
@@ -100,14 +100,8 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
       if (!valid(pin) || state.href !== pin.url) throw new Error("browserd document changed");
       const value = field === "html" ? await documentHtml(pin.page) : field === "url" ? state.href : state.title;
       await requireActive();
-      if (valid(pin) && observed === pin && (field === "html" && value === null ||
-          typeof value === "string" && value.length > 65536)) {
-        return { handled: true, result: { tooLarge: true } };
-      }
-      if (!valid(pin) || observed !== pin || typeof value !== "string") {
-        throw new Error("invalid browserd read result");
-      }
-      return { handled: true, result: { [field]: value } };
+      if (!valid(pin) || observed !== pin) throw new Error("browserd document changed");
+      return { handled: true, result: inlineRead(field, value) };
     }
 
     const navigate = req.method === "Kitesurf.navigateBrowserdPage";
@@ -117,8 +111,9 @@ export function sessionPage(sessionOf, handlePage, lease, active, buildTree, han
         (navigate && !allowedPage(url)) || !["load", "domcontentloaded"].includes(waitUntil)) {
       throw new Error("invalid browserd navigation");
     }
-    // Consume once before dispatch. Never retry a navigation after an unknown reply.
-    observed = undefined;
+    // Retire the token before dispatch. If navigation fails without replacing the
+    // document, a fresh inspection can still carry over its live node registry.
+    pin.consumed = true;
     dispatching = true;
     try {
       const response = await handlePage(ctx, { id: req.id, sessionId: req.sessionId,

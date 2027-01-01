@@ -92,7 +92,14 @@ impl KitesurfPage {
         {
             return Err(ObservationError::InvalidResult);
         }
+        // Check the pin before releasing any read result, including a size failure.
+        if matches!(action, "attribute" | "text") && &self.inspect_session().await? != guard {
+            return Err(ObservationError::Rejected);
+        }
         let read = match action {
+            "attribute" if result["tooLarge"] == true => {
+                return Err(ObservationError::ReadTooLarge);
+            }
             "attribute" => {
                 let value = result
                     .get("value")
@@ -106,10 +113,6 @@ impl KitesurfPage {
             "click" | "fill" if result["ok"] == true => return Ok(Some(json!({"ok":true}))),
             _ => return Err(ObservationError::InvalidResult),
         };
-        // Reads are valid only while their original document and lease remain current.
-        if &self.inspect_session().await? != guard {
-            return Err(ObservationError::Rejected);
-        }
         Ok(Some(read))
     }
 }

@@ -30,6 +30,22 @@ Events use `kind`, `resource` and `summary`; `next_cursor` advances polling and 
 `EventGapError`. Viewer ticket creation returns `ticket_issued` and download authorization
 returns `download_token`.
 
+A succeeded action can include `result` with any JSON value. Check for
+`undefined` before using it because the gateway may retain only the result
+digest, and `null` is a valid result. A `failed_known` or `outcome_unknown`
+response can include a string `reason`, such as `not_dispatched` or
+`ambiguous_transport_loss`. Use the status to decide how to handle the outcome.
+
+```ts
+const action = await client.waitForAction(sessionId, actionId);
+if (action.status === "succeeded" && action.result !== undefined) {
+  const result = action.result;
+  if (result !== null && typeof result === "object" && !Array.isArray(result)) {
+    const nodeRefs = result.node_refs;
+  }
+}
+```
+
 A malformed success response raises `TransportError` for reads and
 `DispatchUncertainError` for mutations. It stops polling immediately and is never replayed.
 The shared `sdk/fixtures/http_contract.json` is checked against the Rust HTTP renderer and
@@ -47,6 +63,13 @@ Safety behavior is deliberately conservative:
 - base URLs must be HTTP(S) and cannot contain credentials, query parameters, or fragments.
 
 Run tests with `npm test` on Node.js 22.18 or newer.
+
+To test both SDKs against the Rust HTTP router on loopback, run the following
+from the repository root with Python 3.11+ and Node.js 22.18+ on your PATH.
+
+```sh
+cargo test --locked -p browserd-http --test transport sdk_loopback:: -- --ignored --test-threads=2
+```
 
 Query a nested iframe, including an out-of-process iframe, with `frame_path`.
 Each CSS selector in the path must match exactly one frame element in the current
@@ -69,6 +92,29 @@ await client.createAction(sessionId, {
   },
 });
 ```
+
+## Iterate over collections
+
+Use `iterSessions`, `iterApprovals` or `iterArtifacts` to read one item at a time.
+Each iterator keeps the initial filters, follows continuations across empty pages
+and requests another page only when needed. The `limit` option sets the page size
+(1 to 100, default 50). Pass `pageToken` for sessions or approvals, or `after` for
+artifacts, to resume a previous listing with the same filters.
+
+```ts
+for await (const session of client.iterSessions({ lifecycle: "ready", metadataKey: "run", limit: 25 })) {
+  console.log(session.id);
+}
+```
+
+Pass an `AbortSignal` as `signal` to cancel a list request or iteration. Cancellation
+rejects with the signal's reason and stops delivery of buffered items.
+Each page has its own request ID, reused on read retries. A repeated continuation
+raises `TransportError` before yielding items from that page. For event polling,
+an empty page may keep the previous cursor. A nonempty page without an advancing
+cursor raises `TransportError` unless the gateway reports a retention gap.
+
+## Artifacts
 
 List session artifacts, including browser downloads after scan and publication, with
 `listArtifacts`. It returns an `ArtifactListPage` containing `artifacts` and `next_cursor`.

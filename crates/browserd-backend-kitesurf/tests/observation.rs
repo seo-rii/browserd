@@ -10,6 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use url::Url;
 
+#[path = "support/session.rs"]
+mod session;
+
 #[derive(Clone, Copy)]
 enum LastReply {
     Empty,
@@ -127,6 +130,16 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
         ),
         (
             json!({"field":"attribute","name":"CLASS"}),
+            json!({"tooLarge":true}),
+            false,
+        ),
+        (
+            json!({"field":"attribute","name":"viewBox"}),
+            json!({"tooLarge":true}),
+            true,
+        ),
+        (
+            json!({"field":"attribute","name":"CLASS"}),
             json!({"value":"stale"}),
             true,
         ),
@@ -186,6 +199,8 @@ async fn mixed_case_attributes_use_the_stamped_element_and_discard_stale_results
             .await;
         if replaced {
             assert!(matches!(read, Err(ObservationError::Rejected)));
+        } else if expected == json!({"tooLarge":true}) {
+            assert!(matches!(read, Err(ObservationError::ReadTooLarge)));
         } else {
             assert_eq!(read.expect("read stamped node"), expected);
         }
@@ -938,7 +953,7 @@ async fn rejects_untrusted_endpoints_and_fixtures_before_connect() {
 }
 
 /// Run explicitly against a source-pinned, local stock Kitesurf on the same network namespace:
-/// BROWSERD_KITESURF_ENDPOINT=127.0.0.1:8787 cargo test -p browserd-backend-kitesurf --test observation -- --ignored --nocapture
+/// BROWSERD_KITESURF_ENDPOINT=127.0.0.1:8787 cargo test -p browserd-backend-kitesurf --test observation live_local_kitesurf_document_and_png -- --ignored --exact --nocapture
 #[tokio::test]
 #[ignore = "requires a dedicated stock Kitesurf endpoint in the fixture network namespace"]
 async fn live_local_kitesurf_document_and_png() {

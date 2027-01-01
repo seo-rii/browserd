@@ -99,6 +99,94 @@ jobs:
           path: ${{ runner.temp }}/browserd-validation/*/report.json
           if-no-files-found: error
 
+  local-browser:
+    # No self-hosted infrastructure, approval files or production credentials.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CHROME_VERSION: '159.0.8154.112'
+      CHROME_SHA256: '698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install sandboxed Chrome for Testing
+        run: |
+          python3 -m pip install playwright==1.66.1
+          python3 -m playwright install-deps chromium
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-headless-shell-linux64.zip" -o shell.zip
+          echo "$CHROME_SHA256  shell.zip" | sha256sum --check
+          unzip -q shell.zip
+          # The private file-input namespace mounts /usr read-only and omits /opt.
+          sudo install -d -m 0755 /usr/local/lib/browserd-ci
+          sudo cp -R chrome-headless-shell-linux64 /usr/local/lib/browserd-ci/chromium
+          echo "BROWSERD_TEST_CHROMIUM=/usr/local/lib/browserd-ci/chromium/chrome-headless-shell" >> "$GITHUB_ENV"
+          mkdir -m 0700 /tmp/browserd-ci
+          echo "TMPDIR=/tmp/browserd-ci" >> "$GITHUB_ENV"
+      - name: Check Linux namespace support and the Chromium sandbox
+        run: |
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            # Native fixtures copy the browser alongside a private locale catalog.
+            # Scope namespaces to the browser, those copies and the two helpers.
+            sudo install -D -m 0755 /usr/bin/unshare /opt/browserd-ci/bin/unshare
+            sudo apparmor_parser --add <<'PROFILE'
+          abi <abi/4.0>,
+          profile browserd-ci-chromium /usr/local/lib/browserd-ci/chromium/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          profile browserd-ci-native /tmp/browserd-ci/.tmp*/native-artifact/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          profile browserd-ci-unshare /opt/browserd-ci/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            export PATH="/opt/browserd-ci/bin:$PATH"
+            echo /opt/browserd-ci/bin >> "$GITHUB_PATH"
+            if ! /usr/bin/bwrap --unshare-user --ro-bind / / -- /usr/bin/true; then
+              sudo apparmor_parser --add <<'PROFILE'
+          abi <abi/4.0>,
+          profile browserd-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            fi
+          fi
+          unshare --user --map-root-user true
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc -- /usr/bin/true
+          timeout 30 "$BROWSERD_TEST_CHROMIUM" --dump-dom about:blank
+      - name: Linux kernel and live Chromium checks
+        run: python3 scripts/validation.py kernel --local --log-dir "$RUNNER_TEMP/local-checks"
+      - name: Short browser and worker fault soak
+        run: python3 scripts/validation.py soak --local --duration-seconds 60 --log-dir "$RUNNER_TEMP/local-checks"
+      - name: Identify failing local checks
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          for report in pathlib.Path(os.environ["RUNNER_TEMP"], "local-checks").glob("*/report.json"):
+              data = json.loads(report.read_text())
+              for entry in data["commands"]:
+                  if entry.get("exit_code") != 0:
+                      print(entry["name"], entry.get("failed_tests", []))
+                      for line in pathlib.Path(entry["log"]).read_text(errors="replace").splitlines():
+                          if re.match(r"^(?:FAIL|ERROR): |^test [\w:]+ \.\.\. FAILED$|^thread .* panicked at .*\.rs:\d+:\d+", line):
+                              print(line[:200])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-browser-reports
+          path: ${{ runner.temp }}/local-checks/*/report.json
+          if-no-files-found: warn
+
   kernel:
     # No pull-request code, secrets, or privileged host access in ordinary CI.
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.kernel
