@@ -365,6 +365,15 @@ struct HangingRevokeBackend {
 struct GatedRevokeBackend {
     revoke_started: tokio::sync::Notify,
     release_revoke: tokio::sync::Notify,
+    owner_finished: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for GatedRevokeBackend {
+    fn drop(&mut self) {
+        // The detached reconciler owns the last backend reference until it
+        // has joined the stage tasks and persisted their outcomes.
+        self.owner_finished.notify_one();
+    }
 }
 
 #[derive(Default)]
@@ -384,9 +393,7 @@ struct PanickingRevokeBackend {
 
 struct ConcurrentShardBackend {
     slow_fence: ShardFence,
-    slow_revoke_started: tokio::sync::Notify,
-    release_slow_revoke: tokio::sync::Notify,
-    fast_kill_started: tokio::sync::Notify,
+    overlap: tokio::sync::Barrier,
 }
 
 #[derive(Default)]
@@ -430,13 +437,15 @@ impl PreparedShardRecoveryBackend for ConcurrentShardBackend {
         record: &PreparedShardJournalRecord,
         stage: PreparedShardCleanupStage,
     ) -> Result<(), PreparedShardRecoveryError> {
-        if record.fence() == &self.slow_fence && stage == PreparedShardCleanupStage::RevokeEgress {
-            self.slow_revoke_started.notify_one();
-            self.release_slow_revoke.notified().await;
-        } else if record.fence() != &self.slow_fence
-            && stage == PreparedShardCleanupStage::KillCgroup
-        {
-            self.fast_kill_started.notify_one();
+        // Neither stage can finish unless the two shards run concurrently.
+        // The reconciler already bounds each stage and records a timeout as
+        // incomplete cleanup, which cannot produce two released tombstones.
+        if matches!(
+            (record.fence() == &self.slow_fence, stage),
+            (true, PreparedShardCleanupStage::RevokeEgress)
+                | (false, PreparedShardCleanupStage::KillCgroup)
+        ) {
+            self.overlap.wait().await;
         }
         Ok(())
     }
@@ -1052,33 +1061,20 @@ async fn a_slow_shard_never_serializes_other_shard_cleanup() {
     }
     let backend = Arc::new(ConcurrentShardBackend {
         slow_fence,
-        slow_revoke_started: tokio::sync::Notify::new(),
-        release_slow_revoke: tokio::sync::Notify::new(),
-        fast_kill_started: tokio::sync::Notify::new(),
+        overlap: tokio::sync::Barrier::new(2),
     });
-    let handle = StartupPreparedShardReconciler::new(
-        Arc::clone(&journal),
-        Arc::clone(&backend),
-        Duration::from_secs(5),
-    )
-    .expect("reconciler configuration must be valid")
-    .with_max_concurrency(2)
-    .expect("two concurrent shard actors must be valid")
-    .start_detached();
-    backend.slow_revoke_started.notified().await;
-
-    let fast_progress = tokio::time::timeout(
-        Duration::from_millis(250),
-        backend.fast_kill_started.notified(),
-    )
-    .await;
-    backend.release_slow_revoke.notify_one();
-    assert!(
-        fast_progress.is_ok(),
-        "a blocked shard must not delay another shard's kill path"
-    );
+    let handle =
+        StartupPreparedShardReconciler::new(Arc::clone(&journal), backend, Duration::from_secs(5))
+            .expect("reconciler configuration must be valid")
+            .with_max_concurrency(2)
+            .expect("two concurrent shard actors must be valid")
+            .start_detached();
     let report = handle.wait().await.expect("both shards must reconcile");
-    assert_eq!(report.released_tombstones(), 2);
+    assert_eq!(
+        report.released_tombstones(),
+        2,
+        "the fast shard must reach its kill stage during the slow revoke"
+    );
 }
 
 #[tokio::test]
@@ -1223,27 +1219,28 @@ async fn dropping_the_reconciliation_waiter_does_not_cancel_cleanup_ownership() 
     )
     .expect("reconciler configuration must be valid")
     .start_detached();
-    backend.revoke_started.notified().await;
+    let owner_finished = Arc::clone(&backend.owner_finished);
+    tokio::time::timeout(Duration::from_secs(10), backend.revoke_started.notified())
+        .await
+        .expect("the detached owner must start cleanup");
 
     drop(handle);
     backend.release_revoke.notify_one();
+    drop(backend);
 
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let disposition = journal
-                .records()
-                .expect("cleanup progress must remain readable")
-                .pop()
-                .expect("prepared-shard record must remain")
-                .recovery_disposition();
-            if disposition == PreparedShardRecoveryDisposition::ReleasedTombstone {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("detached reconciler must retain cleanup ownership");
+    // Wait for the owner to exit once, without competing with journal writes.
+    tokio::time::timeout(Duration::from_secs(15), owner_finished.notified())
+        .await
+        .expect("the detached owner must finish cleanup");
+    let records = journal
+        .records()
+        .expect("cleanup progress must remain readable");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].recovery_disposition(),
+        PreparedShardRecoveryDisposition::ReleasedTombstone,
+        "dropping the waiter must not cancel the cleanup owner"
+    );
 }
 
 #[tokio::test]
